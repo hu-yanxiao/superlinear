@@ -2107,7 +2107,7 @@ int MLMTPR::AdaptiveRadialRowIndex(int l, int o, int n) const
 		ERROR("SUS2-SH adaptive radial basis index is out of range");
 	const int R = p_RadialBasis->rb_size;
 	const size_t local =
-		(static_cast<size_t>(l) * outer_k_rank_ + o) * R + n;
+		(static_cast<size_t>(l) * outer_k_rank_ + o) * AdaptiveInputWidth() * R + n;
 	if (local >= static_cast<size_t>(AdaptiveRadialRowCount()))
 		ERROR("SUS2-SH adaptive radial row index is out of range");
 	return static_cast<int>(local);
@@ -4862,10 +4862,10 @@ void MLMTPR::Load(const string& filename)
 				ERROR("Effect mix-basis requires unique outer mixing metadata");
 		}
 		if (key == "two_layer_gate_scalar_count") ++effect_scalar_count_fields;
-		if (legacy_v18) {
+		if (adaptive_mix_v113 || legacy_v18) {
 			if (key == "outer_channel_mode") ++legacy_outer_channel_fields;
 			if (key == "outer_radial_mode") ++legacy_outer_radial_fields;
-			if (key.compare(0, 16, "adaptive_radial_") == 0 || key.compare(0, 15, "tensor_message_") == 0 || key.compare(0, 14, "joint_readout_") == 0)
+			if (legacy_v18 && (key.compare(0, 16, "adaptive_radial_") == 0 || key.compare(0, 15, "tensor_message_") == 0 || key.compare(0, 14, "joint_readout_") == 0))
 				ERROR("Version 1.8.0 is reserved for Legacy scalar models");
 		}
 		if (key.compare(0, 14, "joint_readout_") == 0) {
@@ -4906,7 +4906,7 @@ void MLMTPR::Load(const string& filename)
 	    || effect_outer_mix_fields.size() != 4
 	    || (effect_projection_fields == 1 && effect_scalar_count_fields != 1)))
 		ERROR("Version 1.12.0 requires explicit, unique Effect mix-basis metadata");
-	if (legacy_v18 && (readout_fields != 1 || legacy_outer_channel_fields != 1 || legacy_outer_radial_fields != 1))
+	if ((adaptive_mix_v113 || legacy_v18) && (readout_fields != 1 || legacy_outer_channel_fields != 1 || legacy_outer_radial_fields != 1))
 		ERROR("Version 1.8.0 requires unique readout and outer mode fields");
 	if (model_file_version == "1.4.0"
 	    && (tensor_lmax_fields != 1 || tensor_count_fields != 1

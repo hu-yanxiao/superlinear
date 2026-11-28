@@ -119,6 +119,24 @@ output:
                 path = out / (label + '-' + bad_label + '.sus2'); path.write_text(malformed)
                 run(label + '-' + bad_label, 'roundtrip-model-dev', path, out / 'invalid-out.sus2', fail=True)
 
+    for warp, projection, rank in [('K', 'full', 1), ('LK', 'shared-o', 1), ('K', 'shared-n', 2)]:
+        label = f'adaptive-mix-{warp}-{projection}'
+        seed, saved = out / (label + '.sus2'), out / (label + '-saved.sus2')
+        run(label+'-init', 'init-sh', seed, '--effect-radial-layout=mix-basis',
+            '--superlinear-mode=radial-coefficient-gate', f'--scaling-map={warp}',
+            f'--adaptive-radial-projection={projection}', f'--adaptive-radial-shared-n-rank={rank}',
+            '--adaptive-radial-activation=tanh', '--adaptive-radial-amplitude-mode=species',
+            '--species-count=2', '--l-max=2', '--k-max=2', '--outer-k-rank=4',
+            '--radial-basis-size=4', '--two-layer-gate-k-rank=3', '--two-layer-gate')
+        run(label+'-roundtrip', 'roundtrip-model-dev', seed, saved)
+        tx = saved.read_text()
+        assert 'version = 1.13.0' in tx and 'outer_radial_mode = adaptive-mix-basis' in tx
+        assert f'adaptive_radial_amplitude_count = {2*3*4*2*4*rank}' in tx
+        for key in ['effect_inner_mix_coeff_count', 'adaptive_radial_amplitude_count']:
+            bad = out / (label+'-invalid.sus2')
+            bad.write_text(re.sub(r'(?m)^'+key+r' = [0-9]+', key+' = 1', tx))
+            run(label+'-bad-'+key, 'roundtrip-model-dev', bad, out/'invalid-out.sus2', fail=True)
+
     for warp, projection, extra in (
         ('K', 'linear', ['--outer-channel-block-size=2']),
         ('LK', 'tanh-gate', ['--sh-factor-pruning=same-k']),

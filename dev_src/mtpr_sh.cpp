@@ -2529,7 +2529,7 @@ bool MLMTPR::HasTwoLayerEdgePrimitiveCache(int cache_atom_index,
 	            < expected_sh_size * static_cast<size_t>(3)
 	        || two_layer_edge_mu_ders_cache_.size() < expected_mu_size))
 		return false;
-	if (OuterUsesPureRadialMatrix() || HasNonzeroTwoLayerGateRadialMixingCoeffs()) {
+	if (!adaptive_outer && (OuterUsesPureRadialMatrix() || HasNonzeroTwoLayerGateRadialMixingCoeffs())) {
 		const size_t expected_radial_val_size =
 			edge_count
 			* static_cast<size_t>(two_layer_edge_cache_eval_block_count_)
@@ -2695,7 +2695,7 @@ void MLMTPR::BuildTwoLayerEdgePrimitiveCache(const Neighborhoods& neighborhoods,
 	const int radial_der_stride = radial_val_stride * 5;
 	const bool adaptive_outer = OuterUsesAdaptiveRadialCoefficients();
 	const bool has_radial_mixing =
-		TwoLayerGateRadialMixingEnabled()
+		!adaptive_outer && TwoLayerGateRadialMixingEnabled()
 		&& (OuterUsesPureRadialMatrix() || HasNonzeroTwoLayerGateRadialMixingCoeffs());
 	// Keep the established block stride for shared W/gate consumers. EFS only
 	// initializes the first R entries of each block; no mixed consumer may

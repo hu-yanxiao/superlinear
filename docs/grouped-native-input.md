@@ -46,7 +46,7 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 | `model.radial_channels` | `k-max` | K；默认 3 |
 | `model.neighbor_cutoff` | `cutoff` | 邻域截断，单位 Å；默认 7.5 |
 | `model.angular_cutoff` | `angular-cutoff` | l>0 截断；省略等于 neighbor_cutoff，须满足 0 < angular_cutoff <= neighbor_cutoff |
-| `model.radial.layout` | `effect-radial-layout` | Effect 专用，可选 `legacy`（默认）或 `mix-basis`，同时选择内层和外层的径向参数布局 |
+| `model.radial.layout` | `effect-radial-layout` | Effect 和 Adaptive 可选 `legacy`（默认）或 `mix-basis`，同时选择内层和外层的径向参数布局 |
 | `model.radial.basis` | `radial-basis-type` | `chebyshev-sss`（默认）、`laguerre-log1p` |
 | `model.radial.basis_size` | `radial-basis-size` | 径向基函数数 N；默认 10 |
 | `model.radial.basis_scale` | `scaling` | 全局径向基缩放；默认 0.01 |
@@ -455,3 +455,10 @@ MPI 启动回归会故意延迟一个进程，检查正常/延迟/旧 CLI 的模
   MPI 回归全部通过。只增加启动同步和 rank 异常信息，未修改训练数学。
 - 服务端资格记录：
   `/work/phy-weigw/20260321_Test/superlinear-grouped-mpi-qualified-20261004/logs/`。
+
+
+Adaptive 的 `model.radial.layout=mix-basis` 使用 1.13.0 模型格式。内层系数按
+`[l,r,k,n]` 排列。外层基线 W 按 `[l,o,k,n]` 排列，响应幅度 A 按
+`[species 或 1,l,o,k,n,t]` 排列。每个 k 使用自己的元素因子和径向基，
+再对 k、n 求和。full、shared-o、shared-n 保持原有响应投影维度。
+支持 K 和 LK 两种距离映射，R 和 O 可以大于 K。
