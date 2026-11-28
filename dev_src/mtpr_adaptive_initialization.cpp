@@ -211,7 +211,7 @@ void MLMTPR::InitializeAdaptiveRadialFromData(
 	const int R = p_RadialBasis->rb_size;
 	const int latent = AdaptiveRadialLatentCount();
 	const int blocks = (sh_l_max_ + 1) * outer_k_rank_;
-	if (D <= 0 || Q <= 0 || R <= 0 || D != blocks * R)
+	if (D <= 0 || Q <= 0 || R <= 0 || D != blocks * AdaptiveInputWidth() * R)
 		ERROR("Balanced adaptive radial initialization found inconsistent adaptive dimensions");
 
 	std::vector<double> scalar_sq(Q, 0.0);
@@ -336,20 +336,22 @@ void MLMTPR::InitializeAdaptiveRadialFromData(
 				for (int l = 0; l <= sh_l_max_; ++l) {
 					for (int o = 0; o < outer_k_rank_; ++o) {
 						const int block = l * outer_k_rank_ + o;
-						const int row0 = block * R;
-						const int mu = o * (sh_l_max_ + 1) + l;
-						const int rb_start = mu_to_radial_eval_block_[mu] * R;
-						const double* c = regression_coeffs.data()
-							+ RadialCoeffOffset() + mu * RadialCoeffBlockSize();
-						double base = 0.0;
-						double response = 0.0;
-						for (int n = 0; n < R; ++n) {
-							base += c[n] * rb[rb_start + n];
-							const int pr = AdaptiveRadialProjectionRow(row0+n);
-							for (int t = 0; t < latent; ++t)
-								response += latent_scale*signal[pr+t]*rb[rb_start+n];
-						}
-						base_sq[block] += base * base;
+						double base = 0.0, response = 0.0;
+                        for (int k=0;k<AdaptiveInputWidth();++k) {
+                            const int row0=(block*AdaptiveInputWidth()+k)*R;
+                            const int mu=(AdaptiveUsesMixBasis() ? k : o)*(sh_l_max_+1)+l;
+                            const int rb_start=mu_to_radial_eval_block_[mu]*R;
+                            const int c0=AdaptiveUsesMixBasis() ? TwoLayerGateRadialMixingCoeffOffset()+row0
+                                : RadialCoeffOffset()+mu*RadialCoeffBlockSize();
+                            const double species=AdaptiveUsesMixBasis() ? OuterTypeCoeff(nbh.my_type,mu)*OuterTypeCoeff(nbh.types[j],mu) : 1.0;
+                            for (int n=0;n<R;++n) {
+                                const double basis=species*rb[rb_start+n];
+                                base+=regression_coeffs[c0+n]*basis;
+                                const int pr=AdaptiveRadialProjectionRow(row0+n);
+                                for (int t=0;t<latent;++t) response+=latent_scale*signal[pr+t]*basis;
+                            }
+                        }
+                        base_sq[block] += base * base;
 						response_sq[block] += response * response;
 					}
 				}
@@ -377,7 +379,7 @@ void MLMTPR::InitializeAdaptiveRadialFromData(
 	for (int l = 0; l <= sh_l_max_; ++l) {
 		for (int o = 0; o < outer_k_rank_; ++o) {
 			const int block = l * outer_k_rank_ + o;
-			const int row0 = block * R;
+			const int row0 = block * AdaptiveInputWidth() * R;
 			const double base_rms =
 				std::sqrt(base_sq[block] / static_cast<double>(global_edges));
 			const double response_rms =
@@ -396,7 +398,7 @@ void MLMTPR::InitializeAdaptiveRadialFromData(
 			a = std::max(1.0e-12, std::min(1.0e12, a));
 			UpdateRange(a, initial_a_min, initial_a_max);
 			for (int type = 0; type < (AdaptiveRadialSpeciesAmplitude() ? species_count : 1); ++type)
-				for (int n = 0; n < R; ++n)
+				for (int n = 0; n < R*AdaptiveInputWidth(); ++n)
 					for (int t = 0; t < latent; ++t)
 						amplitudes[(type * D + row0 + n)*latent+t] = a*latent_scale;
 		}
@@ -463,12 +465,12 @@ void MLMTPR::InitializeAdaptiveRadialFromData(
 			UpdateRange(factor, moment_scale_min, moment_scale_max);
 			const int mu = o * (sh_l_max_ + 1) + l;
 			double* c = regression_coeffs.data()
-				+ RadialCoeffOffset() + mu * RadialCoeffBlockSize();
-			for (int n = 0; n < R; ++n) {
+				+ (AdaptiveUsesMixBasis() ? TwoLayerGateRadialMixingCoeffOffset()+block*AdaptiveInputWidth()*R : RadialCoeffOffset()+mu*RadialCoeffBlockSize());
+			for (int n = 0; n < R*AdaptiveInputWidth(); ++n) {
 				c[n] *= factor;
 				for (int type = 0; type < (AdaptiveRadialSpeciesAmplitude() ? species_count : 1); ++type)
 					for (int t = 0; t < latent; ++t)
-						amplitudes[(type * D + block * R + n)*latent+t] *= factor;
+						amplitudes[(type * D + block * AdaptiveInputWidth() * R + n)*latent+t] *= factor;
 			}
 		}
 	}

@@ -2525,8 +2525,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	            != mtpr.OuterUsesAdaptiveRadialCoefficients())))
 		ERROR("--superlinear-mode must match the loaded model; changing the outer graph requires init-sh/inline initialization");
 	if (!opts["effect-radial-layout"].empty()
-	    && (mtpr.OuterUsesAdaptiveRadialCoefficients()
-	        || (mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis())
+	    && ((mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis())
 	        || opts["effect-radial-layout"] != (mtpr.EffectUsesMixBasis() ? "mix-basis" : "legacy")))
 		ERROR("--effect-radial-layout must match the saved Effect architecture");
 	if (!opts["effect-gate-projection"].empty()

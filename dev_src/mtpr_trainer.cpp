@@ -1539,7 +1539,7 @@ void MTPR_trainer::TrainLinear(int prank,
 	std::vector<double> preserved_radial_values;
 	if (radial_parameterization == "weight-norm") {
 		const int row_size = p_mlmtpr->p_RadialBasis->rb_size;
-		const bool pure_matrix = p_mlmtpr->OuterUsesPureRadialMatrix();
+		const bool pure_matrix = p_mlmtpr->OuterUsesPureRadialMatrix() || p_mlmtpr->AdaptiveUsesMixBasis();
 		const int outer_begin = pure_matrix
 			? p_mlmtpr->TwoLayerGateRadialMixingCoeffOffset()
 			: p_mlmtpr->RadialCoeffOffset();
@@ -2774,7 +2774,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			}
 			if (max_abs == 0.0) {
 				if (!is_gate1 && !p_mlmtpr->OuterKRankUsesDirectRadial()
-				    && !p_mlmtpr->OuterUsesPureRadialMatrix())
+				    && !p_mlmtpr->OuterUsesPureRadialMatrix() && !p_mlmtpr->AdaptiveUsesMixBasis())
 					ERROR("MTPR_trainer::Train(): cannot select a nonzero radial weight-normalization pivot.");
 				// The norm/log-direction chart is undefined at the origin.  This
 				// occurs legitimately for a zero pure-W row or when a legacy
@@ -2833,7 +2833,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 				++outer_radial_weight_norm_row_count;
 		};
 
-		if (p_mlmtpr->OuterUsesPureRadialMatrix()) {
+		if (p_mlmtpr->OuterUsesPureRadialMatrix() || p_mlmtpr->AdaptiveUsesMixBasis()) {
 			// Physical W rows are contiguous in the internal (l,o,k,b)
 			// layout.  The mathematical matrix is K x O; each b-vector gets
 			// its own chart.  Obsolete outer R rows are deliberately skipped.
@@ -4373,7 +4373,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 		std::cout << "[" << CurrentTimestamp() << "] "
 		          << "outer radial weight-normalization coordinates enabled"
 		          << " outer_target="
-		          << (p_mlmtpr->OuterUsesPureRadialMatrix() ? "pure-W" : "radial-R")
+		          << (p_mlmtpr->AdaptiveUsesMixBasis() ? "adaptive-W" : p_mlmtpr->OuterUsesPureRadialMatrix() ? "pure-W" : "radial-R")
 		          << " outer_rows=" << outer_radial_weight_norm_row_count
 		          << " gate1_rows=" << gate1_radial_weight_norm_row_count
 		          << " outer_zero_fallback_rows="

@@ -1008,7 +1008,7 @@ bool MLMTPR::TwoLayerGateUsesDirectScale() const
 bool MLMTPR::TwoLayerGateRadialMixingEnabled() const
 {
 	return two_layer_gate_enabled_
-	    && !OuterUsesAdaptiveRadialCoefficients()
+	    && (!OuterUsesAdaptiveRadialCoefficients() || AdaptiveUsesMixBasis())
 	    && two_layer_gate_radial_mixing_ == "full";
 }
 
@@ -1903,7 +1903,7 @@ int MLMTPR::AdaptiveRadialRowCount() const
 		* static_cast<size_t>(p_RadialBasis->rb_size);
 	if (count > static_cast<size_t>(std::numeric_limits<int>::max()))
 		ERROR("SUS2-SH adaptive radial coefficient row count exceeds supported index range");
-	return static_cast<int>(count);
+	return CheckedIntProduct(count, AdaptiveInputWidth(), "Adaptive radial coefficient rows");
 }
 
 int MLMTPR::TensorMessageCoeffCount() const
@@ -1925,7 +1925,7 @@ int MLMTPR::TensorMessageCoeffCount() const
 
 int MLMTPR::AdaptiveRadialProjectionRowCount() const
 {
-	const int rows = AdaptiveRadialRowCount();
+	const int rows = AdaptiveRadialRowCount() / AdaptiveInputWidth();
 	if (AdaptiveRadialSharedO()) return rows / outer_k_rank_;
 	return AdaptiveRadialSharedN() && rows > 0
 		? CheckedIntProduct(static_cast<size_t>(rows / p_RadialBasis->rb_size),
@@ -1951,6 +1951,10 @@ int MLMTPR::AdaptiveRadialProjectionRow(int row, int t) const
 	if (row < 0 || row >= AdaptiveRadialRowCount())
 		ERROR("SUS2-SH adaptive radial row index is out of range");
 	if (t < 0 || t >= AdaptiveRadialLatentCount()) ERROR("Adaptive radial latent index out of range");
+	if (AdaptiveUsesMixBasis()) {
+		const int n = p_RadialBasis->rb_size;
+		row = (row / n / AdaptiveInputWidth()) * n + row % n;
+	}
 	if (AdaptiveRadialSharedO()) return (row / (outer_k_rank_*p_RadialBasis->rb_size))*p_RadialBasis->rb_size + row%p_RadialBasis->rb_size;
 	return AdaptiveRadialSharedN() ? (row / p_RadialBasis->rb_size) * adaptive_radial_shared_n_rank_ + t : row;
 }
@@ -2441,7 +2445,7 @@ void MLMTPR::ValidateOuterModeConfiguration() const
     } else if (outer_channel_block_size_!=0) ERROR("Block metadata requires grouped-cross mode");
 
 	const bool pure = OuterUsesPureRadialMatrix();
-	const bool adaptive = outer_radial_mode_ == "adaptive-coefficients";
+	const bool adaptive = OuterUsesAdaptiveRadialCoefficients();
 	if (adaptive_radial_projection_ != "full" && adaptive_radial_projection_ != "shared-n" && adaptive_radial_projection_ != "shared-o")
 		ERROR("SUS2-SH adaptive_radial_projection must be full, shared-n, or shared-o");
 	if (adaptive_radial_amplitude_mode_ != "shared" && adaptive_radial_amplitude_mode_ != "species")
@@ -2533,7 +2537,7 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		ERROR("SUS2-SH pure-matrix outer has inconsistent physical matrix coefficient metadata");
 	}
 	if (adaptive) {
-		if (outer_k_rank_ > sh_k_max_)
+		if (!AdaptiveUsesMixBasis() && outer_k_rank_ > sh_k_max_)
 			ERROR("SUS2-SH adaptive radial coefficients require O <= raw K");
 		if (two_layer_gate_factor_pruning_ != "q-total"
 		    && two_layer_gate_factor_pruning_ != "same-k")
@@ -2590,8 +2594,8 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		}
 		if (!TwoLayerGateUsesFullScalarWeights())
 			ERROR("SUS2-SH adaptive radial coefficients require mu-scalar-full gate metadata");
-		if (two_layer_gate_radial_mixing_ != "none"
-		    || TwoLayerGateRadialMixingCoeffCount() != 0)
+		if (!AdaptiveUsesMixBasis() && (two_layer_gate_radial_mixing_ != "none"
+		    || TwoLayerGateRadialMixingCoeffCount() != 0))
 			ERROR("SUS2-SH adaptive radial coefficients do not use legacy radial mixing");
 		const int row_count = AdaptiveRadialAmplitudeCount();
 		const int weight_count = AdaptiveRadialWeightCount();
@@ -4074,7 +4078,7 @@ bool MLMTPR::IsUnusedOuterRadialCoeff(int coeff_index) const
 	const int block_size = RadialCoeffBlockSize();
 	if (block_size <= 0 || local < 0 || local >= radial_func_count * block_size)
 		return false;
-	if (OuterUsesPureRadialMatrix())
+	if (OuterUsesPureRadialMatrix() || AdaptiveUsesMixBasis())
 		return local % block_size < p_RadialBasis->rb_size;
 	const int mu = local / block_size;
 	const int k = (sh_l_max_ >= 0 && L > 0) ? (mu / L) : 0;
@@ -4103,6 +4107,7 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 			if (group == "shift") {
 				count = species_count;
 			} else if (group == "radial") {
+				if (AdaptiveUsesMixBasis()) selected_ranges.emplace_back(TwoLayerGateRadialMixingCoeffOffset(), TwoLayerGateRadialMixingCoeffOffset()+TwoLayerGateRadialMixingCoeffCount());
 				begin = RadialCoeffOffset();
 				count = radial_func_count * RadialCoeffBlockSize();
 			} else if (group == "readout") {
@@ -4304,7 +4309,7 @@ void MLMTPR::RandomizeRadialCoeffs(std::mt19937_64& generator, double radial_sca
 	const int radial_coeff_offset = RadialCoeffOffset();
 	const int block_size = RadialCoeffBlockSize();
 	const int rb_size = p_RadialBasis->rb_size;
-	if (OuterUsesPureRadialMatrix()) {
+	if (OuterUsesPureRadialMatrix() || AdaptiveUsesMixBasis()) {
 		// The compatibility R table has no outer physical meaning in pure mode.
 		// Initialize the independent gate rows and the complete distance matrix,
 		// without changing that unused table or copying it into the gate.
@@ -4780,6 +4785,7 @@ void MLMTPR::Load(const string& filename)
 		ERROR("MTP file must contain a version header");
 	const std::string model_file_version = ReadAssignmentTail(tmpline);
 	const bool effect_v111 = model_file_version == "1.11.0";
+	const bool adaptive_mix_v113 = model_file_version == "1.13.0";
 	const bool effect_mix_v112 = model_file_version == "1.12.0";
 	effect_tanh_gate_ = false;
 	effect_gate_hidden_values_cache_.clear();
@@ -4798,7 +4804,7 @@ void MLMTPR::Load(const string& filename)
 	if (shared_o_v110 && !grouped_adaptive) ERROR("Version 1.10.0 requires Adaptive shared-o metadata");
     const bool legacy_v18 = model_file_version == "1.8.0" || effect_v111 || effect_mix_v112
         || (grouped_v19 && !grouped_adaptive);
-	const bool adaptive_v17 = model_file_version == "1.7.0" || (grouped_v19 && grouped_adaptive);
+	const bool adaptive_v17 = adaptive_mix_v113 || model_file_version == "1.7.0" || (grouped_v19 && grouped_adaptive);
 	const bool joint_v16 = model_file_version == "1.6.0" || adaptive_v17;
 	const bool adaptive_v15 = model_file_version == "1.5.0" || joint_v16;
 	bool readout_mode_seen = false;
@@ -4834,21 +4840,21 @@ void MLMTPR::Load(const string& filename)
 		}
 
         if (key=="outer_channel_block_size") {
-            if(!grouped_v19 || ++grouped_block_fields!=1) ERROR("Grouped block metadata requires unique version 1.9.0 field");
+            if((!grouped_v19 && !adaptive_mix_v113) || ++grouped_block_fields!=1) ERROR("Grouped block metadata requires unique version 1.9.0 field");
         }
 		if (key == "effect_gate_projection") {
 			if ((!effect_v111 && !effect_mix_v112) || ++effect_projection_fields != 1)
 				ERROR("effect_gate_projection requires unique metadata and a compatible Effect version");
 		}
 		if (key == "effect_inner_mix_coeff_count") {
-			if (!effect_mix_v112 || ++effect_inner_count_fields != 1)
+			if ((!effect_mix_v112 && !adaptive_mix_v113) || ++effect_inner_count_fields != 1)
 				ERROR("effect_inner_mix_coeff_count requires unique version 1.12.0 metadata");
 		}
 		if (key == "effect_inner_mix_coeffs") {
-			if (!effect_mix_v112 || ++effect_inner_coeff_fields != 1)
+			if ((!effect_mix_v112 && !adaptive_mix_v113) || ++effect_inner_coeff_fields != 1)
 				ERROR("effect_inner_mix_coeffs requires unique version 1.12.0 metadata");
 		}
-		if (effect_mix_v112) {
+		if (effect_mix_v112 || adaptive_mix_v113) {
 			if (key == "two_layer_gate_radial_coeff_count" || key == "two_layer_gate_radial_coeffs")
 				ERROR("Effect mix-basis cannot contain a factorized inner radial block");
 			if (key.compare(0, std::string("two_layer_gate_radial_mixing").size(),
@@ -4896,7 +4902,7 @@ void MLMTPR::Load(const string& filename)
 	if (model_file_version == "1.9.0" && grouped_block_fields!=1) ERROR("Version 1.9.0 requires outer_channel_block_size");
 	if (effect_v111 && (effect_projection_fields != 1 || effect_scalar_count_fields != 1))
 		ERROR("Version 1.11.0 requires explicit effect projection and gate scalar count");
-	if (effect_mix_v112 && (effect_inner_count_fields != 1 || effect_inner_coeff_fields != 1
+	if ((effect_mix_v112 || adaptive_mix_v113) && (effect_inner_count_fields != 1 || effect_inner_coeff_fields != 1
 	    || effect_outer_mix_fields.size() != 4
 	    || (effect_projection_fields == 1 && effect_scalar_count_fields != 1)))
 		ERROR("Version 1.12.0 requires explicit, unique Effect mix-basis metadata");
@@ -5661,7 +5667,7 @@ void MLMTPR::Load(const string& filename)
 			ifs >> tmpstr;
 		}
 		if (tmpstr == "outer_channel_block_size") {
-            if (!grouped_v19) ERROR("Grouped metadata requires version 1.9.0");
+            if (!grouped_v19 && !adaptive_mix_v113) ERROR("Grouped metadata requires version 1.9.0");
             ifs.ignore(2);ifs >> outer_channel_block_size_;ifs >> tmpstr;
         }
         if (tmpstr == "outer_radial_mode") {
@@ -5678,7 +5684,7 @@ void MLMTPR::Load(const string& filename)
 		if (tmpstr == "adaptive_radial_projection") {
 			ifs.ignore(2);
 			ifs >> adaptive_radial_projection_;
-			if ((adaptive_radial_projection_ == "shared-o") != shared_o_v110)
+			if (!adaptive_mix_v113 && (adaptive_radial_projection_ == "shared-o") != shared_o_v110)
 				ERROR("shared-o projection requires model format 1.10.0 and vice versa");
 			projection_seen = true;
 			ifs >> tmpstr;
@@ -5754,7 +5760,7 @@ void MLMTPR::Load(const string& filename)
 		        && !OuterUsesAdaptiveRadialCoefficients()
 		        && outer_channel_mode_!="grouped-cross" && outer_k_rank_ > sh_k_max_))
 			ERROR("SUS2-SH outer K-rank must be positive; only same-channel radial modes allow rank above sh_k_max");
-		if (EffectUsesMixBasis() != effect_mix_v112)
+		if (AdaptiveUsesMixBasis() != adaptive_mix_v113 || EffectUsesMixBasis() != (effect_mix_v112 || adaptive_mix_v113))
 			ERROR("Effect mix-basis outer mode and model version 1.12.0 must occur together");
 		if (readout_mode_ == "species" && !OuterUsesAdaptiveRadialCoefficients() && !legacy_v18)
 			ERROR("Legacy species readout requires model version 1.8.0");
@@ -7294,7 +7300,7 @@ void MLMTPR::Save(const string& filename)
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
 	ofs << "version = "
-	    << (EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
+	    << (AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
 	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
 	        (AdaptiveRadialV17() ? "1.7.0" : (JointReadoutEnabled() ? "1.6.0" : (AdaptiveRadialExtendedLayout() ? "1.5.0" : (TensorMessageEnabled() ? "1.4.0" : (UsesSpeciesReadout() ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << '\n';
@@ -7455,7 +7461,7 @@ void MLMTPR::Save(const string& filename)
 	}
 	if (is_sh_potential_ && OuterKRankEnabled()) {
 		ValidateOuterModeConfiguration();
-		if (outer_k_rank_ > sh_k_max_ && !OuterUsesPureRadialMatrix() && outer_channel_mode_!="grouped-cross")
+		if (outer_k_rank_ > sh_k_max_ && !OuterUsesPureRadialMatrix() && !AdaptiveUsesMixBasis() && outer_channel_mode_!="grouped-cross")
 			ERROR("SUS2-SH outer K-rank exceeds sh_k_max");
 		if (outer_k_rank1_basic_count_
 		    != outer_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1))
@@ -14385,7 +14391,7 @@ void MLMTPR::AddScalarWeightL2Penalty(const double head_coeff,
 					inv2[q]=1.0/(scale*scale);
 				}
 				for (int block=0;block<row_count/R;++block) {
-					const int u0=weight_begin+block*T*scalar_count;
+					const int u0=weight_begin+AdaptiveRadialProjectionRow(block*R)*scalar_count;
 					std::fill(gram.begin(),gram.end(),0.0);
 					std::fill(metric.begin(),metric.end(),0.0);
 					for (int t=0;t<T;++t) for (int u=0;u<T;++u) for (int q=0;q<scalar_count;++q)

@@ -555,15 +555,15 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
     if (!continuation && opts.count("effect-gate-projection") && (!legacy_kind || !coordination_enabled))
         Fail("--effect-gate-projection requires coordination-effect with coordination enabled");
     if (!continuation && opts.count("effect-radial-layout")) {
-        if (!legacy_kind || !coordination_enabled)
-            Fail("model.radial.layout requires coordination-effect with coordination enabled");
+        if (!coordination_enabled)
+            Fail("model.radial.layout requires coordination enabled");
         const std::string& layout = opts.at("effect-radial-layout");
         if (layout != "legacy" && layout != "mix-basis")
             Fail("model.radial.layout must be legacy or mix-basis");
         if (layout == "mix-basis") {
             if (opts.count("scaling-map") && opts.at("scaling-map") != "K" && opts.at("scaling-map") != "LK")
                 Fail("model.radial.layout mix-basis requires radial.warp_sharing K or LK");
-            if (opts.count("inner-readout") && opts.at("inner-readout") != "false")
+            if (legacy_kind && opts.count("inner-readout") && opts.at("inner-readout") != "false")
                 Fail("model.radial.layout mix-basis does not support an inner readout");
         }
     }

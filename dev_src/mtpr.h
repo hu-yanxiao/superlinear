@@ -1049,17 +1049,19 @@ public:
 						bool OuterKRank1Enabled() const { return outer_k_rank1_enabled_; }
 						bool OuterKRankEnabled() const { return outer_k_rank_ > 0; }
 						int OuterKRank() const { return outer_k_rank_; }
-						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis"; }
+						bool AdaptiveUsesMixBasis() const { return outer_radial_mode_ == "adaptive-mix-basis"; }
+						int AdaptiveInputWidth() const { return AdaptiveUsesMixBasis() ? sh_k_max_ : 1; }
+						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis" || AdaptiveUsesMixBasis(); }
 						int EffectInnerMixCoeffCount() const;
 						int EffectInnerMixCoeffOffset() const { return TwoLayerGateRadialCoeffOffset(); }
 						int EffectInnerMixCoeffIndex(int l, int channel, int k, int n) const;
 						bool OuterUsesPureRadialMatrix() const {
 							return OuterKRankEnabled()
-								&& (outer_radial_mode_ == "pure-matrix" || EffectUsesMixBasis());
+								&& (outer_radial_mode_ == "pure-matrix" || outer_radial_mode_ == "effect-mix-basis");
 						}
 						bool OuterUsesAdaptiveRadialCoefficients() const {
 							return OuterKRankEnabled()
-								&& outer_radial_mode_ == "adaptive-coefficients";
+								&& (outer_radial_mode_ == "adaptive-coefficients" || AdaptiveUsesMixBasis());
 						}
 						bool OuterUsesSameChannelGraph() const {
 							return OuterKRankEnabled() && outer_channel_mode_ == "same-channel";
@@ -1196,7 +1198,7 @@ public:
 			int AdaptiveRadialLatentCount() const { return AdaptiveRadialSharedN() ? adaptive_radial_shared_n_rank_ : 1; }
 			const std::string& AdaptiveRadialActivation() const { return adaptive_radial_activation_; }
 			bool AdaptiveRadialTanh() const { return adaptive_radial_activation_ == "tanh"; }
-			bool AdaptiveRadialV17() const { return AdaptiveRadialSharedO() || (OuterUsesAdaptiveRadialCoefficients() && outer_channel_mode_=="grouped-cross") || adaptive_radial_shared_n_rank_ != 1 || AdaptiveRadialTanh(); }
+			bool AdaptiveRadialV17() const { return AdaptiveUsesMixBasis() || AdaptiveRadialSharedO() || (OuterUsesAdaptiveRadialCoefficients() && outer_channel_mode_=="grouped-cross") || adaptive_radial_shared_n_rank_ != 1 || AdaptiveRadialTanh(); }
 			bool AdaptiveRadialSharedO() const { return adaptive_radial_projection_ == "shared-o"; }
 			bool AdaptiveRadialSharedN() const { return adaptive_radial_projection_ == "shared-n"; }
 			bool AdaptiveRadialSpeciesAmplitude() const { return adaptive_radial_amplitude_mode_ == "species"; }

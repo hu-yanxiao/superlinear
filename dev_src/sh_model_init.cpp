@@ -1258,7 +1258,8 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	if (effect_radial_layout != "legacy" && effect_radial_layout != "mix-basis")
 		ERROR("--effect-radial-layout must be legacy or mix-basis.");
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
-	if (HasOpt(opts, "effect-radial-layout") && superlinear_mode != "legacy")
+	const bool adaptive_mix_basis = effect_mix_basis && superlinear_mode == "radial-coefficient-gate";
+	if (HasOpt(opts, "effect-radial-layout") && superlinear_mode == "pure-w-channelwise")
 		ERROR("--effect-radial-layout requires coordination-effect.");
 	if (effect_mix_basis && scaling_map != "K" && scaling_map != "LK")
 		ERROR("--effect-radial-layout=mix-basis requires --scaling-map=K or LK.");
@@ -1289,7 +1290,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		ERROR("--adaptive-radial-activation must be none or tanh.");
 	const int outer_channel_block_size = StrictNonnegativeIntOpt(opts, "outer-channel-block-size", 0);
 	const bool grouped_outer = outer_channel_block_size > 0;
-	const bool adaptive_v17 = adaptive_projection == "shared-o" || (grouped_outer && radial_coefficient_gate) || adaptive_shared_n_rank != 1 || adaptive_activation != "none";
+	const bool adaptive_v17 = adaptive_mix_basis || adaptive_projection == "shared-o" || (grouped_outer && radial_coefficient_gate) || adaptive_shared_n_rank != 1 || adaptive_activation != "none";
 	const bool adaptive_extended = adaptive_projection != "full" || adaptive_amplitude_mode != "shared" || adaptive_v17;
 	if ((HasOpt(opts,"adaptive-radial-projection") || HasOpt(opts,"adaptive-radial-amplitude-mode")
 	    || HasOpt(opts,"adaptive-radial-shared-n-rank") || HasOpt(opts,"adaptive-radial-activation")) && !radial_coefficient_gate)
@@ -1402,7 +1403,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	    || ((!pure_w_channelwise && !radial_coefficient_gate)
 	        && !grouped_outer && !effect_mix_basis && outer_k_rank > kmax))
 		ERROR("--outer-k-rank must be in [1, --k-max] when enabled.");
-	if (radial_coefficient_gate && outer_k_rank > kmax)
+	if (radial_coefficient_gate && !adaptive_mix_basis && outer_k_rank > kmax)
 		ERROR("--superlinear-mode=radial-coefficient-gate requires O <= raw K.");
 	if (two_layer_gate_k_rank < 0 || (!effect_mix_basis && two_layer_gate_k_rank > kmax))
 		ERROR("--two-layer-gate-k-rank must be in [1, --k-max] when enabled.");
@@ -1454,7 +1455,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	if (two_layer_gate_radial_mixing != "none"
 	    && two_layer_gate_radial_mixing != "full")
 		ERROR("--two-layer-gate-radial-mixing should be 'none' or 'full'.");
-	if (effect_mix_basis
+	if (effect_mix_basis && !adaptive_mix_basis
 	    && (!two_layer_gate_radial_mixing_full || !outer_k_rank_enabled
 	        || !two_layer_gate_k_rank_enabled || two_layer_gate_mode != "mu-scalar-full"
 	        || two_layer_gate_readout || two_layer_residual || two_layer_gate_edge_l1 || multi_layer_gate))
@@ -1463,7 +1464,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	    && (!two_layer_gate_radial_mixing_full || !two_layer_gate_k_rank_enabled))
 		ERROR("pure-w-channelwise requires full radial mixing and a positive gate rank.");
 	if (radial_coefficient_gate
-	    && (two_layer_gate_radial_mixing_full || !two_layer_gate_k_rank_enabled))
+	    && ((two_layer_gate_radial_mixing_full && !adaptive_mix_basis) || !two_layer_gate_k_rank_enabled))
 		ERROR("radial-coefficient-gate requires adaptive coefficients, no legacy radial mixing, and a positive gate rank.");
 	if (HasOpt(opts, "two-layer-gate-radial-mixing")
 	    && !two_layer_gate_radial_mixing_full)
@@ -1648,7 +1649,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
 	ofs << "version = "
-	    << (effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
+	    << (adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << "\n";
 	ofs << "potential_name = " << name << "\n";
 	ofs << "scaling = " << scaling << "\n";
@@ -1780,7 +1781,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		// prototype, whose reader does not know the generic rank field.
 		if (outer_k_rank != 1)
 			ofs << "outer_k_rank = " << outer_k_rank << "\n";
-		if (effect_mix_basis || effect_tanh || legacy_v18 || (grouped_outer && !radial_coefficient_gate)) {
+		if (!adaptive_mix_basis && (effect_mix_basis || effect_tanh || legacy_v18 || (grouped_outer && !radial_coefficient_gate))) {
 			ofs << "outer_channel_mode = "
 			    << (grouped_outer ? "grouped-cross" : (outer_same_channel_mode ? "same-channel" : "cross-channel")) << "\n";
 			if (grouped_outer) ofs << "outer_channel_block_size = " << outer_channel_block_size << "\n";
@@ -1796,14 +1797,14 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 				    << (grouped_outer ? "grouped-cross" : (outer_same_channel_mode ? "same-channel" : "cross-channel"))
 				    << "\n";
 				if (grouped_outer) ofs << "outer_channel_block_size = " << outer_channel_block_size << "\n";
-			ofs << "outer_radial_mode = adaptive-coefficients\n";
+			ofs << "outer_radial_mode = " << (adaptive_mix_basis ? "adaptive-mix-basis" : "adaptive-coefficients") << "\n";
 				if (readout_mode == "species" || tensor_message_lmax > 0 || adaptive_extended || joint_readout)
 					ofs << "readout_mode = " << readout_mode << "\n";
-				if (adaptive_extended || joint_readout) {
+				if (adaptive_mix_basis || adaptive_extended || joint_readout) {
 					ofs << "adaptive_radial_projection = " << adaptive_projection << "\n";
 					ofs << "adaptive_radial_amplitude_mode = " << adaptive_amplitude_mode << "\n";
 				}
-				if (adaptive_v17) {
+				if (adaptive_mix_basis || adaptive_v17) {
 					ofs << "adaptive_radial_shared_n_rank = " << adaptive_shared_n_rank << "\n";
 					ofs << "adaptive_radial_activation = " << adaptive_activation << "\n";
 				}
@@ -2100,7 +2101,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 				{static_cast<size_t>(adaptive_projection == "shared-o" ? adaptive_rows/outer_k_rank : adaptive_projection == "shared-n" ? adaptive_rows/rb_size*adaptive_shared_n_rank : adaptive_rows), gate_scalar_indices.size()},
 				"Adaptive radial readout count");
 			const int adaptive_amplitudes = CheckedGraphCount(
-				{static_cast<size_t>(adaptive_rows), static_cast<size_t>(adaptive_shared_n_rank), static_cast<size_t>(adaptive_amplitude_mode == "species" ? species_count : 1)},
+				{static_cast<size_t>(adaptive_rows), static_cast<size_t>(adaptive_mix_basis ? kmax : 1), static_cast<size_t>(adaptive_shared_n_rank), static_cast<size_t>(adaptive_amplitude_mode == "species" ? species_count : 1)},
 				"Adaptive radial amplitude count");
 			ofs << "adaptive_radial_amplitude_count = "
 			    << adaptive_amplitudes << "\n";
