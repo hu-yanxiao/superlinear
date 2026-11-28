@@ -592,7 +592,11 @@ template<class DeviceType> class KokkosKernel {
           }
           const int width=d.shared_n?d.latent:d.B;
           const int rows=Gate?1:adaptive?width+1:d.K;
-          for(int k=0;k<rows;++k) {
+          const auto& context=l?angular:scalar;
+          if(adaptive && !context.width){
+            d.radial.template adaptive_mix_direct<Reverse>(r,ti,tj,j,l,a,lanes,d.shared_o,
+              d.projection,d.coeff_adj,angular_seed,context,v,dv);
+          }else for(int k=0;k<rows;++k) {
             double curve[tile],dcurve[tile];
             d.radial.template mix_rows<Gate,Reverse>(r,ti,tj,k,l,a,lanes,l?angular:scalar,curve,dcurve);
             double signal=1.;

@@ -75,6 +75,57 @@ template<class DeviceType> class DeviceRadial {
   KOKKOS_INLINE_FUNCTION void contract(double r,int ti,int tj,int k,int l,
                                      bool gate,const FrozenContext& context,
                                      double& value,double& deriv) const;
+  // The direct Adaptive path combines W and the source response as each
+  // basis value arrives. It needs one recurrence per input k and output
+  // tile, independent of the number of response lanes.
+  template<bool Reverse,int Rows,class Matrix>
+  KOKKOS_INLINE_FUNCTION void adaptive_mix_direct(
+      double r,int ti,int tj,int atom,int l,int first,int lanes,bool shared_o,
+      const Matrix& projection,const Matrix& adjoint,const double (&seed)[Rows],
+      const MixContext& context,double (&value)[Rows],double (&deriv)[Rows]) const {
+    count(false,context.reason);
+    const int nt=mix_shared_n_?mix_width_:1;
+    const int source=mix_species_amplitude_?tj:0;
+    const std::size_t pairs=static_cast<std::size_t>(C_)*C_;
+    const std::size_t stride=static_cast<std::size_t>(K_)*B_;
+    // Common widths accumulate a whole edge in registers before updating
+    // the source. Wider ranks retain the same streaming recurrence.
+    constexpr int cache_width=8;
+    double seeds[Reverse?Rows:1][Reverse?cache_width:1]={};
+    for(int k=0;k<K_;++k){
+      const int mu=k*L_+l;
+      const auto warp=2*static_cast<std::size_t>(sm_==2?k:mu)*pairs+ti*C_+tj;
+      const double pair=coeff_(mu*(B_+C_)+B_+ti)*coeff_(mu*(B_+C_)+B_+tj);
+      stream_basis<Reverse>(r,scale_(warp),scale_(warp+pairs),k,l?angular_:hi_,
+        [&](int n,double basis,double derivative){
+          for(int lane=0;lane<lanes;++lane){
+            const int o=first+lane;
+            const auto row=(l*O_+o)*stride+k*B_+n;
+            const auto amp=(source*static_cast<std::size_t>(L_)*O_*stride+row)*nt;
+            const int pbase=(shared_o?l:l*O_+o)*mix_width_;
+            double coeff=outer_mix_(row);
+            for(int t=0;t<nt;++t){
+              const int h=mix_shared_n_?t:n;
+              const double a=mix_amplitude_(amp+t);
+              coeff+=a*projection(atom,pbase+h);
+              if(Reverse){
+                const double dh=seed[lane]*pair*basis*a;
+                if(mix_width_<=cache_width)seeds[shared_o?0:lane][h]+=dh;
+                else Kokkos::atomic_add(&adjoint(atom,pbase+h),dh);
+              }
+            }
+            value[lane]+=pair*coeff*basis;
+            if(Reverse)deriv[lane]+=pair*coeff*derivative;
+          }
+        });
+    }
+    if(Reverse && mix_width_<=cache_width){
+      for(int lane=0;lane<(shared_o?1:lanes);++lane){
+        const int pbase=(shared_o?l:l*O_+first+lane)*mix_width_;
+        for(int h=0;h<mix_width_;++h)Kokkos::atomic_add(&adjoint(atom,pbase+h),seeds[lane][h]);
+      }
+    }
+  }
   // Exposed for device qualification without table interception.
   KOKKOS_INLINE_FUNCTION void direct_basis(double r,double slope,double shift,
                                           int k,int n,double& v,double& d) const;
@@ -151,17 +202,28 @@ template<class DeviceType> class DeviceRadial {
   template<bool Derivative,int Rows>
   KOKKOS_INLINE_FUNCTION void direct_rows(double r,double slope,double shift,int k,
       const RealView& co,std::size_t base,std::size_t stride,int lanes,
-      double (&value)[Rows],double (&deriv)[Rows],double upper,int n_stride=1,int active_n=-1) const {
+      double (&value)[Rows],double (&deriv)[Rows],double upper) const {
     for(int a=0;a<Rows;++a)value[a]=deriv[a]=0.;
-    const bool cheb=kind_==ChebSSS||kind_==ChebSSS_LMP||kind_==ChebRational||kind_==ChebRational_LMP;
-    const bool lag=kind_==Laguerre||kind_==Laguerre_LMP||kind_==LaguerrePos||kind_==LaguerrePos_LMP||kind_==LaguerreNoenv||kind_==LaguerreNoenv_LMP;
-    if(!cheb&&!lag){for(int n=0;n<B_;++n){double v,d;direct_basis(r,slope,shift,k,n,v,d);
+    stream_basis<Derivative>(r,slope,shift,k,upper,[&](int n,double v,double d){
       for(int a=0;a<lanes;++a){
-        const auto off=base+a*stride+n*n_stride;
-        const double c=(active_n<0||n==active_n)&&off<co.extent(0)?co(off):0;
+        const auto off=base+a*stride+n;
+        const double c=off<co.extent(0)?co(off):0;
         value[a]+=c*v;if(Derivative)deriv[a]+=c*d;
       }
-    }return;}
+    });
+  }
+  template<bool Derivative,class Consumer>
+  KOKKOS_INLINE_FUNCTION void stream_basis(double r,double slope,double shift,int k,
+                                           double upper,const Consumer& consume) const {
+    const bool cheb=kind_==ChebSSS||kind_==ChebSSS_LMP||kind_==ChebRational||kind_==ChebRational_LMP;
+    const bool lag=kind_==Laguerre||kind_==Laguerre_LMP||kind_==LaguerrePos||kind_==LaguerrePos_LMP||kind_==LaguerreNoenv||kind_==LaguerreNoenv_LMP;
+    if(!cheb&&!lag){
+      for(int n=0;n<B_;++n){
+        double v,d;direct_basis(r,slope,shift,k,n,v,d);
+        consume(n,v,d);
+      }
+      return;
+    }
     // Common production families contract a single streaming recurrence. No
     // B-sized thread-local scratch and no repeated O(B^2) polynomial work.
     double f,df;cutoff(r,f,df,upper);double q=0,dq=0,u=0,du=0,v,d;
@@ -177,11 +239,7 @@ template<class DeviceType> class DeviceRadial {
     }
     double pv=0,pd=0;
     for(int n=0;n<B_;++n){
-      for(int a=0;a<lanes;++a){
-        const auto off=base+a*stride+n*n_stride;
-        const double c=(active_n<0||n==active_n)&&off<co.extent(0)?co(off):0;
-        value[a]+=c*v;if(Derivative)deriv[a]+=c*d;
-      }
+      consume(n,v,d);
       if(n+1==B_)break;double nv,nd;
       if(cheb){if(n==0){nv=scaling_*(q*f);nd=scaling_*(dq*f+q*df);}
         else{nv=2*q*v-pv;nd=2*(dq*v+q*d)-pd;}}
@@ -685,21 +743,13 @@ KOKKOS_INLINE_FUNCTION void DeviceRadial<D>::mix_rows(
   const auto& scales=Gate&&gate_scale_.extent(0)?gate_scale_:scale_;
   const auto& weights=Gate?inner_mix_:outer_mix_;
   const std::size_t pairs=static_cast<std::size_t>(C_)*C_,stride=static_cast<std::size_t>(K_)*B_;
-  const bool response=!Gate && adaptive_mix_ && k>0;
-  const int nt=response && mix_shared_n_?mix_width_:1;
-  const int source=response && mix_species_amplitude_?tj:0;
-  const int start=Gate||adaptive_mix_?0:k,end=Gate||adaptive_mix_?K_:k+1;
+  const int start=Gate?0:k,end=Gate?K_:k+1;
   for(int h=start;h<end;++h) {
     const int mu=h*L_+l;
     const auto warp=2*static_cast<std::size_t>(sm_==2?h:mu)*pairs+ti*C_+tj;
     const auto base=(l*rank+first)*stride+h*B_;
     double x[Rows],dx[Rows];
-    if(response){
-      const auto offset=(source*static_cast<std::size_t>(L_)*rank*stride+base)*nt+
-                        (mix_shared_n_?k-1:0);
-      direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,mix_amplitude_,offset,
-                              stride*nt,lanes,x,dx,shell?angular_:hi_,nt,mix_shared_n_?-1:k-1);
-    }else direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,weights,base,stride,lanes,x,dx,shell?angular_:hi_);
+    direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,weights,base,stride,lanes,x,dx,shell?angular_:hi_);
     const double species=Gate?mix_species_(ti*F_+mu)*mix_species_(tj*F_+mu):adaptive_mix_?
       coeff_(mu*(B_+C_)+B_+ti)*coeff_(mu*(B_+C_)+B_+tj):1.;
     for(int a=0;a<lanes;++a){

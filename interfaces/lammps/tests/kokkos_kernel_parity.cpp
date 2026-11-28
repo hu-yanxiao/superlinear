@@ -52,7 +52,16 @@ int main(int argc,char**argv){if(argc<2){std::cerr<<"Usage: kokkos-kernel-parity
   Kokkos::deep_copy(gpu.positions,xx);Kokkos::deep_copy(gpu.types,tt);Kokkos::deep_copy(gpu.offsets,oo);Kokkos::deep_copy(gpu.neighbors,nn);
   double error=0.;
   for(int step=0;step<2;++step){cpu.begin(5,5,types,edges);cpu.outer();const auto&reference=cpu.finish();gpu.begin();gpu.outer();gpu.finish();Kokkos::fence();
-    auto e=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.site_energy);auto f=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.force);auto v=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.virial);double energy=0.;for(int i=0;i<5;++i){energy+=e(i);error=std::max(error,std::abs(e(i)-reference.site_energy[i])/(1.+std::abs(reference.site_energy[i])));for(int q=0;q<3;++q)error=std::max(error,std::abs(f(i,q)-reference.force[i][q])/(1.+std::abs(reference.force[i][q])));}for(int q=0;q<6;++q){double z=0;for(int i=0;i<5;++i)z+=v(i,q);error=std::max(error,std::abs(z-reference.virial[q])/(1.+std::abs(reference.virial[q])));}if(gpu.error_code())throw std::runtime_error("device geometry error");std::cout<<std::setprecision(17)<<"step "<<step<<" energy "<<energy<<" reference "<<reference.energy<<" relative_max "<<error<<" bytes "<<gpu.memory_usage()<<'\n';
+    auto e=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.site_energy);auto f=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.force);auto v=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),gpu.virial);double energy=0.;for(int i=0;i<5;++i){energy+=e(i);error=std::max(error,std::abs(e(i)-reference.site_energy[i])/(1.+std::abs(reference.site_energy[i])));for(int q=0;q<3;++q)error=std::max(error,std::abs(f(i,q)-reference.force[i][q])/(1.+std::abs(reference.force[i][q])));}for(int q=0;q<6;++q){double z=0;for(int i=0;i<5;++i)z+=v(i,q);error=std::max(error,std::abs(z-reference.virial[q])/(1.+std::abs(reference.virial[q])));}if(!step && std::getenv("SUS2_TEST_EMIT_EFS")){
+      std::cout<<std::setprecision(17)<<"KOKKOS_EFS "<<energy;
+      for(int i=0;i<5;++i)for(int q=0;q<3;++q)std::cout<<" "<<f(i,q);
+      for(int q=0;q<6;++q){
+        double sum=0.;for(int i=0;i<5;++i)sum+=v(i,q);
+        std::cout<<" "<<sum;
+      }
+      std::cout<<'\n';
+    }
+    if(gpu.error_code())throw std::runtime_error("device geometry error");std::cout<<std::setprecision(17)<<"step "<<step<<" energy "<<energy<<" reference "<<reference.energy<<" relative_max "<<error<<" bytes "<<gpu.memory_usage()<<'\n';
   }
   // Simulate two owner partitions and a rank with no owned atoms. The engine
   // must expose source adjoints on ghost slots before its inner reverse.
