@@ -39,28 +39,33 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 |---|---|---|
 | `model.kind` | `superlinear-mode` | 默认 `coordination-adaptive`；`coordination-effect`（可简写 `effect`）选择 Effect；`static-radial` 默认关闭配位层；显式 `coordination.enabled: false` 也可选择静态模型 |
 | `model.name` | `potential-name` | 模型名称；原生默认名称 |
-| `model.elements` 或顶层 `elements` | `species-count` | 按 CFG type 顺序的元素列表；推导元素数，不启用 ZBL、不改 CFG 类型 |
+| `model.elements` 或顶层 `elements` | `elements` | 按 CFG type 0,1,… 顺序指定元素，用于推导元素数和初始化径向 scaling |
+| `model.scaling_init` | `scaling-init` | `auto`（默认）、`element-radii` 或 `legacy` |
 | `model.species_count` | `species-count` | 不提供元素表时可单独指定；默认 2；和元素表冲突时报错 |
 | `model.l_max` | `l-max` | 最大角动量 L；C++ 支持 0..6；默认 3 |
 | `model.radial_channels` | `k-max` | K；默认 3 |
 | `model.neighbor_cutoff` | `cutoff` | 邻域截断，单位 Å；默认 7.5 |
+| `model.angular_cutoff` | `angular-cutoff` | l>0 截断；省略等于 neighbor_cutoff，须满足 0 < angular_cutoff <= neighbor_cutoff |
+| `model.radial.layout` | `effect-radial-layout` | Effect 和 Adaptive 可选 `legacy`（默认）或 `mix-basis`，同时选择内层和外层的径向参数布局 |
 | `model.radial.basis` | `radial-basis-type` | `chebyshev-sss`（默认）、`laguerre-log1p` |
 | `model.radial.basis_size` | `radial-basis-size` | 径向基函数数 N；默认 10 |
 | `model.radial.basis_scale` | `scaling` | 全局径向基缩放；默认 0.01 |
 | `model.radial.reference_min_distance` | `min-dist` | 径向基参考下界，单位 Å；默认 1.5；不是强制排斥或数据过滤阈值 |
 | `model.radial.warp_sharing` | `scaling-map` | `L`、`K`、`LK`（默认）；兼容 `angular`→L、`channel`→K、`channel-angular`→LK；只控制距离坐标变换的共享方式 |
 | `model.coordination.enabled` | 输入适配层开关 | 默认 true；false 选择无 gate 的静态径向模型，不是冻结已有 U |
+| `model.coordination.gate_projection` | `effect-gate-projection` | Effect 专用；`linear`（默认）或 `tanh-gate` |
 | `model.coordination.channels` | `two-layer-gate-k-rank` | R；默认 K |
 | `model.coordination.body_order` | `two-layer-gate-body-order` | 配位环境多体阶数，2..6；默认相互作用多体阶数 |
 | `model.coordination.channel_coupling` | `two-layer-gate-factor-pruning` | `cross`→q-total（默认），`diagonal`→same-k |
 | `model.coordination.distance_warp` | `two-layer-gate-decoupled-scaling` | `shared`（默认）或 `independent`；shared 时不传这个存在即启用的旧开关 |
 | `model.coordination.tensor_l_max` | `tensor-message-lmax` | 0（默认）、1、2，且不超过 L |
+| `model.interaction.channel_block_size` | `outer-channel-block-size` | 可选正整数，须整除 O；启用 grouped-cross 外层图，可允许 O>K |
 | `model.interaction.channels` | `outer-k-rank` | O；必须显式提供，避免误用旧架构的默认 0 |
 | `model.interaction.body_order` | `body-order` | 相互作用多体阶数，2..6；默认 5 |
 | `model.interaction.channel_coupling` | `sh-factor-pruning` | Adaptive / Effect 默认 `diagonal`→same-k，可选 `cross`→q-total；静态 ranked 模式仅 `cross`，也是该模式的默认值 |
 | `model.angular_limit_by_body_order` | `body-l-max` | 如 `{2: 3, 3: 3, 4: 2, 5: 1}`；2..5 必须齐全，六体模型还需 6；也作用于配位图，保持原生语义 |
-| `model.response.layout` | `adaptive-radial-projection` | `full`（默认）、`shared-n`；兼容 `per-basis`→full、`shared-latent`→shared-n |
-| `model.response.latent_channels` | `adaptive-radial-shared-n-rank` | 共享投影数 d；默认 1；full 只能 1，shared-n 要求 1..N |
+| `model.response.layout` | `adaptive-radial-projection` | `full`（默认）、`shared-n`、`shared-o`（跨 O 共享）；兼容 `share-o`→shared-o、 `per-basis`→full、`shared-latent`→shared-n |
+| `model.response.latent_channels` | `adaptive-radial-shared-n-rank` | 共享投影数 d；默认 1；full/shared-o 只能 1，shared-n 要求 1..N |
 | `model.response.activation` | `adaptive-radial-activation` | `linear`→none（默认）、`tanh` |
 | `model.response.element_mode` | `adaptive-radial-amplitude-mode` | `shared`（默认）、`source-element`→species；响应幅度按来源邻居元素区分 |
 | `model.readout.element_mode` | `readout-mode` | `shared`（默认）、`per-element`→species；能量读出按中心原子元素区分 |
@@ -107,6 +112,18 @@ model:
 跨 n 共享不删除径向基 n。`latent_channels` 增大也不自动变成 `full`，
 两者仍是不同参数布局。以上结构在新模型初始化时确定；续训继承 checkpoint。
 
+## 按元素对初始化径向 scaling
+
+在新模型的 YAML 中写 `model.elements: [H, O]`，即指定 CFG type 0 对应 H、type 1 对应 O。默认 `auto` 在给定元素且未手动指定半径或斜率区间时启动元素半径初始化。平面 CLI 的对应参数是 `--elements=H,O`。
+
+对 `scal × (r − s)`，令 `C` 为两个元素的共价半径之和，`V` 为自由原子 vdW 半径之和，单位均为 Å。对于共享方式 `K` 或 `LK`，当 `K > 1` 时令 `t = k/(K−1)`，其中 k 从零起算。每个通道取 `scal = 3−2t`，`s = (1−t)C+tV`。同一 k 的各个 l 使用相同初值。`L`、`pair` 和 `K=1` 取 `t=0`。新模型的独立内层 scaling 也采用同一规则。训练可以继续更新这些初值，径向截断仍由模型的截断参数决定。
+
+例如 H–O 在 `K=6` 下的 `scal` 为 3、2.6、2.2、1.8、1.4、1；`s` 从 0.95 Å 等距增至 3.38922 Å。改动 CFG type 顺序时，相应调整输入元素列表。
+
+若只给 `species_count`，`auto` 沿用原初始化。提供已有的 `--scal-range` 或 `--s-range` 时，`auto` 采用旧式自定义区间；显式 `element-radii` 与这两个选项冲突。`legacy` 可显式选择原有行为。续训直接使用模型保存的系数。
+
+两端内置同一份 H–Og 共 118 元素的数据。共价半径取单键值，vdW 半径取自由原子平衡值；Lv 用后续文献的中性原子极化率 76.0 a.u. 按 vdW 论文式 (9) 换算。[共价半径](https://doi.org/10.1002/chem.200800987) · [vdW 半径，补充表 S1](https://doi.org/10.1021/acs.jctc.4c00784) · [Lv 极化率，表 X](https://doi.org/10.1103/7nqz-3ddv)
+
 ## Effect 配位模型
 
 完整示例见 [Effect 训练输入](../examples/grouped-native-effect-train.yaml)。
@@ -150,6 +167,93 @@ per-element: E_i = s_Z + h_Z + sum_q d_Zq Phi_iq
 warmup，但不插入历史额外 75 步 pretraining。Effect 续训显式指定该 profile 并省略
 `model.*`；不会隐式改写 checkpoint 的结构。新模型支持 same / random 初始化。
 径向平滑及 readout/gate L2 可调，省略时保留原生默认；Adaptive 固定协议不变。
+
+### 可选的 tanh-gate 投影
+
+只在新 Effect 模型初始化时设置 `model.coordination.gate_projection: tanh-gate`。
+省略仍使用旧 `linear` 投影；续训继承保存的结构，不能用此选项切换已有模型。
+标准 neighbor / additive-node、单层 full scalar gate 使用无 bias 的公式：
+
+```text
+S_j ∈ R^Q
+h_j = tanh(Wdown S_j)                 Wdown: [K,Q]
+f_j = Wup h_j                         Wup:   [D,K]
+v_j = v0_j + alpha_j ⊙ f_j
+```
+
+Q 是配位图的标量数，K 是原始 `radial_channels`，不是配位投影 R；
+D 是径向信号宽度 `radial_funcs_count`。`v0_j` 与 `alpha_j` 是已有 additive-node
+元素系数；它们不属于 MLP bias。tanh 只作用于隐藏层。两矩阵均可训练，并以非零、
+打破隐藏通道对称性的 fan-in 缩放初始化。参数段顺序为 row-major Wdown 后 Wup，
+总数 KQ+DK；非默认模型显式写 `effect_gate_projection = tanh-gate` 和版本 1.11.0。
+
+以下可独立用于 `init-sh`；元素顺序仍需与之后的 CFG type 对应：
+
+```yaml
+schema_version: 1
+model:
+  kind: coordination-effect
+  elements: [H, O]
+  l_max: 1
+  radial_channels: 4
+  neighbor_cutoff: 6.5
+  angular_cutoff: 5.0             # 省略或设为 6.5 即单截断
+  radial:
+    basis_size: 4
+  coordination:
+    gate_projection: tanh-gate
+    channels: 2
+    body_order: 3
+  interaction:
+    channels: 4
+    channel_block_size: 2        # 可省略；此处启用真实 grouped-cross
+    body_order: 3
+    channel_coupling: cross
+  readout:
+    element_mode: per-element   # shared 也支持，只改变中心元素能量读出
+output:
+  model: effect-tanh.sus2
+```
+
+保存为 `effect-tanh.yaml` 后运行 `bin/mlp-sus2 init-sh effect-tanh.yaml`。
+双截断分别作用于 l=0 与全部 l>0，两层共用这对截断；它们与 gate 投影、
+shared/per-element 能量读出独立选择。原生旧 CLI 对应
+`--effect-gate-projection=tanh-gate --cutoff=6.5 --angular-cutoff=5.0 --readout-mode=species`，
+还需按原用法提供 ranked full scalar Effect 的其他初始化选项。
+
+### Mix-basis 径向层
+
+在 Effect 训练输入的 `model.radial` 中加入 `layout: mix-basis` 和
+`warp_sharing: K` 或 `LK`。下面的局部配置可合入前面的 Effect 示例。
+
+```yaml
+model:
+  kind: coordination-effect
+  radial:
+    layout: mix-basis
+    warp_sharing: LK
+```
+
+内层与外层各自训练一个完整径向权重张量。记 `B_in`、`B_out` 为按元素对和
+K/LK 规则变换的径向基，`p_in` 为内层元素乘子，`g_ij` 为包含元素乘子的
+Effect 配位调制。每条有向邻接边对球谐矩的贡献为
+
+```text
+inner[l,r,m] += Y[l,m](rhat_ij) * sum_{k,n} W_in[l,r,k,n] * B_in[l,k,n](r_ij) * p_in[ij,l,k]
+outer[l,o,m] += Y[l,m](rhat_ij) * sum_{k,n} W_out[l,o,k,n] * B_out[l,k,n](r_ij) * g_ij[l,k]
+```
+
+`W_in` 的形状为 `[L+1,R,K,N]`，`W_out` 为 `[L+1,O,K,N]`。
+外层调制对同一 `(l,k)` 的所有 n 共用。两层支持各自的 cross/diagonal 乘积图、
+共享或独立距离变换，以及单截断或双截断。Effect gate 可用 `linear` 或
+`tanh-gate`，外层能量读出可用 `shared` 或 `per-element`。C++ runtime 支持
+L=0..4，R 和 O 可大于 K。
+
+原生 CLI 使用 `--effect-radial-layout=mix-basis --scaling-map=LK`。
+`initialization.parameters: same` 从现有分解形式的 0.01 径向系数初始化，
+当 R 或 O 大于 K 时按 K 循环分配额外通道；`random` 使用带 fan-in 缩放的
+随机矩阵。模型用 `version = 1.12.0` 保存两块完整权重。续训沿用 checkpoint 中
+保存的布局。该格式支持原生 C++ 和 PT，现有 GPUMD 与嵌入式 LAMMPS 读取器尚未支持。
 
 ## 不使用配位效应层
 
@@ -283,7 +387,7 @@ YAML 路径相对 YAML 所在目录解析；仅通过 CLI 新添的路径相对�
 广播，所有进程使用同一目录；用户仍可显式指定 `output.directory`。
 新模型输出（包括初始化、检查点、临时原子写入和归档）必须以 `.sus2` 结尾；
 历史模型文件仍可读取，不修改内部模型格式或已有文件。
-续训配置中不再写 `model.*` / `elements`，直接继承 checkpoint 架构。
+续训从 checkpoint 继承架构和系数。可选的 `model.elements` 用于核对已保存的 type 顺序，`model.scaling_init` 可用于核对已保存的策略。其余架构字段只在新建模型时指定。
 实际执行前拒绝复用或覆盖已存在的输出文件，拒绝输出互相重名或等于输入。
 该检查用于避免意外覆盖，不是并发作业锁；两个作业应使用不同输出目录。
 MPI 启动时，所有进程完成这些检查后才开始执行命令，避免较慢进程把
@@ -351,3 +455,10 @@ MPI 启动回归会故意延迟一个进程，检查正常/延迟/旧 CLI 的模
   MPI 回归全部通过。只增加启动同步和 rank 异常信息，未修改训练数学。
 - 服务端资格记录：
   `/work/phy-weigw/20260321_Test/superlinear-grouped-mpi-qualified-20261004/logs/`。
+
+
+Adaptive 的 `model.radial.layout=mix-basis` 使用 1.13.0 模型格式。内层系数按
+`[l,r,k,n]` 排列。外层基线 W 按 `[l,o,k,n]` 排列，响应幅度 A 按
+`[species 或 1,l,o,k,n,t]` 排列。每个 k 使用自己的元素因子和径向基，
+再对 k、n 求和。full、shared-o、shared-n 保持原有响应投影维度。
+支持 K 和 LK 两种距离映射，R 和 O 可以大于 K。

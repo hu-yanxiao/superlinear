@@ -4,6 +4,7 @@
  *   See the LICENSE file for details.
  */
 
+#include "../../src/scaling_initialization.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -518,6 +519,8 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"sh-factor-pruning",
 			"readout-mode",
 			"joint-readout",
+			"effect-gate-projection",
+			"effect-radial-layout",
 			"adaptive-radial-projection",
 			"adaptive-radial-amplitude-mode",
 			"adaptive-radial-shared-n-rank",
@@ -551,6 +554,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 							"two-layer-gate-radial-mixing",
 							"two-layer-gate-edge-l1",
 							"two-layer-gate-readout",
+                            "inner-readout",
 							"outer-k-rank",
 							"outer-k-rank1",
 							"superlinear-mode",
@@ -1896,7 +1900,8 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	if (explicit_trainable_groups && trainable_groups.empty())
 		ERROR("--trainable-groups must be a nonempty comma-separated allowlist");
 	const bool two_layer_gate_readout_linear_init =
-		opts["two-layer-gate-readout-linear-init"] != "";
+		opts["two-layer-gate-readout-linear-init"] != ""
+		|| (opts["inner-readout-linear-init"] != "" && opts["inner-readout-linear-init"] != "false");
 	int do_lin_step_limit = 1000;
 	if (opts["do-lin-steps"] != "")
 		do_lin_step_limit = stoi(opts["do-lin-steps"]);
@@ -2270,6 +2275,42 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			end = 10;
 		}
 	}
+	const bool elements_provided = opts.count("elements") != 0;
+	const auto requested_elements = ScalingInitialization::Elements(
+		elements_provided ? opts.at("elements") : "", elements_provided);
+	if (!requested_elements.empty() && !mtpr.scaling_elements_.empty() && requested_elements != mtpr.scaling_elements_)
+		ERROR("--elements conflicts with the saved type order");
+	if (!requested_elements.empty() && static_cast<int>(requested_elements.size()) != mtpr.species_count)
+		ERROR("--elements count must match saved species_count");
+	ScalingInitialization::CheckZBL(requested_elements.empty() ? mtpr.scaling_elements_ : requested_elements,
+		zbl_options.atomic_numbers);
+	const bool explicit_scaling_initialization = elements_provided || !opts["scaling-init"].empty();
+	if (mtpr.HasCompleteParameters()) {
+		if (!opts["scaling-init"].empty() && opts["scaling-init"] != "auto" && opts["scaling-init"] != mtpr.scaling_init_mode_)
+			ERROR("Continuation cannot change the saved scaling-init policy; warp coefficients are inherited");
+		if (!requested_elements.empty() && mtpr.scaling_elements_.empty())
+			mtpr.ConfigureScalingInitialization(requested_elements, mtpr.scaling_init_mode_);
+	} else if (explicit_scaling_initialization || custom_scal_range || custom_s_range) {
+		auto initialization_options = opts;
+		if (initialization_options["elements"].empty() && !mtpr.scaling_elements_.empty()) {
+			std::string symbols;
+			for (const auto& symbol : mtpr.scaling_elements_) {
+				if (!symbols.empty()) symbols += ",";
+				symbols += symbol;
+			}
+			initialization_options["elements"] = symbols;
+			if (initialization_options["scaling-init"].empty() && !custom_scal_range && !custom_s_range)
+				initialization_options["scaling-init"] = mtpr.scaling_init_mode_;
+		}
+		if (!elements_provided && initialization_options["elements"].empty())
+			initialization_options.erase("elements");
+		const auto initialization = ScalingInitialization::Resolve(initialization_options);
+		mtpr.ConfigureScalingInitialization(initialization.elements, initialization.mode);
+		mtpr.InitializeDefaultScalingCoeffs();
+		if (prank == 0)
+			std::cout << "new-model scaling initialization: " << initialization.mode
+				<< ((custom_scal_range || custom_s_range) ? " (explicit manual ranges select legacy)" : "") << std::endl;
+	}
 	if (zbl_options.enabled) {
 		if (static_cast<int>(zbl_options.atomic_numbers.size()) != mtpr.species_count)
 			ERROR("--zbl-elements count should match species_count");
@@ -2291,7 +2332,8 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		const bool legacy_profile = opts.at("grouped-profile") == "native-effect-v1"
 			|| opts.at("grouped-profile") == "native-legacy-v1";
 		const bool legacy_model = mtpr.IsSHPotential() && mtpr.TwoLayerGateEnabled()
-			&& !adaptive_pytorch_profile && !mtpr.OuterUsesPureRadialMatrix()
+			&& !adaptive_pytorch_profile
+			&& (!mtpr.OuterUsesPureRadialMatrix() || mtpr.EffectUsesMixBasis())
 			&& !mtpr.MultiLayerGateEnabled() && !mtpr.TwoLayerResidualEnabled()
 			&& !mtpr.TensorMessageEnabled() && !mtpr.JointReadoutEnabled();
 		if (static_profile ? !static_radial_model : (legacy_profile ? !legacy_model : !adaptive_pytorch_profile))
@@ -2330,7 +2372,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		    || !std::isfinite(weight_stdd) || weight_stdd < 0.0)
 			ERROR("--std-weight and --stdd-weight must be finite and non-negative");
 		if (do_lin || do_lin_rescale || fine_tune || two_layer_residual_staged
-		    || two_layer_gate_readout_linear_init || mindist_update
+		    || mindist_update
 		    || !fixed_atomic_energies.empty() || guard_compression_options.enabled)
 			ERROR("Adaptive PyTorch profile does not use legacy linear warmup/refits, sign repair, "
 			      "fixed atomic-energy penalties, or compression penalties");
@@ -2362,7 +2404,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	if (balanced_pure_w_init) {
 		if (maxits < 0)
 			ERROR("Balanced pure-W initialization requires --max-iter >= 0");
-		if (!mtpr.OuterUsesPureRadialMatrix())
+		if (!mtpr.OuterUsesPureRadialMatrix() || mtpr.EffectUsesMixBasis())
 			ERROR("--pure-w-initialization=balanced requires a pure-W channelwise model");
 		if (loaded_complete_parameters)
 			ERROR("Balanced pure-W initialization only accepts an incomplete fresh seed; "
@@ -2435,8 +2477,9 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			ERROR("--scaling-map must match the loaded model; changing K/L/LK/pair topology requires a new init-sh model");
 	}
 	const bool requested_multi_layer_gate = opts["multi-layer-gate"] != "";
+	const bool requested_inner_readout = opts["inner-readout"] != "" && opts["inner-readout"] != "false";
 	const bool requested_two_layer_gate_readout =
-		opts["two-layer-gate-readout"] != "";
+		opts["two-layer-gate-readout"] != "" || requested_inner_readout;
 	const bool requested_two_layer_gate_radial_mixing =
 		two_layer_gate_radial_mixing == "full";
 	const bool requested_two_layer_gate =
@@ -2477,10 +2520,17 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		ERROR("--superlinear-mode should be legacy, pure-w-channelwise, or radial-coefficient-gate");
 	if (!requested_superlinear_mode.empty()
 	    && (((requested_superlinear_mode == "pure-w-channelwise")
-	         != (mtpr.OuterUsesPureRadialMatrix() && mtpr.OuterUsesSameChannelGraph()))
+	         != (mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis()))
 	        || ((requested_superlinear_mode == "radial-coefficient-gate")
 	            != mtpr.OuterUsesAdaptiveRadialCoefficients())))
 		ERROR("--superlinear-mode must match the loaded model; changing the outer graph requires init-sh/inline initialization");
+	if (!opts["effect-radial-layout"].empty()
+	    && ((mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis())
+	        || opts["effect-radial-layout"] != (mtpr.EffectUsesMixBasis() ? "mix-basis" : "legacy")))
+		ERROR("--effect-radial-layout must match the saved Effect architecture");
+	if (!opts["effect-gate-projection"].empty()
+	    && opts["effect-gate-projection"] != mtpr.EffectGateProjection())
+		ERROR("--effect-gate-projection must match the saved architecture; initialize a new model to change it");
 		if (!opts["readout-mode"].empty()) {
 			if (opts["readout-mode"] != "shared" && opts["readout-mode"] != "species")
 				ERROR("--readout-mode should be shared or species");
@@ -2494,6 +2544,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 				if (mtpr.JointReadoutEnabled()) ERROR("--joint-readout=false cannot remove a trained head during resume");
 			} else ERROR("--joint-readout must be true or false");
 		}
+		if (opts["adaptive-radial-projection"] == "share-o") opts["adaptive-radial-projection"] = "shared-o";
 		if (!opts["adaptive-radial-projection"].empty()
 		    && (!mtpr.OuterUsesAdaptiveRadialCoefficients()
 		        || opts["adaptive-radial-projection"] != mtpr.AdaptiveRadialProjection()))
@@ -2544,12 +2595,12 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	    && requested_two_layer_gate_k_rank != mtpr.TwoLayerGateKRank())
 		ERROR("--two-layer-gate-k-rank must match the loaded model; changing rank requires init-sh/inline initialization");
 	if (mtpr.OuterKRankEnabled()
-	    && (requested_two_layer_gate_readout
+	    && ((requested_two_layer_gate_readout && !requested_inner_readout)
 	        || requested_multi_layer_gate
 	        || requested_two_layer_residual))
 		ERROR("--outer-k-rank is not compatible with readout, multi-layer gate, or residual options");
 	if (mtpr.TwoLayerGateKRankEnabled()
-	    && (requested_two_layer_gate_readout
+	    && ((requested_two_layer_gate_readout && !requested_inner_readout)
 	        || requested_multi_layer_gate
 	        || requested_two_layer_residual))
 		ERROR("--two-layer-gate-k-rank is not compatible with readout, multi-layer gate, or residual options");
@@ -2655,7 +2706,10 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			ERROR("--two-layer-gate-readout first version supports one gate only");
 		if (mtpr.TwoLayerGateEdgeL1Enabled())
 			ERROR("--two-layer-gate-readout first version does not include edge-L1");
-		if (!mtpr.TwoLayerGateReadoutEnabled()) {
+		if (requested_inner_readout) {
+			mtpr.EnableInnerReadout();
+			gate_readout_upgrade = true;
+		} else if (!mtpr.TwoLayerGateReadoutEnabled()) {
 			mtpr.EnableTwoLayerGateReadout();
 			gate_readout_upgrade = true;
 		}
@@ -2743,6 +2797,8 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	    && guard_compression_options.block_monotonic_weight > 0.0)
 		ERROR("--guard-compression-block-monotonic-weight is not compatible with gate readout; set it to 0 or disable gate readout");
 	if (two_layer_gate_readout_linear_init) {
+		if (adaptive_pytorch_profile && !mtpr.TwoLayerGateReadoutIncludesConstant())
+			ERROR("Adaptive linear initialization requires --inner-readout and its constant-plus-scalar head");
 		if (!loaded_complete_parameters)
 			ERROR("--two-layer-gate-readout-linear-init requires a complete trained checkpoint");
 		if (!mtpr.TwoLayerGateReadoutEnabled())
@@ -2835,7 +2891,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	if (prank == 0 && direct_outer_radial_mode)
 		std::cout << (mtpr.OuterUsesAdaptiveRadialCoefficients()
 		                  ? "radial-coefficient-gate"
-		                  : "pure-w-channelwise")
+		                  : mtpr.EffectUsesMixBasis() ? "effect-mix-basis" : "pure-w-channelwise")
 		          << ": legacy outer radial norm/orthogonality penalty disabled; "
 		          << "distance-matrix smoothness regularizes physical radial response."
 		          << std::endl;
@@ -3264,8 +3320,9 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 					generator, radial_mixing_init_scale);
 			}
 			if (mtpr.OuterUsesPureRadialMatrix())
-				std::cout << "Pure-W random initialization: independent gate rows and physical W; "
-				          << "unused R unchanged, W scale="
+				std::cout << (mtpr.EffectUsesMixBasis()
+				              ? "Effect mix-basis random initialization: dense inner and outer W, W_out scale="
+				              : "Pure-W random initialization: independent gate rows and physical W; unused R unchanged, W scale=")
 				          << (custom_radial_mixing_init_scale ? radial_mixing_init_scale : 5e-3)
 				          << std::endl;
 		}
@@ -3297,10 +3354,11 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	    && mtpr.OuterUsesPureRadialMatrix()) {
 		// Initialization-only pure-W runs export the supplied physical seed,
 		// before shift, linear warmup, rescaling or optimizer setup can change it.
-		save_model_atomically_collective(trained_fnm, "pure-W same initial model");
+		save_model_atomically_collective(trained_fnm, "distance-matrix same initial model");
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] "
-			          << "Pure-W same initial snapshot saved to " << trained_fnm
+			          << (mtpr.EffectUsesMixBasis() ? "Effect mix-basis" : "Pure-W")
+			          << " same initial snapshot saved to " << trained_fnm
 			          << " (no parameter reset or linear solve)" << std::endl;
 		}
 		trainer.shift(do_shift);

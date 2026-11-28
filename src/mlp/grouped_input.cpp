@@ -28,28 +28,36 @@ const Rule rules[] = {
     {"model.l_max", "l-max", "int"},
     {"model.radial_channels", "k-max", "positive-int"},
     {"model.neighbor_cutoff", "cutoff", "positive-real"},
+    {"model.angular_cutoff", "angular-cutoff", "positive-real"},
+    {"model.radial.layout", "effect-radial-layout", "legacy=legacy|mix-basis=mix-basis"},
     {"model.radial.basis", "radial-basis-type", "chebyshev-sss=RBChebyshev_sss|laguerre-log1p=RBLaguerre_log1p"},
     {"model.radial.basis_size", "radial-basis-size", "positive-int"},
     {"model.radial.basis_scale", "scaling", "positive-real"},
     {"model.radial.reference_min_distance", "min-dist", "nonnegative-real"},
     {"model.radial.warp_sharing", "scaling-map", "L=L|K=K|LK=LK|pair=pair|angular=L|channel=K|channel-angular=LK"},
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
+    {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
     {"model.coordination.channels", "two-layer-gate-k-rank", "positive-int"},
     {"model.coordination.body_order", "two-layer-gate-body-order", "positive-int"},
     {"model.coordination.channel_coupling", "two-layer-gate-factor-pruning", "cross=q-total|diagonal=same-k"},
     {"model.coordination.distance_warp", "two-layer-gate-decoupled-scaling", "shared=false|independent=true"},
     {"model.coordination.tensor_l_max", "tensor-message-lmax", "int"},
+    {"model.interaction.channel_block_size", "outer-channel-block-size", "positive-int"},
     {"model.interaction.channels", "outer-k-rank", "positive-int"},
     {"model.interaction.body_order", "body-order", "positive-int"},
     {"model.interaction.channel_coupling", "sh-factor-pruning", "diagonal=same-k|cross=q-total"},
-    {"model.response.layout", "adaptive-radial-projection", "full=full|shared-n=shared-n|per-basis=full|shared-latent=shared-n"},
+    {"model.response.layout", "adaptive-radial-projection", "full=full|shared-n=shared-n|shared-o=shared-o|share-o=shared-o|per-basis=full|shared-latent=shared-n"},
     {"model.response.latent_channels", "adaptive-radial-shared-n-rank", "positive-int"},
     {"model.response.activation", "adaptive-radial-activation", "linear=none|tanh=tanh"},
     {"model.response.element_mode", "adaptive-radial-amplitude-mode", "shared=shared|source-element=species"},
     {"model.readout.element_mode", "readout-mode", "shared=shared|per-element=species"},
+    {"model.readout.inner", "inner-readout", "bool"},
     {"model.readout.joint", "joint-readout", "bool"},
+    {"initialization.inner_readout_linear", "inner-readout-linear-init", "bool"},
     {"initialization.parameters", "init-params", "same=same|random=random"},
     {"initialization.seed", "init-random-seed", "seed"},
+    {"initialization.scaling_init", "scaling-init", "auto=auto|legacy=legacy|element-radii=element-radii"},
+    {"model.scaling_init", "scaling-init", "auto=auto|legacy=legacy|element-radii=element-radii"},
     {"initialization.warp_slope_endpoints", "scal-range", "pair"},
     {"initialization.warp_shift_endpoints", "s-range", "pair"},
     {"training.iterations", "max-iter", "int"},
@@ -343,7 +351,7 @@ void ValidateLegacyOptions(const Values& opts, bool static_profile, bool legacy_
     // Grouped input is deliberately narrower than the historical CLI. Do not
     // let a typo, an Adam flag or a legacy-only control be silently ignored.
     std::set<std::string> allowed = {"init-sh", "max-dist", "bfgs-conv-tol", "bfgs-trace-file",
-        "body-l-max", "std-weight", "stdd-weight"};
+        "body-l-max", "std-weight", "stdd-weight", "elements"};
     for (const Rule& r : rules) if (r.option[0] != '@') allowed.insert(r.option);
     if (static_profile || legacy_profile)
         for (const char* key : {"radial-smooth", "radial-smooth-grid", "scalar-head-l2"}) allowed.insert(key);
@@ -361,6 +369,12 @@ void ValidateLegacyOptions(const Values& opts, bool static_profile, bool legacy_
             while (std::getline(in, item, '|')) if (item.substr(item.find('=') + 1) == opts.at(r.option)) valid = true;
             if (!valid) Fail("unsupported native value for --" + std::string(r.option));
         }
+    }
+    if (opts.count("angular-cutoff")) {
+        const double angular = std::stod(opts.at("angular-cutoff"));
+        const double radial = opts.count("cutoff") ? std::stod(opts.at("cutoff")) :
+            opts.count("max-dist") ? std::stod(opts.at("max-dist")) : 7.5;
+        if (angular > radial) Fail("model.angular_cutoff must be <= model.neighbor_cutoff (default 7.5)");
     }
     if (opts.count("two-layer-gate-decoupled-scaling") && opts.at("two-layer-gate-decoupled-scaling") != "true")
         Fail("a legacy decoupled-scaling flag enables the feature by presence; use model.coordination.distance_warp: shared instead");
@@ -383,7 +397,7 @@ std::vector<std::string> NormalizeArguments(int argc, char* argv[]) {
         if (token == "--") break;
         if (Starts(token, "--")) {
             const std::string key = token.substr(2, token.find('=') == std::string::npos ? std::string::npos : token.find('=')-2);
-            if (key == "config" || KnownKey(key) || Aliases().count(key) || key.find('.') != std::string::npos) grouped = true;
+            if (key == "config" || (KnownKey(key) && key != "elements") || Aliases().count(key) || key.find('.') != std::string::npos) grouped = true;
         } else if ((token.size() >= 5 && token.substr(token.size()-5) == ".yaml") ||
                    (token.size() >= 4 && token.substr(token.size()-4) == ".yml")) grouped = true;
     }
@@ -440,6 +454,13 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
     Values settings = config.empty() ? Values() : ReadConfig(config);
     std::set<std::string> cli_paths;
     bool active = !config.empty();
+    for (const auto& option : opts)
+        if ((KnownKey(option.first) && option.first != "elements") || option.first.find('.') != std::string::npos)
+            active = true;
+    if (!active) {
+        if (opts.count("check-config")) Fail("--check-config requires grouped settings or a YAML configuration");
+        return false;
+    }
     for (auto it = opts.begin(); it != opts.end();) {
         if (KnownKey(it->first) || it->first.find('.') != std::string::npos) {
             active = true; const auto old = settings.find(it->first);
@@ -487,6 +508,8 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         for (const auto& value : settings)
             if (Starts(value.first, "model.response."))
                 Fail(value.first + " is unavailable for coordination-effect; this model has no adaptive U projection");
+    if (!continuation && settings.count("model.coordination.gate_projection") && (!legacy_kind || !coordination_enabled))
+        Fail("model.coordination.gate_projection requires coordination-effect with coordination enabled");
     Values paths; std::string elements;
     for (const auto& value : settings) {
         if (!KnownKey(value.first)) Fail("unknown setting '" + value.first + "'");
@@ -498,7 +521,7 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
             static const std::string symbols = " H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og ";
             std::set<std::string> seen; const auto items = SplitFlow(list);
             for (const std::string& item : items) if (symbols.find(" " + item + " ") == std::string::npos || !seen.insert(item).second) Fail("unknown/duplicate element symbol: " + item);
-            Put(opts, "species-count", std::to_string(items.size())); continue;
+            Put(opts, "species-count", std::to_string(items.size())); Put(opts, "elements", list); continue;
         }
         if (Starts(value.first, "model.angular_limit_by_body_order.")) continue;
         for (const Rule& r : rules) if (value.first == r.key) {
@@ -529,12 +552,28 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
     for (const auto& alias : Values{{"max-dist", "cutoff"}, {"bfgs-conv-tol", "optimizer-conv-tol"}, {"bfgs-trace-file", "optimizer-trace-file"}})
         if (opts.count(alias.first) && opts.count(alias.second) && !Equivalent(opts[alias.first], opts[alias.second])) Fail("conflicting --" + alias.first + " and --" + alias.second);
     ValidateLegacyOptions(opts, static_profile, legacy_profile);
+    if (!continuation && opts.count("effect-gate-projection") && (!legacy_kind || !coordination_enabled))
+        Fail("--effect-gate-projection requires coordination-effect with coordination enabled");
+    if (!continuation && opts.count("effect-radial-layout")) {
+        if (!coordination_enabled)
+            Fail("model.radial.layout requires coordination enabled");
+        const std::string& layout = opts.at("effect-radial-layout");
+        if (layout != "legacy" && layout != "mix-basis")
+            Fail("model.radial.layout must be legacy or mix-basis");
+        if (layout == "mix-basis") {
+            if (opts.count("scaling-map") && opts.at("scaling-map") != "K" && opts.at("scaling-map") != "LK")
+                Fail("model.radial.layout mix-basis requires radial.warp_sharing K or LK");
+            if (legacy_kind && opts.count("inner-readout") && opts.at("inner-readout") != "false")
+                Fail("model.radial.layout mix-basis does not support an inner readout");
+        }
+    }
     if ((paths.count("@train") || paths.count("@model") || paths.count("@output")) && !args.empty())
         Fail("do not mix positional model/data/output paths with grouped data/output.model paths");
     if (continuation) {
-        for (const auto& value : settings) if (Starts(value.first, "model.") || value.first == "elements")
+        if (!elements.empty() && !settings.count("model.species_count")) opts.erase("species-count");
+        for (const auto& value : settings) if (Starts(value.first, "model.") && value.first != "model.elements" && value.first != "model.scaling_init")
             Fail("continuation inherits the saved architecture; omit " + value.first + " and use data.model");
-        for (const Rule& r : rules) if (Starts(r.key, "model.") && opts.count(r.option))
+        for (const Rule& r : rules) if (Starts(r.key, "model.") && std::string(r.option) != "scaling-init" && opts.count(r.option))
             Fail("continuation inherits the saved architecture; omit --" + std::string(r.option));
         if (opts.count("init-sh")) Fail("continuation cannot use --init-sh");
         Put(opts, "init-params", "same");
@@ -574,13 +613,20 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         const int n = GetInt(opts, "radial-basis-size", 10), tensor = GetInt(opts, "tensor-message-lmax", 0);
         if (coordination_enabled && legacy_kind && !opts.count("two-layer-gate-k-rank"))
             Put(opts, "two-layer-gate-k-rank", std::to_string(g));
-        if (l > 6 || !k || !o || o > k || !g || g > k || body < 2 || body > 6 || gate_body < 2 || gate_body > 6 || !n || tensor > 2 || tensor > l)
-            Fail("invalid architecture: require L=0..6, 1<=R,O<=K, body orders=2..6, tensor L<=min(2,L)");
+        const int block = GetInt(opts, "outer-channel-block-size", 0);
+        if (block && (block > o || o % block)) Fail("interaction.channel_block_size must divide interaction.channels");
+        const bool effect_mix_basis = opts.count("effect-radial-layout")
+            && opts.at("effect-radial-layout") == "mix-basis";
+        if (effect_mix_basis && l > 4) Fail("Effect mix-basis runtime requires L=0..4");
+        if (l > 6 || !k || !o || !g || body < 2 || body > 6 || gate_body < 2 || gate_body > 6 || !n || tensor > 2 || tensor > l)
+            Fail("invalid architecture: require L=0..6, positive K/R/O and basis_size, body orders=2..6, tensor L<=min(2,L)");
+        if (!effect_mix_basis && (g > k || (!block && o > k)))
+            Fail("require R<=K and O<=K unless the outer graph is grouped");
         if (opts.count("joint-readout") && opts["joint-readout"] == "true" && l < 1)
             Fail("joint readout requires l_max >= 1");
         const int d = GetInt(opts, "adaptive-radial-shared-n-rank", 1);
         const std::string projection = opts.count("adaptive-radial-projection") ? opts["adaptive-radial-projection"] : "full";
-        if (d < 1 || d > n || (projection == "full" && d != 1)) Fail("latent channels require shared-n (shared-latent) layout and 1<=d<=basis_size");
+        if (d < 1 || d > n || (projection != "shared-n" && d != 1)) Fail("latent channels require shared-n (shared-latent) layout and 1<=d<=basis_size");
         std::string limits; bool explicit_limits = false;
         for (const auto& value : settings) if (Starts(value.first, "model.angular_limit_by_body_order.")) explicit_limits = true;
         if (explicit_limits) {
@@ -661,7 +707,7 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         if (paths.count("@train") || paths.count("@model") || settings.count("data.valid")) Fail("init-sh does not consume training/validation/model inputs");
         for (const auto& value : settings) if (Starts(value.first, "training.") || Starts(value.first, "loss.") || Starts(value.first, "regularization.") || Starts(value.first, "initialization."))
             Fail("init-sh only writes topology; use train for " + value.first);
-        std::set<std::string> model_options = {"body-l-max", "max-dist"};
+        std::set<std::string> model_options = {"body-l-max", "max-dist", "elements"};
         for (const Rule& r : rules) if (Starts(r.key, "model.")) model_options.insert(r.option);
         if (legacy_kind && coordination_enabled)
             for (const char* key : {"two-layer-gate", "two-layer-gate-mode", "two-layer-gate-site-mode", "two-layer-gate-radial-mode"})
@@ -724,10 +770,12 @@ const char* Help() {
            "    --coord-channels R --interaction-channels O --neighbor-cutoff ANGSTROM\n"
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
+           "    --effect-gate-projection linear|tanh-gate (default linear; hidden width K)\n"
+           "    --model.radial.layout legacy|mix-basis (coordination-effect; default legacy)\n"
            "    --coord-coupling cross|diagonal --interaction-coupling cross|diagonal\n"
            "    --coord-enabled false: static radial weights, no coordination/response keys\n"
            "    --distance-warp-sharing L|K|LK|pair (default LK; semantic aliases remain valid)\n"
-           "    --response-layout full|shared-n (default full); --model.response.latent_channels d\n"
+           "    --response-layout full|shared-n|shared-o (default full); --model.response.latent_channels d\n"
            "  All grouped scalar keys also accept --group.key=value. Historical flags remain valid.\n"
            "  Conflicting values, unknown keys and unsupported native/PT-only options are errors.\n"
            "  Configuration paths are relative to the YAML directory; no output is overwritten.\n"

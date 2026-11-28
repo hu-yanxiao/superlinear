@@ -721,7 +721,13 @@ void MTPR_trainer::PrepareLinearSolveColumns(bool readout_residual_only)
 	for (int column = 0; column < full_n; ++column) {
 		if (readout_residual_only
 		    && (column < readout_begin
-		        || column >= readout_begin + readout_count))
+		        || column >= readout_begin + readout_count)
+		    && !(p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+		         && column >= p_mlmtpr->species_count
+		         && column < p_mlmtpr->species_count + p_mlmtpr->ScalarReadoutCoeffCount())
+		    && !(p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+		         && column >= p_mlmtpr->JointReadoutLinearColumnOffset()
+		         && column < p_mlmtpr->JointReadoutLinearColumnOffset() + p_mlmtpr->JointReadoutCoeffCount()))
 			continue;
 		if (!LinearColumnActiveForStage(column))
 			continue;
@@ -908,7 +914,13 @@ void MTPR_trainer::BuildReadoutResidualRow(
 	const int active_n = LinearSolveColumnCount();
 	for (int active_index = 0; active_index < active_n; ++active_index) {
 		const int column = linear_solve_columns_[active_index];
-		if (column < readout_begin || column >= readout_end)
+		if ((column < readout_begin || column >= readout_end)
+		    && !(p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+		         && column >= p_mlmtpr->species_count
+		         && column < p_mlmtpr->species_count + p_mlmtpr->ScalarReadoutCoeffCount())
+		    && !(p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+		         && column >= p_mlmtpr->JointReadoutLinearColumnOffset()
+		         && column < p_mlmtpr->JointReadoutLinearColumnOffset() + p_mlmtpr->JointReadoutCoeffCount()))
 			ERROR("Readout residual row contains a non-readout active column");
 		const double value = full_row[column * full_stride];
 		active_row[active_index] = value;
@@ -1458,6 +1470,9 @@ void MTPR_trainer::TrainLinear(int prank,
 								   const std::string& context,
 								   bool readout_residual_only)
 {
+	// Both energy heads are linear only with the center species amplitude fixed.
+	if (p_mlmtpr != nullptr && p_mlmtpr->TwoLayerGateReadoutIncludesConstant())
+		readout_residual_only = true;
 #ifdef MLIP_MPI
 	if (!train_rank_active_)
 		return;
@@ -1524,7 +1539,7 @@ void MTPR_trainer::TrainLinear(int prank,
 	std::vector<double> preserved_radial_values;
 	if (radial_parameterization == "weight-norm") {
 		const int row_size = p_mlmtpr->p_RadialBasis->rb_size;
-		const bool pure_matrix = p_mlmtpr->OuterUsesPureRadialMatrix();
+		const bool pure_matrix = p_mlmtpr->OuterUsesPureRadialMatrix() || p_mlmtpr->AdaptiveUsesMixBasis();
 		const int outer_begin = pure_matrix
 			? p_mlmtpr->TwoLayerGateRadialMixingCoeffOffset()
 			: p_mlmtpr->RadialCoeffOffset();
@@ -1533,15 +1548,16 @@ void MTPR_trainer::TrainLinear(int prank,
 		const int outer_rows = pure_matrix
 			? p_mlmtpr->TwoLayerGateRadialMixingCoeffCount() / row_size
 			: p_mlmtpr->radial_func_count;
+		const int gate1_rows = p_mlmtpr->TwoLayerGateRadialCoeffCount() / row_size;
 		preserved_radial_indices.reserve(
-			(outer_rows + p_mlmtpr->radial_func_count) * row_size);
+			(static_cast<size_t>(outer_rows) + gate1_rows) * row_size);
 		for (int mu = 0; mu < outer_rows; ++mu)
 			for (int xi = 0; xi < row_size; ++xi)
 				preserved_radial_indices.push_back(
 					outer_begin + mu * outer_stride + xi);
 		if (p_mlmtpr->TwoLayerGateUsesSharedRadial()) {
 			const int gate1_begin = p_mlmtpr->TwoLayerGateRadialCoeffOffset();
-			for (int mu = 0; mu < p_mlmtpr->radial_func_count; ++mu)
+			for (int mu = 0; mu < gate1_rows; ++mu)
 				for (int xi = 0; xi < row_size; ++xi)
 					preserved_radial_indices.push_back(
 						gate1_begin + mu * row_size + xi);
@@ -1569,7 +1585,9 @@ void MTPR_trainer::TrainLinear(int prank,
 	ClearSLAE(readout_residual_only);
 	int n = LinearSolveColumnCount();		// Active matrix size
 	if (readout_residual_only
-	    && n != p_mlmtpr->TwoLayerGateReadoutCoeffCount())
+	    && n != p_mlmtpr->TwoLayerGateReadoutCoeffCount()
+	           + (p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+	              ? p_mlmtpr->ScalarReadoutCoeffCount() + p_mlmtpr->JointReadoutCoeffCount() : 0))
 		ERROR(prefix + " did not select exactly the readout coefficient block");
 
 	double build_start = 0.0;
@@ -1874,7 +1892,13 @@ void MTPR_trainer::TrainLinear(int prank,
 		if (coeffs_before.size() != p_mlmtpr->regression_coeffs.size())
 			ERROR(prefix + " changed the coefficient layout");
 		for (int i = 0; i < p_mlmtpr->CoeffCount(); ++i) {
-			if (i >= readout_begin && i < readout_end)
+			if ((i >= readout_begin && i < readout_end)
+			    || (p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+			        && i >= p_mlmtpr->LinearCoeffOffset() + p_mlmtpr->species_count
+			        && i < p_mlmtpr->LinearCoeffOffset() + p_mlmtpr->species_count + p_mlmtpr->ScalarReadoutCoeffCount())
+			    || (p_mlmtpr->TwoLayerGateReadoutIncludesConstant()
+			        && i >= p_mlmtpr->JointReadoutCoeffOffset()
+			        && i < p_mlmtpr->JointReadoutCoeffOffset() + p_mlmtpr->JointReadoutCoeffCount()))
 				continue;
 			if (std::memcmp(&coeffs_before[i],
 			                &p_mlmtpr->regression_coeffs[i],
@@ -2750,7 +2774,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			}
 			if (max_abs == 0.0) {
 				if (!is_gate1 && !p_mlmtpr->OuterKRankUsesDirectRadial()
-				    && !p_mlmtpr->OuterUsesPureRadialMatrix())
+				    && !p_mlmtpr->OuterUsesPureRadialMatrix() && !p_mlmtpr->AdaptiveUsesMixBasis())
 					ERROR("MTPR_trainer::Train(): cannot select a nonzero radial weight-normalization pivot.");
 				// The norm/log-direction chart is undefined at the origin.  This
 				// occurs legitimately for a zero pure-W row or when a legacy
@@ -2809,7 +2833,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 				++outer_radial_weight_norm_row_count;
 		};
 
-		if (p_mlmtpr->OuterUsesPureRadialMatrix()) {
+		if (p_mlmtpr->OuterUsesPureRadialMatrix() || p_mlmtpr->AdaptiveUsesMixBasis()) {
 			// Physical W rows are contiguous in the internal (l,o,k,b)
 			// layout.  The mathematical matrix is K x O; each b-vector gets
 			// its own chart.  Obsolete outer R rows are deliberately skipped.
@@ -2829,7 +2853,9 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 
 		if (p_mlmtpr->TwoLayerGateUsesSharedRadial()) {
 			const int gate1_radial_begin = p_mlmtpr->TwoLayerGateRadialCoeffOffset();
-			for (int mu = 0; mu < p_mlmtpr->radial_func_count; ++mu)
+			const int gate1_rows = p_mlmtpr->TwoLayerGateRadialCoeffCount()
+				/ radial_weight_norm_row_size;
+			for (int mu = 0; mu < gate1_rows; ++mu)
 				add_radial_weight_norm_row(
 					gate1_radial_begin + mu * radial_weight_norm_row_size,
 					true,
@@ -2929,6 +2955,11 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			"gate1-body-mix",
 			p_mlmtpr->TwoLayerGateBodyMixWeightOffset(),
 			p_mlmtpr->TwoLayerGateBodyMixWeightCount());
+		if (p_mlmtpr->EffectUsesMixBasis())
+			add_coordinate_normalization_block(
+				"gate1-inner-mix-basis",
+				p_mlmtpr->EffectInnerMixCoeffOffset(),
+				p_mlmtpr->EffectInnerMixCoeffCount());
 		add_coordinate_normalization_block(
 			"gate1-radial-mixing",
 			p_mlmtpr->TwoLayerGateRadialMixingCoeffOffset(),
@@ -4342,7 +4373,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 		std::cout << "[" << CurrentTimestamp() << "] "
 		          << "outer radial weight-normalization coordinates enabled"
 		          << " outer_target="
-		          << (p_mlmtpr->OuterUsesPureRadialMatrix() ? "pure-W" : "radial-R")
+		          << (p_mlmtpr->AdaptiveUsesMixBasis() ? "adaptive-W" : p_mlmtpr->OuterUsesPureRadialMatrix() ? "pure-W" : "radial-R")
 		          << " outer_rows=" << outer_radial_weight_norm_row_count
 		          << " gate1_rows=" << gate1_radial_weight_norm_row_count
 		          << " outer_zero_fallback_rows="

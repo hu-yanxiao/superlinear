@@ -1,0 +1,25 @@
+# From the source tree, run bin/mlp-sus2 init-sh examples/grouped-native-adaptive-mix-shared-o.yaml
+schema_version: 1
+model:
+  kind: coordination-adaptive
+  elements: [H, O]
+  l_max: 2
+  radial_channels: 2
+  neighbor_cutoff: 5.2
+  radial:
+    layout: mix-basis
+    warp_sharing: LK
+    basis_size: 4
+  coordination:
+    channels: 3
+    body_order: 3
+  interaction:
+    channels: 4
+    body_order: 3
+  response:
+    layout: shared-o
+    activation: tanh
+    element_mode: source-element
+output:
+  directory: ../runs/adaptive-mix-shared-o
+  model: ../runs/adaptive-mix-shared-o/initial.sus2

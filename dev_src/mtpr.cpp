@@ -15,6 +15,7 @@
 #include <sstream>
 #include "mtpr.h"
 #include "../src/model_path.h"
+#include "../src/scaling_initialization.h"
 
 #ifdef MLIP_INTEL_MKL
 #	include <mkl_cblas.h>
@@ -1007,7 +1008,7 @@ bool MLMTPR::TwoLayerGateUsesDirectScale() const
 bool MLMTPR::TwoLayerGateRadialMixingEnabled() const
 {
 	return two_layer_gate_enabled_
-	    && !OuterUsesAdaptiveRadialCoefficients()
+	    && (!OuterUsesAdaptiveRadialCoefficients() || AdaptiveUsesMixBasis())
 	    && two_layer_gate_radial_mixing_ == "full";
 }
 
@@ -1295,7 +1296,7 @@ void MLMTPR::EnableTwoLayerGateReadout()
 {
 	if (!is_sh_potential_)
 		ERROR("--two-layer-gate-readout can only be used with a SUS2-SH model");
-	if (outer_k_rank1_enabled_)
+	if (outer_k_rank1_enabled_ && !two_layer_gate_readout_include_constant_)
 		ERROR("--two-layer-gate-readout is not compatible with --outer-k-rank1");
 	if (!two_layer_gate_enabled_)
 		ERROR("--two-layer-gate-readout requires a two-layer gate model or --two-layer-gate");
@@ -1311,9 +1312,30 @@ void MLMTPR::EnableTwoLayerGateReadout()
 		ERROR("--two-layer-gate-readout found no gate scalar basis functions");
 
 	two_layer_gate_readout_enabled_ = true;
-	two_layer_gate_readout_coeffs_.assign(TwoLayerGateScalarCount(), 0.0);
+	two_layer_gate_readout_coeffs_.assign(TwoLayerGateReadoutCoeffCount(), 0.0);
 	DistributeCoeffs();
 	ResizeLinearComponentStorage();
+}
+
+void MLMTPR::EnableInnerReadout()
+{
+    if (UsesSpeciesReadout()) ERROR("inner readout currently requires shared outer readout");
+    if (OuterUsesPureRadialMatrix()) ERROR("inner readout does not support pure-matrix models");
+    if (two_layer_gate_readout_include_constant_) return;
+    // Insert in the physical packed vector before changing the layout. This
+    // preserves trained gate-rank, outer, tensor and joint blocks exactly.
+    DistributeCoeffs();
+    const bool was_enabled=two_layer_gate_readout_enabled_;
+    const int offset=TwoLayerGateReadoutCoeffOffset();
+    const int inserted=was_enabled ? 1 : TwoLayerGateScalarCount()+1;
+    regression_coeffs.insert(regression_coeffs.begin()+offset,inserted,0.0);
+    two_layer_gate_readout_include_constant_=true;
+    if (was_enabled)
+        two_layer_gate_readout_coeffs_.insert(two_layer_gate_readout_coeffs_.begin(),0.0);
+    else
+        EnableTwoLayerGateReadout();
+    DistributeCoeffs();
+    ResizeLinearComponentStorage();
 }
 
 void MLMTPR::UpgradeTwoLayerGateToMultiLayerGate(
@@ -1584,8 +1606,32 @@ void MLMTPR::RequestTwoLayerFullEdgeCacheForNextCalcEFS()
 	two_layer_reuse_full_edge_cache_once_ = false;
 }
 
+int MLMTPR::EffectInnerMixCoeffCount() const
+{
+	if (!EffectUsesMixBasis() || p_RadialBasis == nullptr)
+		return 0;
+	const int rows = CheckedIntProduct(sh_l_max_ + 1, two_layer_gate_k_rank_,
+		"SUS2-SH Effect inner mix-basis row count");
+	const int row_size = CheckedIntProduct(sh_k_max_, p_RadialBasis->rb_size,
+		"SUS2-SH Effect mix-basis channel size");
+	return CheckedIntProduct(rows, row_size, "SUS2-SH Effect inner mix-basis coefficient count");
+}
+
+int MLMTPR::EffectInnerMixCoeffIndex(int l, int channel, int k, int n) const
+{
+	if (!EffectUsesMixBasis() || p_RadialBasis == nullptr
+	    || l < 0 || l > sh_l_max_ || channel < 0 || channel >= two_layer_gate_k_rank_
+	    || k < 0 || k >= sh_k_max_ || n < 0 || n >= p_RadialBasis->rb_size)
+		ERROR("SUS2-SH Effect inner mix-basis coefficient index is out of range");
+	const int local = ((l * two_layer_gate_k_rank_ + channel) * sh_k_max_ + k)
+		* p_RadialBasis->rb_size + n;
+	return EffectInnerMixCoeffOffset() + local;
+}
+
 int MLMTPR::TwoLayerGateRadialCoeffCount() const
 {
+	if (EffectUsesMixBasis())
+		return EffectInnerMixCoeffCount();
 	if (!TwoLayerGateUsesSharedRadial() || p_RadialBasis == nullptr)
 		return 0;
 	return radial_func_count * p_RadialBasis->rb_size;
@@ -1606,12 +1652,60 @@ int MLMTPR::TwoLayerGateScalingCoeffOffset() const
 	return TwoLayerGateRadialCoeffOffset() + TwoLayerGateRadialCoeffCount();
 }
 
+void MLMTPR::ValidateEffectTanhGate() const
+{
+	if (!two_layer_gate_enabled_ || !TwoLayerGateUsesFullScalarWeights()
+	    || two_layer_gate_scale_mode_ != "additive-node" || !TwoLayerGateKRankEnabled()
+	    || !OuterKRankEnabled() || (OuterUsesPureRadialMatrix() && !EffectUsesMixBasis())
+	    || OuterUsesAdaptiveRadialCoefficients() || two_layer_gate_site_mode_ != "neighbor" || multi_layer_gate_enabled_
+	    || two_layer_residual_enabled_ || TwoLayerGateReadoutEnabled() || TwoLayerGateEdgeL1Enabled())
+		ERROR("tanh-gate requires ranked neighbor additive-node Effect");
+}
+
+// If tangents are supplied, differentiate the directional derivative J(S)*Sdot.
+// curvature_seeds receives (dJ/dS*Sdot)^T*adjoints, required by force training.
+void MLMTPR::AccumulateEffectGateProjectionGrad(const double* scalars,
+	const double* adjoints, double* gradient, const double* tangents,
+	double* values, double* curvature_seeds, const double* hidden) const
+{
+	const int Q = TwoLayerGateScalarCount(), K = EffectGateHiddenCount();
+	const double* w = TwoLayerGateFullWeightMatrixData();
+	if (values) std::fill(values, values + radial_func_count, 0.0);
+	if (curvature_seeds) std::fill(curvature_seeds, curvature_seeds + Q, 0.0);
+	for (int k = 0; k < K; ++k) {
+		double zdot = 0.0, a = 0.0;
+		if (tangents)
+			for (int q = 0; q < Q; ++q)
+				zdot += w[k * Q + q] * tangents[q];
+		const double h = hidden[k];
+		const double d = 1.0 - h * h, dd = -2.0 * h * d;
+		for (int mu = 0; mu < radial_func_count; ++mu) {
+			const double u = w[K * Q + mu * K + k];
+			a += adjoints[mu] * u;
+			if (gradient)
+				gradient[K * Q + mu * K + k] += adjoints[mu] * (tangents ? d * zdot : h);
+			if (values)
+				values[mu] += u * (tangents ? d * zdot : h);
+		}
+		for (int q = 0; q < Q; ++q) {
+			if (gradient)
+				gradient[k * Q + q] += a * (tangents
+					? dd * zdot * scalars[q] + d * tangents[q] : d * scalars[q]);
+			if (curvature_seeds)
+				curvature_seeds[q] += a * dd * zdot * w[k * Q + q];
+		}
+	}
+}
+
 int MLMTPR::TwoLayerGateWeightCount() const
 {
 	if (!two_layer_gate_enabled_)
 		return 0;
 	if (OuterUsesAdaptiveRadialCoefficients())
 		return 0;
+	if (EffectGateTanhProjection())
+		return CheckedIntProduct(static_cast<size_t>(EffectGateHiddenCount()),
+			static_cast<size_t>(TwoLayerGateScalarCount()) + radial_func_count, "Effect tanh-gate weights");
 	if (two_layer_gate_mode_ == "mu-scalar-full")
 		return radial_func_count * TwoLayerGateScalarCount();
 	if (two_layer_gate_mode_ == "mu-body-linear-combo")
@@ -1809,7 +1903,7 @@ int MLMTPR::AdaptiveRadialRowCount() const
 		* static_cast<size_t>(p_RadialBasis->rb_size);
 	if (count > static_cast<size_t>(std::numeric_limits<int>::max()))
 		ERROR("SUS2-SH adaptive radial coefficient row count exceeds supported index range");
-	return static_cast<int>(count);
+	return CheckedIntProduct(count, AdaptiveInputWidth(), "Adaptive radial coefficient rows");
 }
 
 int MLMTPR::TensorMessageCoeffCount() const
@@ -1831,7 +1925,8 @@ int MLMTPR::TensorMessageCoeffCount() const
 
 int MLMTPR::AdaptiveRadialProjectionRowCount() const
 {
-	const int rows = AdaptiveRadialRowCount();
+	const int rows = AdaptiveRadialRowCount() / AdaptiveInputWidth();
+	if (AdaptiveRadialSharedO()) return rows / outer_k_rank_;
 	return AdaptiveRadialSharedN() && rows > 0
 		? CheckedIntProduct(static_cast<size_t>(rows / p_RadialBasis->rb_size),
 			static_cast<size_t>(adaptive_radial_shared_n_rank_), "Adaptive radial projection rows") : rows;
@@ -1856,6 +1951,11 @@ int MLMTPR::AdaptiveRadialProjectionRow(int row, int t) const
 	if (row < 0 || row >= AdaptiveRadialRowCount())
 		ERROR("SUS2-SH adaptive radial row index is out of range");
 	if (t < 0 || t >= AdaptiveRadialLatentCount()) ERROR("Adaptive radial latent index out of range");
+	if (AdaptiveUsesMixBasis()) {
+		const int n = p_RadialBasis->rb_size;
+		row = (row / n / AdaptiveInputWidth()) * n + row % n;
+	}
+	if (AdaptiveRadialSharedO()) return (row / (outer_k_rank_*p_RadialBasis->rb_size))*p_RadialBasis->rb_size + row%p_RadialBasis->rb_size;
 	return AdaptiveRadialSharedN() ? (row / p_RadialBasis->rb_size) * adaptive_radial_shared_n_rank_ + t : row;
 }
 
@@ -2007,7 +2107,7 @@ int MLMTPR::AdaptiveRadialRowIndex(int l, int o, int n) const
 		ERROR("SUS2-SH adaptive radial basis index is out of range");
 	const int R = p_RadialBasis->rb_size;
 	const size_t local =
-		(static_cast<size_t>(l) * outer_k_rank_ + o) * R + n;
+		(static_cast<size_t>(l) * outer_k_rank_ + o) * AdaptiveInputWidth() * R + n;
 	if (local >= static_cast<size_t>(AdaptiveRadialRowCount()))
 		ERROR("SUS2-SH adaptive radial row index is out of range");
 	return static_cast<int>(local);
@@ -2112,7 +2212,7 @@ int MLMTPR::TwoLayerResidualE0CoeffOffset() const
 
 int MLMTPR::TwoLayerGateReadoutCoeffCount() const
 {
-	return TwoLayerGateReadoutEnabled() ? TwoLayerGateScalarCount() : 0;
+	return TwoLayerGateReadoutEnabled() ? TwoLayerGateScalarCount() + InnerReadoutScalarOffset() : 0;
 }
 
 int MLMTPR::TwoLayerGateReadoutCoeffOffset() const
@@ -2142,7 +2242,7 @@ int MLMTPR::LinearCoeffOffset() const
 
 int MLMTPR::TwoLayerGateKRankWeightCount() const
 {
-	return TwoLayerGateKRankEnabled()
+	return TwoLayerGateKRankEnabled() && !EffectUsesMixBasis()
 		? two_layer_gate_k_rank_ * (sh_l_max_ + 1) * sh_k_max_
 		: 0;
 }
@@ -2154,7 +2254,7 @@ int MLMTPR::TwoLayerGateKRankWeightOffset() const
 
 int MLMTPR::TwoLayerGateKRankWeightIndex(int channel, int l, int k) const
 {
-	if (!TwoLayerGateKRankEnabled())
+	if (!TwoLayerGateKRankEnabled() || EffectUsesMixBasis())
 		ERROR("SUS2-SH gate K-rank weights are not enabled");
 	if (channel < 0 || channel >= two_layer_gate_k_rank_
 	    || l < 0 || l > sh_l_max_ || k < 0 || k >= sh_k_max_)
@@ -2180,7 +2280,7 @@ double MLMTPR::TwoLayerGateKRankWeight(int channel, int l, int k) const
 
 const double* MLMTPR::TwoLayerGateKRankWeightData() const
 {
-	if (!TwoLayerGateKRankEnabled())
+	if (!TwoLayerGateKRankEnabled() || EffectUsesMixBasis())
 		return nullptr;
 	const int offset = TwoLayerGateKRankWeightOffset();
 	if (offset >= 0
@@ -2291,28 +2391,73 @@ void MLMTPR::AbsorbOuterKRank1WeightsIntoRadialCoeffs()
 
 void MLMTPR::ValidateOuterModeConfiguration() const
 {
-	if (outer_channel_mode_ != "cross-channel" && outer_channel_mode_ != "same-channel")
+	const bool mix_basis = EffectUsesMixBasis();
+	if (mix_basis) {
+		if (!is_sh_potential_ || !OuterKRankEnabled() || !TwoLayerGateKRankEnabled()
+		    || !TwoLayerGateUsesSharedRadial() || !TwoLayerGateUsesFullScalarWeights()
+		    || two_layer_gate_scale_mode_ != "additive-node" || two_layer_gate_site_mode_ != "neighbor")
+			ERROR("Effect mix-basis requires ranked neighbor additive-node Effect");
+		if (scaling_map != "K" && scaling_map != "LK")
+			ERROR("Effect mix-basis requires scaling_map = K or LK");
+		if (two_layer_gate_radial_coeffs_.size() != static_cast<size_t>(EffectInnerMixCoeffCount())
+		    || EffectInnerMixCoeffCount() <= 0 || !two_layer_gate_k_rank_weights_.empty())
+			ERROR("Effect mix-basis has inconsistent inner radial coefficient metadata");
+	}
+	if (outer_channel_mode_ != "cross-channel" && outer_channel_mode_ != "same-channel" && outer_channel_mode_ != "grouped-cross")
 		ERROR("SUS2-SH outer_channel_mode should be cross-channel or same-channel");
 	if (outer_radial_mode_ != "legacy-plus-mixer"
 	    && outer_radial_mode_ != "pure-matrix"
-	    && outer_radial_mode_ != "adaptive-coefficients")
-		ERROR("SUS2-SH outer_radial_mode should be legacy-plus-mixer, pure-matrix, or adaptive-coefficients");
+	    && outer_radial_mode_ != "adaptive-coefficients"
+		    && !EffectUsesMixBasis())
+		ERROR("SUS2-SH outer_radial_mode should be legacy-plus-mixer, pure-matrix, adaptive-coefficients, or effect-mix-basis");
 	if (readout_mode_ != "shared" && readout_mode_ != "species")
 		ERROR("SUS2-SH readout_mode should be shared or species");
-	const bool pure = outer_radial_mode_ == "pure-matrix";
-	const bool adaptive = outer_radial_mode_ == "adaptive-coefficients";
-	if (adaptive_radial_projection_ != "full" && adaptive_radial_projection_ != "shared-n")
-		ERROR("SUS2-SH adaptive_radial_projection must be full or shared-n");
+    if (outer_channel_mode_=="grouped-cross") {
+        if (!OuterKRankEnabled() || outer_channel_block_size_<=0 || OuterKRank()%outer_channel_block_size_)
+            ERROR("Grouped outer block must be positive and divide O");
+        std::vector<int> groups(alpha_moments_count,-1);
+        for(int o=0;o<OuterKRank();++o) for(int l=0;l<=sh_l_max_;++l) for(int m=-l;m<=l;++m)
+            groups[OuterKRank1OuterBasicIndex(o,l,m)]=o/outer_channel_block_size_;
+        for(size_t j=outer_k_rank1_product_begin_;j<sh_products_.size();++j) {
+            const auto& v=sh_products_[j];
+            if(groups[v.left]<0 || groups[v.left]!=groups[v.right] || (groups[v.target]>=0 && groups[v.target]!=groups[v.left]))
+                ERROR("Grouped outer product crosses groups or references foreign nodes");
+            groups[v.target]=groups[v.left];
+        }
+        for(int i=0;i<alpha_scalar_moments;++i) if(groups[alpha_moment_mapping[i]]<0)
+            ERROR("Grouped readout references foreign scalar");
+        const int ng=OuterKRank()/outer_channel_block_size_;
+        const int np=static_cast<int>(sh_products_.size())-outer_k_rank1_product_begin_;
+        const int nn=alpha_moments_count-outer_k_rank1_basic_begin_-outer_k_rank1_basic_count_;
+        if(np%ng || nn%ng || alpha_scalar_moments%ng) ERROR("Grouped topology sizes must match uniform groups");
+        for(int g=1;g<ng;++g) {
+            for(int j=0;j<np/ng;++j) {
+                const auto& a=sh_products_[outer_k_rank1_product_begin_+j];
+                const auto& b=sh_products_[outer_k_rank1_product_begin_+g*(np/ng)+j];
+                if(b.left!=GroupedOuterNode(a.left,g) || b.right!=GroupedOuterNode(a.right,g)
+                    || b.target!=GroupedOuterNode(a.target,g) || b.coeff!=a.coeff)
+                    ERROR("Grouped topology is not a shared group-major template");
+            }
+            for(int j=0;j<alpha_scalar_moments/ng;++j)
+                if(alpha_moment_mapping[g*(alpha_scalar_moments/ng)+j]!=GroupedOuterNode(alpha_moment_mapping[j],g))
+                    ERROR("Grouped readout mapping must be group-major shared template");
+        }
+    } else if (outer_channel_block_size_!=0) ERROR("Block metadata requires grouped-cross mode");
+
+	const bool pure = OuterUsesPureRadialMatrix();
+	const bool adaptive = OuterUsesAdaptiveRadialCoefficients();
+	if (adaptive_radial_projection_ != "full" && adaptive_radial_projection_ != "shared-n" && adaptive_radial_projection_ != "shared-o")
+		ERROR("SUS2-SH adaptive_radial_projection must be full, shared-n, or shared-o");
 	if (adaptive_radial_amplitude_mode_ != "shared" && adaptive_radial_amplitude_mode_ != "species")
 		ERROR("SUS2-SH adaptive_radial_amplitude_mode must be shared or species");
 	if (adaptive_radial_shared_n_rank_ < 1 || (p_RadialBasis && adaptive_radial_shared_n_rank_ > p_RadialBasis->rb_size)
 	    || (!AdaptiveRadialSharedN() && adaptive_radial_shared_n_rank_ != 1))
-		ERROR("SUS2-SH adaptive_radial_shared_n_rank must be in [1,N]; full projection requires rank 1");
+		ERROR("SUS2-SH adaptive_radial_shared_n_rank must be in [1,N]; full and shared-o projections require rank 1");
 	if (adaptive_radial_activation_ != "none" && adaptive_radial_activation_ != "tanh")
 		ERROR("SUS2-SH adaptive_radial_activation must be none or tanh");
 	if (AdaptiveRadialExtendedLayout() && !adaptive)
 		ERROR("SUS2-SH adaptive radial layout options require adaptive-coefficients");
-	if (readout_mode_ == "species" && !adaptive && (!is_sh_potential_ || pure || TwoLayerResidualEnabled() || MultiLayerGateEnabled() || TwoLayerGateReadoutEnabled() || two_layer_gate_edge_l1_enabled_))
+	if (readout_mode_ == "species" && !adaptive && (!is_sh_potential_ || (pure && !mix_basis) || TwoLayerResidualEnabled() || MultiLayerGateEnabled() || TwoLayerGateReadoutEnabled() || two_layer_gate_edge_l1_enabled_))
 		ERROR("SUS2-SH Legacy species readout requires a qualified scalar SH model");
 	if (tensor_message_lmax_ < 0)
 		ERROR("SUS2-SH tensor_message_lmax should be non-negative");
@@ -2338,11 +2483,11 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 			if (!std::isfinite(scale) || scale <= 0.0)
 				ERROR("SUS2-SH tensor message optimizer-scale metadata must be positive");
 	}
-	if (pure && outer_channel_mode_ != "same-channel")
+	if (pure && !mix_basis && outer_channel_mode_ != "same-channel")
 		ERROR("SUS2-SH pure-matrix outer requires same-channel outer mode");
 	if (!pure && !adaptive && outer_channel_mode_ == "same-channel" && !OuterKRankEnabled())
 		ERROR("SUS2-SH same-channel outer mode requires pure-matrix or adaptive-coefficients radial mode");
-	if (!pure && !adaptive) {
+	if ((!pure && !adaptive) || mix_basis) {
 		if (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k") {
 			std::vector<int> channels(alpha_moments_count, -1);
 			for (int g = 0; g < two_layer_gate_k_rank_; ++g)
@@ -2368,7 +2513,8 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 					ERROR("Legacy diagonal gate scalar has invalid provenance");
 			}
 		}
-		return;
+		if (!mix_basis)
+			return;
 	}
 	if (!is_sh_potential_ || !OuterKRankEnabled() || !TwoLayerGateKRankEnabled()
 	    || !two_layer_gate_enabled_)
@@ -2379,7 +2525,8 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		ERROR("SUS2-SH direct-radial outer requires an independent shared-radial gate block");
 	if (outer_k_rank1_direct_radial_ || TwoLayerGateUsesDirectScale()
 	    || multi_layer_gate_enabled_ || two_layer_gate_edge_l1_enabled_
-	    || two_layer_residual_enabled_ || two_layer_gate_readout_enabled_)
+	    || two_layer_residual_enabled_
+	    || (two_layer_gate_readout_enabled_ && !(adaptive && TwoLayerGateReadoutIncludesConstant())))
 		ERROR("SUS2-SH direct-radial outer is incompatible with direct shortcuts, multi-layer, edge-L1, residual, or readout modes");
 	if (!outer_k_rank1_weights_.empty() || OuterKRank1WeightCount() != 0)
 		ERROR("SUS2-SH direct-radial outer must not contain a factorized outer weight block");
@@ -2390,7 +2537,7 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		ERROR("SUS2-SH pure-matrix outer has inconsistent physical matrix coefficient metadata");
 	}
 	if (adaptive) {
-		if (outer_k_rank_ > sh_k_max_)
+		if (!AdaptiveUsesMixBasis() && outer_k_rank_ > sh_k_max_)
 			ERROR("SUS2-SH adaptive radial coefficients require O <= raw K");
 		if (two_layer_gate_factor_pruning_ != "q-total"
 		    && two_layer_gate_factor_pruning_ != "same-k")
@@ -2447,8 +2594,8 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		}
 		if (!TwoLayerGateUsesFullScalarWeights())
 			ERROR("SUS2-SH adaptive radial coefficients require mu-scalar-full gate metadata");
-		if (two_layer_gate_radial_mixing_ != "none"
-		    || TwoLayerGateRadialMixingCoeffCount() != 0)
+		if (!AdaptiveUsesMixBasis() && (two_layer_gate_radial_mixing_ != "none"
+		    || TwoLayerGateRadialMixingCoeffCount() != 0))
 			ERROR("SUS2-SH adaptive radial coefficients do not use legacy radial mixing");
 		const int row_count = AdaptiveRadialAmplitudeCount();
 		const int weight_count = AdaptiveRadialWeightCount();
@@ -2469,6 +2616,7 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 			if (!std::isfinite(scale) || scale <= 0.0)
 				ERROR("SUS2-SH adaptive radial weight optimizer-scale metadata must be positive");
 	}
+
 }
 
 int MLMTPR::LinearCoeffCount() const
@@ -2569,7 +2717,7 @@ double MLMTPR::ScalarReadoutCoeff(int type, int scalar_index) const
 
 void MLMTPR::ConvertSharedReadoutToSpeciesReadout()
 {
-	if (OuterUsesPureRadialMatrix())
+	if (OuterUsesPureRadialMatrix() && !EffectUsesMixBasis())
 		ERROR("Species readout conversion does not support pure radial-matrix models");
 	if (!OuterUsesAdaptiveRadialCoefficients() && two_layer_gate_edge_l1_enabled_)
 		ERROR("Species readout conversion does not support Legacy edge-L1 models");
@@ -2834,6 +2982,8 @@ int MLMTPR::TwoLayerGateWeightIndex(int scalar_weight_index) const
 
 int MLMTPR::TwoLayerGateWeightIndex(int mu, int scalar_weight_index) const
 {
+	if (EffectGateTanhProjection())
+		ERROR("tanh-gate has down/up matrices; use flat gate parameter indices");
 	if (!two_layer_gate_enabled_)
 		return -1;
 	if (scalar_weight_index < 0 || scalar_weight_index >= TwoLayerGateScalarCount())
@@ -3135,6 +3285,20 @@ void MLMTPR::ComputeTwoLayerGateFullMuSignalsForAtoms(int atom_count)
 	    || two_layer_gate_values_.size() != gate_size)
 		ERROR("SUS2-SH full gate projection cache has inconsistent sizes");
 	const double* weights = TwoLayerGateFullWeightMatrixData();
+	if (EffectGateTanhProjection()) {
+		const int K = EffectGateHiddenCount();
+		effect_gate_hidden_values_cache_.resize(static_cast<size_t>(atom_count) * K);
+		double* hidden = effect_gate_hidden_values_cache_.data();
+		cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, atom_count, K, gate_count,
+		            1.0, two_layer_gate_scalar_values_cache_.data(), gate_count, weights, gate_count,
+		            0.0, hidden, K);
+		for (double& value : effect_gate_hidden_values_cache_)
+			value = std::tanh(value);
+		const double* up = weights + static_cast<size_t>(K) * gate_count;
+		cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, atom_count, radial_func_count, K,
+		            1.0, hidden, K, up, K, 0.0, two_layer_gate_values_.data(), radial_func_count);
+		return;
+	}
 	cblas_dgemm(CblasRowMajor,
 	            CblasNoTrans,
 	            CblasTrans,
@@ -3154,10 +3318,30 @@ void MLMTPR::ComputeTwoLayerGateFullMuSignalsForAtoms(int atom_count)
 void MLMTPR::AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 	const double* mu_adjoints,
 	double* scalar_seeds,
-	std::vector<double>& body_scratch) const
+	std::vector<double>& body_scratch, int atom_index) const
 {
 	const int gate_count = TwoLayerGateScalarCount();
 	std::fill(scalar_seeds, scalar_seeds + gate_count, 0.0);
+	if (EffectGateTanhProjection()) {
+		if (atom_index < 0 || (static_cast<size_t>(atom_index) + 1) * gate_count > two_layer_gate_scalar_values_cache_.size())
+			ERROR("tanh-gate projection requires the atom scalar cache");
+		const int K = EffectGateHiddenCount();
+		if ((static_cast<size_t>(atom_index) + 1) * K > effect_gate_hidden_values_cache_.size())
+			ERROR("tanh-gate projection requires the atom hidden cache");
+		const double* hidden = effect_gate_hidden_values_cache_.data() + static_cast<size_t>(atom_index) * K;
+		const double* weights = TwoLayerGateFullWeightMatrixData();
+		// VJP: Wdown^T * diag(tanh'(z)) * Wup^T * mu_adjoints.
+		// The scratch is K-wide; no dense D by Q Jacobian is materialized.
+		body_scratch.assign(K, 0.0);
+		for (int k = 0; k < K; ++k) {
+			for (int mu = 0; mu < radial_func_count; ++mu)
+				body_scratch[k] += weights[K * gate_count + mu * K + k] * mu_adjoints[mu];
+			body_scratch[k] *= 1.0 - hidden[k] * hidden[k];
+			for (int q = 0; q < gate_count; ++q)
+				scalar_seeds[q] += weights[k * gate_count + q] * body_scratch[k];
+		}
+		return;
+	}
 	if (TwoLayerGateUsesBodyLinearCombo()) {
 		const int body_count = TwoLayerGateBodyOrderCount();
 		const double* body_mix_weights = TwoLayerGateBodyMixWeightMatrixData();
@@ -3681,6 +3865,8 @@ void MLMTPR::InitializeTwoLayerGateRadialCoeffsFromBase()
 	const int gate_radial_count = TwoLayerGateRadialCoeffCount();
 	if (gate_radial_count == 0)
 		return;
+	if (EffectUsesMixBasis())
+		ERROR("Effect mix-basis inner coefficients require explicit matrix initialization");
 	const int R = p_RadialBasis->rb_size;
 	const int base_offset = RadialCoeffOffset();
 	const int block_size = RadialCoeffBlockSize();
@@ -3892,7 +4078,7 @@ bool MLMTPR::IsUnusedOuterRadialCoeff(int coeff_index) const
 	const int block_size = RadialCoeffBlockSize();
 	if (block_size <= 0 || local < 0 || local >= radial_func_count * block_size)
 		return false;
-	if (OuterUsesPureRadialMatrix())
+	if (OuterUsesPureRadialMatrix() || AdaptiveUsesMixBasis())
 		return local % block_size < p_RadialBasis->rb_size;
 	const int mu = local / block_size;
 	const int k = (sh_l_max_ >= 0 && L > 0) ? (mu / L) : 0;
@@ -3921,6 +4107,7 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 			if (group == "shift") {
 				count = species_count;
 			} else if (group == "radial") {
+				if (AdaptiveUsesMixBasis()) selected_ranges.emplace_back(TwoLayerGateRadialMixingCoeffOffset(), TwoLayerGateRadialMixingCoeffOffset()+TwoLayerGateRadialMixingCoeffCount());
 				begin = RadialCoeffOffset();
 				count = radial_func_count * RadialCoeffBlockSize();
 			} else if (group == "readout") {
@@ -4028,6 +4215,25 @@ void MLMTPR::SetScalingShiftRange(double start, double end)
 	scaling_shift_range_end = end;
 }
 
+void MLMTPR::ConfigureScalingInitialization(const std::vector<std::string>& elements, const std::string& mode)
+{
+	ScalingInitialization::Validate(elements, mode);
+	if (!elements.empty() && static_cast<int>(elements.size()) != species_count)
+		ERROR("scaling elements count must match species_count");
+	if (HasZBL()) ScalingInitialization::CheckZBL(elements, ZBL().AtomicNumbers());
+	scaling_elements_ = elements;
+	scaling_init_mode_ = mode;
+	scaling_pair_covalent_.clear();
+	scaling_pair_vdw_.clear();
+	if (mode == "element-radii") {
+		const auto radii = ScalingInitialization::Radii(elements);
+		for (const auto& first : radii) for (const auto& second : radii) {
+			scaling_pair_covalent_.push_back(first.first + second.first);
+			scaling_pair_vdw_.push_back(first.second + second.second);
+		}
+	}
+}
+
 void MLMTPR::InitializeDefaultScalingCoeffs()
 {
 	const double scal_start = ScalingSlopeRangeStart(*this);
@@ -4037,6 +4243,14 @@ void MLMTPR::InitializeDefaultScalingCoeffs()
 	for (int type_central = 0; type_central < species_count; ++type_central) {
 		for (int type_outer = 0; type_outer < species_count; ++type_outer) {
 			for (int scaling_block = 0; scaling_block < K_; ++scaling_block) {
+				if (scaling_init_mode_ == "element-radii" && !custom_scaling_slope_range && !custom_scaling_shift_range) {
+					const double t = ScalingInitialization::Fraction(scaling_map, scaling_block, sh_k_max_, L);
+					regression_coeffs[ScalingSlopeOffset(scaling_block, type_central, type_outer)] = 3.0 - 2.0*t;
+					const int pair = type_central * species_count + type_outer;
+					regression_coeffs[ScalingShiftOffset(scaling_block, type_central, type_outer)] =
+						scaling_pair_covalent_[pair] + t * (scaling_pair_vdw_[pair] - scaling_pair_covalent_[pair]);
+					continue;
+				}
 				const double strength = NormalizedOrderedPairStrength(type_central, type_outer);
 				regression_coeffs[ScalingSlopeOffset(scaling_block, type_central, type_outer)] =
 					Lerp(scal_start, scal_end, strength);
@@ -4045,10 +4259,20 @@ void MLMTPR::InitializeDefaultScalingCoeffs()
 			}
 		}
 	}
+	if (scaling_init_mode_ == "element-radii" && TwoLayerGateUsesDecoupledScaling()) {
+		InitializeTwoLayerGateScalingCoeffsFromBase();
+		const int offset = TwoLayerGateScalingCoeffOffset(), count = TwoLayerGateScalingCoeffCount();
+		if (offset + count <= static_cast<int>(regression_coeffs.size()))
+			std::copy(two_layer_gate_scaling_coeffs_.begin(), two_layer_gate_scaling_coeffs_.end(), regression_coeffs.begin() + offset);
+	}
 }
 
 void MLMTPR::RandomizeScalingCoeffs(std::mt19937_64& generator, double strength_jitter)
 {
+	if (scaling_init_mode_ == "element-radii") {
+		InitializeDefaultScalingCoeffs();
+		return;
+	}
 	const double scal_start = ScalingSlopeRangeStart(*this);
 	const double scal_end = ScalingSlopeRangeEnd(*this);
 	const double shift_start = ScalingShiftRangeStart(*this);
@@ -4085,19 +4309,23 @@ void MLMTPR::RandomizeRadialCoeffs(std::mt19937_64& generator, double radial_sca
 	const int radial_coeff_offset = RadialCoeffOffset();
 	const int block_size = RadialCoeffBlockSize();
 	const int rb_size = p_RadialBasis->rb_size;
-	if (OuterUsesPureRadialMatrix()) {
+	if (OuterUsesPureRadialMatrix() || AdaptiveUsesMixBasis()) {
 		// The compatibility R table has no outer physical meaning in pure mode.
 		// Initialize the independent gate rows and the complete distance matrix,
 		// without changing that unused table or copying it into the gate.
 		const int gate_offset = TwoLayerGateRadialCoeffOffset();
 		const int gate_count = TwoLayerGateRadialCoeffCount();
-		if (!TwoLayerGateUsesSharedRadial() || gate_count != radial_func_count * rb_size
+		if (!TwoLayerGateUsesSharedRadial() || gate_count <= 0
+		    || (!EffectUsesMixBasis() && gate_count != radial_func_count * rb_size)
 		    || gate_offset + gate_count > static_cast<int>(regression_coeffs.size()))
 			ERROR("Pure-W random initialization requires an independent gate radial table");
 		two_layer_gate_radial_coeffs_.resize(gate_count);
+		const double mix_scale = radial_scale / std::sqrt(static_cast<double>(sh_k_max_) * rb_size);
+		std::normal_distribution<double> normal;
 		for (int i = 0; i < gate_count; ++i) {
-			double value = radial_scale * uniform(generator);
-			if (i % rb_size == 0)
+			double value = EffectUsesMixBasis() ? mix_scale * normal(generator)
+				: radial_scale * uniform(generator);
+			if (!EffectUsesMixBasis() && i % rb_size == 0)
 				value = PositiveRadialFirstCoeff(value, kRadialFirstCoeffPositiveFloor);
 			two_layer_gate_radial_coeffs_[i] = value;
 			regression_coeffs[gate_offset + i] = value;
@@ -4147,8 +4375,10 @@ void MLMTPR::RandomizeTwoLayerGateRadialMixingCoeffs(
 		ERROR("SUS2-SH radial mixing coefficient storage is inconsistent");
 	two_layer_gate_radial_mixing_coeffs_.resize(count);
 	std::uniform_real_distribution<double> uniform(-scale, scale);
+	std::normal_distribution<double> normal;
+	const double mix_scale = scale / std::sqrt(static_cast<double>(sh_k_max_) * p_RadialBasis->rb_size);
 	for (int i = 0; i < count; ++i) {
-		const double value = uniform(generator);
+		const double value = EffectUsesMixBasis() ? mix_scale * normal(generator) : uniform(generator);
 		two_layer_gate_radial_mixing_coeffs_[i] = value;
 		regression_coeffs[offset + i] = value;
 	}
@@ -4431,7 +4661,20 @@ void MLMTPR::PruneSpecies(const std::vector<int>& old_species_indices)
 			old_coeffs[old_linear_offset + old_species_count + moment];
 	}
 
+	if (!scaling_elements_.empty()) {
+		if (HasZBL()) {
+			std::vector<int> kept_atomic_numbers;
+			for (int index : old_species_indices)
+				kept_atomic_numbers.push_back(ZBL().AtomicNumbers()[index]);
+			ConfigureZBL(kept_atomic_numbers, ZBL().InnerCutoff(), ZBL().OuterCutoff(),
+				ZBL().TypewiseCutoffEnabled(), ZBL().TypewiseCutoffFactor());
+		}
+		std::vector<std::string> kept;
+		for (int index : old_species_indices) kept.push_back(scaling_elements_[index]);
+		scaling_elements_.swap(kept);
+	}
 	species_count = new_species_count;
+	ConfigureScalingInitialization(scaling_elements_, scaling_init_mode_);
 	regression_coeffs.swap(new_coeffs);
 	linear_coeffs.assign(new_linear_count, 0.0);
 	for (int i = 0; i < new_linear_count; ++i)
@@ -4489,6 +4732,8 @@ void MLMTPR::PruneSpecies(const std::vector<int>& old_species_indices)
 
 void MLMTPR::Load(const string& filename)
 {
+	scaling_init_mode_ = "legacy";
+	scaling_elements_.clear();
 	alpha_count = 0;
 	energy_cmpnts = NULL;
 	stress_cmpnts = NULL;
@@ -4497,6 +4742,7 @@ void MLMTPR::Load(const string& filename)
 	has_radial_coeffs = false;
 	has_linear_coeffs = false;
 	outer_channel_mode_ = "cross-channel";
+	outer_channel_block_size_ = 0;
 	outer_radial_mode_ = "legacy-plus-mixer";
 	readout_mode_ = "shared";
 	adaptive_radial_projection_ = "full";
@@ -4538,8 +4784,27 @@ void MLMTPR::Load(const string& filename)
 	if (((string)tmpline).compare(0, 10, "version = ") != 0)
 		ERROR("MTP file must contain a version header");
 	const std::string model_file_version = ReadAssignmentTail(tmpline);
-	const bool legacy_v18 = model_file_version == "1.8.0";
-	const bool adaptive_v17 = model_file_version == "1.7.0";
+	const bool effect_v111 = model_file_version == "1.11.0";
+	const bool adaptive_mix_v113 = model_file_version == "1.13.0";
+	const bool effect_mix_v112 = model_file_version == "1.12.0";
+	effect_tanh_gate_ = false;
+	effect_gate_hidden_values_cache_.clear();
+	bool effect_projection_seen = false;
+	int effect_projection_fields = 0, effect_scalar_count_fields = 0;
+	int effect_inner_count_fields = 0, effect_inner_coeff_fields = 0;
+	std::map<std::string, int> effect_outer_mix_fields;
+	const bool shared_o_v110 = model_file_version == "1.10.0";
+	const bool grouped_v19 = model_file_version == "1.9.0" || shared_o_v110 || effect_v111 || effect_mix_v112;
+    bool grouped_adaptive=false;
+    if (grouped_v19 && !effect_v111 && !effect_mix_v112) {
+        const std::streampos here=ifs.tellg();std::string line;
+        while(std::getline(ifs,line)) if(line.find("adaptive_radial_projection")!=std::string::npos) grouped_adaptive=true;
+        ifs.clear();ifs.seekg(here);
+    }
+	if (shared_o_v110 && !grouped_adaptive) ERROR("Version 1.10.0 requires Adaptive shared-o metadata");
+    const bool legacy_v18 = model_file_version == "1.8.0" || effect_v111 || effect_mix_v112
+        || (grouped_v19 && !grouped_adaptive);
+	const bool adaptive_v17 = adaptive_mix_v113 || model_file_version == "1.7.0" || (grouped_v19 && grouped_adaptive);
 	const bool joint_v16 = model_file_version == "1.6.0" || adaptive_v17;
 	const bool adaptive_v15 = model_file_version == "1.5.0" || joint_v16;
 	bool readout_mode_seen = false;
@@ -4559,15 +4824,48 @@ void MLMTPR::Load(const string& filename)
 	std::map<std::string,int> adaptive_fields;
 	std::map<std::string,int> joint_fields;
 	std::string metadata_line;
-	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0;
+	int scaling_init_fields=0, scaling_element_fields=0;
+	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
 	while (std::getline(ifs, metadata_line)) {
 		const size_t equals = metadata_line.find('=');
 		if (equals == std::string::npos) continue;
 		const std::string key = TrimCopy(metadata_line.substr(0, equals));
-		if (legacy_v18) {
+		if (key == "scaling_elements") {
+			if (++scaling_element_fields != 1) ERROR("Duplicate scaling_elements metadata");
+			scaling_elements_ = ScalingInitialization::Elements(metadata_line.substr(equals+1), true);
+		}
+		if (key == "scaling_init") {
+			if (++scaling_init_fields != 1) ERROR("Duplicate scaling_init metadata");
+			scaling_init_mode_ = TrimCopy(metadata_line.substr(equals+1));
+		}
+
+        if (key=="outer_channel_block_size") {
+            if((!grouped_v19 && !adaptive_mix_v113) || ++grouped_block_fields!=1) ERROR("Grouped block metadata requires unique version 1.9.0 field");
+        }
+		if (key == "effect_gate_projection") {
+			if ((!effect_v111 && !effect_mix_v112) || ++effect_projection_fields != 1)
+				ERROR("effect_gate_projection requires unique metadata and a compatible Effect version");
+		}
+		if (key == "effect_inner_mix_coeff_count") {
+			if ((!effect_mix_v112 && !adaptive_mix_v113) || ++effect_inner_count_fields != 1)
+				ERROR("effect_inner_mix_coeff_count requires unique version 1.12.0 metadata");
+		}
+		if (key == "effect_inner_mix_coeffs") {
+			if ((!effect_mix_v112 && !adaptive_mix_v113) || ++effect_inner_coeff_fields != 1)
+				ERROR("effect_inner_mix_coeffs requires unique version 1.12.0 metadata");
+		}
+		if (effect_mix_v112 || adaptive_mix_v113) {
+			if (key == "two_layer_gate_radial_coeff_count" || key == "two_layer_gate_radial_coeffs")
+				ERROR("Effect mix-basis cannot contain a factorized inner radial block");
+			if (key.compare(0, std::string("two_layer_gate_radial_mixing").size(),
+			                "two_layer_gate_radial_mixing") == 0 && ++effect_outer_mix_fields[key] != 1)
+				ERROR("Effect mix-basis requires unique outer mixing metadata");
+		}
+		if (key == "two_layer_gate_scalar_count") ++effect_scalar_count_fields;
+		if (adaptive_mix_v113 || legacy_v18) {
 			if (key == "outer_channel_mode") ++legacy_outer_channel_fields;
 			if (key == "outer_radial_mode") ++legacy_outer_radial_fields;
-			if (key.compare(0, 16, "adaptive_radial_") == 0 || key.compare(0, 15, "tensor_message_") == 0 || key.compare(0, 14, "joint_readout_") == 0)
+			if (legacy_v18 && (key.compare(0, 16, "adaptive_radial_") == 0 || key.compare(0, 15, "tensor_message_") == 0 || key.compare(0, 14, "joint_readout_") == 0))
 				ERROR("Version 1.8.0 is reserved for Legacy scalar models");
 		}
 		if (key.compare(0, 14, "joint_readout_") == 0) {
@@ -4599,7 +4897,16 @@ void MLMTPR::Load(const string& filename)
 		else if (key == "tensor_message_optimizer_scales") ++tensor_scale_fields;
 		else ERROR("SUS2-SH model contains an unknown tensor message field");
 	}
-	if (legacy_v18 && (readout_fields != 1 || legacy_outer_channel_fields != 1 || legacy_outer_radial_fields != 1))
+	if (scaling_init_fields != scaling_element_fields) ERROR("scaling_init and scaling_elements metadata must occur together");
+	ScalingInitialization::Validate(scaling_elements_, scaling_init_mode_);
+	if (model_file_version == "1.9.0" && grouped_block_fields!=1) ERROR("Version 1.9.0 requires outer_channel_block_size");
+	if (effect_v111 && (effect_projection_fields != 1 || effect_scalar_count_fields != 1))
+		ERROR("Version 1.11.0 requires explicit effect projection and gate scalar count");
+	if ((effect_mix_v112 || adaptive_mix_v113) && (effect_inner_count_fields != 1 || effect_inner_coeff_fields != 1
+	    || effect_outer_mix_fields.size() != 4
+	    || (effect_projection_fields == 1 && effect_scalar_count_fields != 1)))
+		ERROR("Version 1.12.0 requires explicit, unique Effect mix-basis metadata");
+	if ((adaptive_mix_v113 || legacy_v18) && (readout_fields != 1 || legacy_outer_channel_fields != 1 || legacy_outer_radial_fields != 1))
 		ERROR("Version 1.8.0 requires unique readout and outer mode fields");
 	if (model_file_version == "1.4.0"
 	    && (tensor_lmax_fields != 1 || tensor_count_fields != 1
@@ -4668,6 +4975,7 @@ void MLMTPR::Load(const string& filename)
 			outer_k_rank_ = 0;
 			outer_k_rank1_direct_radial_ = false;
 			outer_channel_mode_ = "cross-channel";
+	outer_channel_block_size_ = 0;
 			outer_radial_mode_ = "legacy-plus-mixer";
 			outer_k_rank1_basic_begin_ = 0;
 		outer_k_rank1_basic_count_ = 0;
@@ -4716,6 +5024,7 @@ void MLMTPR::Load(const string& filename)
 						two_layer_gate_radial_mixing_coeffs_.clear();
 						two_layer_gate_radial_mixing_active_eval_ = false;
 						two_layer_gate_readout_enabled_ = false;
+ two_layer_gate_readout_include_constant_ = false;
 					two_layer_gate_readout_coeffs_.clear();
 				multi_layer_gate_enabled_ = false;
 				second_layer_gate_shared_radial_ = false;
@@ -4859,6 +5168,15 @@ void MLMTPR::Load(const string& filename)
 		ifs.ignore(2);
 		ifs >> sh_k_max_;
 		ifs >> tmpstr;
+		if (tmpstr == "effect_gate_projection") {
+			ifs.ignore(2);
+			ifs >> tmpstr;
+			effect_projection_seen = true;
+			if ((!effect_v111 && !effect_mix_v112) || tmpstr != "tanh-gate")
+				ERROR("Explicit effect_gate_projection must be tanh-gate in a compatible Effect version");
+			effect_tanh_gate_ = true;
+			ifs >> tmpstr;
+		}
 		if (tmpstr != "sh_body_order")
 			ERROR("SUS2-SH model is missing sh_body_order");
 		ifs.ignore(2);
@@ -4963,6 +5281,10 @@ void MLMTPR::Load(const string& filename)
 		else
 			ERROR("Wrong radial basis type");
 
+    if(p_RadialBasis->angular_max_dist != p_RadialBasis->max_dist) {
+        if(!is_sh_potential_ || (rbasis_type!="RBChebyshev_sss" && rbasis_type!="RBLaguerre_log1p"))
+            ERROR("angular_max_dist currently supports SUS2-SH RBChebyshev_sss and RBLaguerre_log1p only");
+    }
 	if (p_RadialBasis->radial_cutoff_type != "legacy") {
 		if (!is_sh_potential_)
 			ERROR("radial_cutoff_type is supported only by SUS2-SH models");
@@ -5052,6 +5374,8 @@ void MLMTPR::Load(const string& filename)
 	}
 
 
+
+	ConfigureScalingInitialization(scaling_elements_, scaling_init_mode_);
 
 	//Radial coeffs initialization
 	int pairs_count = species_count*species_count;           //number of species pairs
@@ -5342,7 +5666,11 @@ void MLMTPR::Load(const string& filename)
 			ifs >> outer_channel_mode_;
 			ifs >> tmpstr;
 		}
-		if (tmpstr == "outer_radial_mode") {
+		if (tmpstr == "outer_channel_block_size") {
+            if (!grouped_v19 && !adaptive_mix_v113) ERROR("Grouped metadata requires version 1.9.0");
+            ifs.ignore(2);ifs >> outer_channel_block_size_;ifs >> tmpstr;
+        }
+        if (tmpstr == "outer_radial_mode") {
 			ifs.ignore(2);
 			ifs >> outer_radial_mode_;
 			ifs >> tmpstr;
@@ -5356,6 +5684,8 @@ void MLMTPR::Load(const string& filename)
 		if (tmpstr == "adaptive_radial_projection") {
 			ifs.ignore(2);
 			ifs >> adaptive_radial_projection_;
+			if (!adaptive_mix_v113 && (adaptive_radial_projection_ == "shared-o") != shared_o_v110)
+				ERROR("shared-o projection requires model format 1.10.0 and vice versa");
 			projection_seen = true;
 			ifs >> tmpstr;
 		}
@@ -5413,12 +5743,13 @@ void MLMTPR::Load(const string& filename)
 			}
 			ifs >> tmpstr;
 		}
-		if (outer_channel_mode_ != "cross-channel" && outer_channel_mode_ != "same-channel")
+		if (outer_channel_mode_ != "cross-channel" && outer_channel_mode_ != "same-channel" && outer_channel_mode_ != "grouped-cross")
 			ERROR("SUS2-SH outer_channel_mode should be cross-channel or same-channel");
 		if (outer_radial_mode_ != "legacy-plus-mixer"
 		    && outer_radial_mode_ != "pure-matrix"
-		    && outer_radial_mode_ != "adaptive-coefficients")
-			ERROR("SUS2-SH outer_radial_mode should be legacy-plus-mixer, pure-matrix, or adaptive-coefficients");
+		    && outer_radial_mode_ != "adaptive-coefficients"
+		    && !EffectUsesMixBasis())
+			ERROR("SUS2-SH outer_radial_mode should be legacy-plus-mixer, pure-matrix, adaptive-coefficients, or effect-mix-basis");
 		if (readout_mode_ != "shared" && readout_mode_ != "species")
 			ERROR("SUS2-SH readout_mode should be shared or species");
 		if (outer_radial_mode_ == "pure-matrix"
@@ -5427,8 +5758,10 @@ void MLMTPR::Load(const string& filename)
 		if (outer_k_rank_ <= 0
 		    || (!OuterUsesPureRadialMatrix()
 		        && !OuterUsesAdaptiveRadialCoefficients()
-		        && outer_k_rank_ > sh_k_max_))
+		        && outer_channel_mode_!="grouped-cross" && outer_k_rank_ > sh_k_max_))
 			ERROR("SUS2-SH outer K-rank must be positive; only same-channel radial modes allow rank above sh_k_max");
+		if (AdaptiveUsesMixBasis() != adaptive_mix_v113 || EffectUsesMixBasis() != (effect_mix_v112 || adaptive_mix_v113))
+			ERROR("Effect mix-basis outer mode and model version 1.12.0 must occur together");
 		if (readout_mode_ == "species" && !OuterUsesAdaptiveRadialCoefficients() && !legacy_v18)
 			ERROR("Legacy species readout requires model version 1.8.0");
 		if (outer_k_rank_ > std::numeric_limits<int>::max()
@@ -5495,6 +5828,9 @@ void MLMTPR::Load(const string& filename)
 		}
 		if (tmpstr != "outer_channel_mode") ERROR("Legacy readout metadata order is invalid");
 		ifs.ignore(2); ifs >> outer_channel_mode_; ifs >> tmpstr;
+        if (tmpstr=="outer_channel_block_size") {
+            ifs.ignore(2);ifs >> outer_channel_block_size_;ifs >> tmpstr;
+        }
 		if (tmpstr != "outer_radial_mode") ERROR("Legacy radial metadata order is invalid");
 		ifs.ignore(2); ifs >> outer_radial_mode_; ifs >> tmpstr;
 		if (!readout_first) {
@@ -5506,8 +5842,10 @@ void MLMTPR::Load(const string& filename)
 		ifs.ignore(2);
 		ifs >> two_layer_gate_k_rank_;
 		if (two_layer_gate_k_rank_ <= 0
-		    || two_layer_gate_k_rank_ > sh_k_max_)
-			ERROR("SUS2-SH gate K-rank should be in [1, sh_k_max]");
+		    || (!EffectUsesMixBasis() && two_layer_gate_k_rank_ > sh_k_max_))
+			ERROR("SUS2-SH gate K-rank should be positive and at most sh_k_max for legacy radial layouts");
+		CheckedIntProduct(two_layer_gate_k_rank_, (sh_l_max_ + 1) * (sh_l_max_ + 1),
+			"SUS2-SH gate primitive count");
 		if (!OuterKRankEnabled())
 			ERROR("SUS2-SH gate K-rank currently requires outer K-rank metadata");
 
@@ -5547,8 +5885,12 @@ void MLMTPR::Load(const string& filename)
 		ifs >> tmpstr;
 		if (tmpstr != "two_layer_gate_k_rank_weights")
 			ERROR("SUS2-SH gate K-rank metadata is missing its weights");
-		ReadDoubleList(
-			ifs, two_layer_gate_k_rank_weights_, gate_k_weight_count);
+		ReadDoubleList(ifs, two_layer_gate_k_rank_weights_, gate_k_weight_count);
+		if (EffectUsesMixBasis()) {
+			char closing_brace = '\0';
+			if (!(ifs >> closing_brace) || closing_brace != '}')
+				ERROR("Effect mix-basis gate rank weights must be an empty list");
+		}
 		ifs.ignore(1000, '\n');
 		ifs >> tmpstr;
 
@@ -5663,8 +6005,10 @@ void MLMTPR::Load(const string& filename)
 				}
 
 				ifs >> tmpstr;
-				if (tmpstr != "two_layer_gate_radial_coeff_count")
-					ERROR("SUS2-SH two-layer shared-radial gate is missing two_layer_gate_radial_coeff_count");
+				const char* radial_count_field = EffectUsesMixBasis()
+					? "effect_inner_mix_coeff_count" : "two_layer_gate_radial_coeff_count";
+				if (tmpstr != radial_count_field)
+					ERROR(std::string("SUS2-SH two-layer shared-radial gate is missing ") + radial_count_field);
 				ifs.ignore(2);
 				int gate_radial_count = 0;
 				ifs >> gate_radial_count;
@@ -5673,9 +6017,14 @@ void MLMTPR::Load(const string& filename)
 					ERROR("SUS2-SH two-layer shared-radial gate radial coefficient count is inconsistent");
 
 				ifs >> tmpstr;
-				if (tmpstr != "two_layer_gate_radial_coeffs")
-					ERROR("SUS2-SH two-layer shared-radial gate is missing two_layer_gate_radial_coeffs");
-					ReadDoubleList(ifs, two_layer_gate_radial_coeffs_, gate_radial_count);
+				const char* radial_coeff_field = EffectUsesMixBasis()
+						? "effect_inner_mix_coeffs" : "two_layer_gate_radial_coeffs";
+					if (tmpstr != radial_coeff_field)
+						ERROR(std::string("SUS2-SH two-layer shared-radial gate is missing ") + radial_coeff_field);
+					if (EffectUsesMixBasis())
+						ReadDoubleListExact(ifs, two_layer_gate_radial_coeffs_, gate_radial_count, radial_coeff_field);
+					else
+						ReadDoubleList(ifs, two_layer_gate_radial_coeffs_, gate_radial_count);
 					ifs.ignore(1000, '\n');
 					ifs >> tmpstr;
 				}
@@ -5780,8 +6129,8 @@ void MLMTPR::Load(const string& filename)
 				}
 				int explicit_gate_scalar_count = -1;
 				if (tmpstr == "two_layer_gate_scalar_count") {
-					if (!OuterUsesAdaptiveRadialCoefficients())
-						ERROR("SUS2-SH two_layer_gate_scalar_count is only valid for adaptive radial models");
+					if (!OuterUsesAdaptiveRadialCoefficients() && !EffectGateTanhProjection())
+						ERROR("two_layer_gate_scalar_count requires adaptive or tanh-gate projection");
 					ifs.ignore(2);
 					ifs >> explicit_gate_scalar_count;
 					if (explicit_gate_scalar_count <= 0)
@@ -5804,7 +6153,7 @@ void MLMTPR::Load(const string& filename)
 				int gate_scalar_count =
 					explicit_gate_scalar_count >= 0
 						? explicit_gate_scalar_count : gate_weight_count;
-				if (TwoLayerGateUsesFullScalarWeights()) {
+				if (TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()) {
 					if (!OuterUsesAdaptiveRadialCoefficients()
 					    && (radial_func_count <= 0
 					        || gate_weight_count % radial_func_count != 0))
@@ -5869,7 +6218,13 @@ void MLMTPR::Load(const string& filename)
 		}
 		if (tmpstr != "two_layer_gate_weights")
 			ERROR("SUS2-SH two-layer gate is missing two_layer_gate_weights");
-		ReadDoubleList(ifs, two_layer_gate_weights_, gate_weight_count);
+		if (EffectGateTanhProjection()) {
+			if (explicit_gate_scalar_count <= 0 || gate_weight_count != TwoLayerGateWeightCount())
+				ERROR("tanh-gate weights must be Wdown[K,Q] followed by Wup[D,K]");
+			ReadDoubleListExact(ifs, two_layer_gate_weights_, gate_weight_count, "two_layer_gate_weights");
+			for (double value : two_layer_gate_weights_) if (!std::isfinite(value))
+				ERROR("tanh-gate projection weights must be finite");
+		} else ReadDoubleList(ifs, two_layer_gate_weights_, gate_weight_count);
 		ifs.ignore(1000, '\n');
 
 			if (!(ifs >> tmpstr))
@@ -5929,9 +6284,11 @@ void MLMTPR::Load(const string& filename)
 					ifs >> tmpstr;
 					if (tmpstr != "two_layer_gate_radial_mixing_coeffs")
 						ERROR("SUS2-SH two-layer gate radial mixing is missing coefficients");
-					ReadDoubleList(ifs,
-					               two_layer_gate_radial_mixing_coeffs_,
-					               mixing_count);
+					if (EffectUsesMixBasis())
+						ReadDoubleListExact(ifs, two_layer_gate_radial_mixing_coeffs_, mixing_count,
+							"two_layer_gate_radial_mixing_coeffs");
+					else
+						ReadDoubleList(ifs, two_layer_gate_radial_mixing_coeffs_, mixing_count);
 					ifs.ignore(1000, '\n');
 					if (!(ifs >> tmpstr))
 						tmpstr = "";
@@ -6033,7 +6390,13 @@ void MLMTPR::Load(const string& filename)
 						} else if (OuterUsesAdaptiveRadialCoefficients()) {
 							ERROR("SUS2-SH adaptive radial coefficient model is missing adaptive radial arrays");
 						}
-				if (tmpstr == "two_layer_gate_readout_enabled") {
+				if (tmpstr == "two_layer_gate_readout_include_constant") {
+                    ifs.ignore(2);
+                    ifs >> bool_token;
+                    two_layer_gate_readout_include_constant_ = ReadBoolToken(bool_token);
+                    ifs >> tmpstr;
+                }
+                if (tmpstr == "two_layer_gate_readout_enabled") {
 				ifs.ignore(2);
 				ifs >> bool_token;
 				two_layer_gate_readout_enabled_ = ReadBoolToken(bool_token);
@@ -6043,12 +6406,18 @@ void MLMTPR::Load(const string& filename)
 					ERROR("SUS2-SH gate readout is not compatible with residual mode");
 
 				ifs >> tmpstr;
+                if (tmpstr == "two_layer_gate_readout_include_constant") {
+                    ifs.ignore(2);
+                    ifs >> bool_token;
+                    two_layer_gate_readout_include_constant_ = ReadBoolToken(bool_token);
+                    ifs >> tmpstr;
+                }
 				if (tmpstr != "two_layer_gate_readout_coeff_count")
 					ERROR("SUS2-SH gate readout is missing coefficient count metadata");
 				ifs.ignore(2);
 				int readout_count = 0;
 				ifs >> readout_count;
-				if (readout_count != TwoLayerGateScalarCount())
+				if (readout_count != TwoLayerGateReadoutCoeffCount())
 					ERROR("SUS2-SH gate readout coefficient count should match gate scalar count");
 
 				ifs >> tmpstr;
@@ -6160,7 +6529,7 @@ void MLMTPR::Load(const string& filename)
 					ERROR("SUS2-SH mu-body-order gate body order is out of range");
 				BuildTwoLayerGateBodyOrderBuckets();
 			if (outer_k_rank1_enabled_) {
-				if (two_layer_gate_readout_enabled_)
+				if (two_layer_gate_readout_enabled_ && !two_layer_gate_readout_include_constant_)
 					ERROR("SUS2-SH outer K-rank1 does not support gate readout");
 				if (tmpstr == "multi_layer_gate_enabled")
 					ERROR("SUS2-SH outer K-rank1 first version supports one gate only");
@@ -6360,7 +6729,8 @@ void MLMTPR::Load(const string& filename)
 			ValidateOuterModeConfiguration();
 			if (model_file_version == "1.3.0" && readout_mode_ != "species")
 				ERROR("SUS2-SH model version 1.3.0 requires readout_mode = species");
-			if (legacy_v18 && (OuterUsesAdaptiveRadialCoefficients() || OuterUsesPureRadialMatrix() || !readout_mode_seen))
+			if (legacy_v18 && (OuterUsesAdaptiveRadialCoefficients()
+			    || (OuterUsesPureRadialMatrix() && !EffectUsesMixBasis()) || !readout_mode_seen))
 				ERROR("Version 1.8.0 requires explicit Legacy readout metadata");
 			if (readout_mode_ == "species"
 			    && model_file_version != "1.3.0"
@@ -6446,8 +6816,21 @@ void MLMTPR::Load(const string& filename)
 			}
 
 		}
+    if (two_layer_gate_readout_include_constant_ && UsesSpeciesReadout())
+        ERROR("Inner readout requires shared outer readout");
+    if (two_layer_gate_readout_include_constant_ && !two_layer_gate_readout_enabled_)
+        ERROR("Inner readout constant metadata requires an enabled readout");
+    {
+        std::string trailing_line;
+        while (std::getline(ifs, trailing_line)) {
+            if (trailing_line.find("two_layer_gate_readout_") != std::string::npos)
+                ERROR("Readout metadata must precede species_coeffs and moment_coeffs");
+        }
+    }
 	if (UsesPrecomputedLmpTable(rbasis_type))
 	{
+		if (EffectUsesMixBasis())
+			ERROR("Effect mix-basis requires an analytic radial basis");
 		radial_list.resize(species_count * species_count, 200002, radial_func_count);
 		radial_der_list.resize(species_count * species_count, 200002, radial_func_count);
 		radial_list.set(0);
@@ -6481,10 +6864,10 @@ void MLMTPR::Load(const string& filename)
 							k_ = mu_to_K[mu];
 							const int basis_k = RadialBasisKForMu(mu);
 
-								p_RadialBasis->RB_Calc(dr * n,
+								p_RadialBasis->RB_CalcForCutoff(dr * n,
 									regression_coeffs[C + 2 * k_ * C * C + C * i + j],
 									1.0 * regression_coeffs[C + 2 * k_ * C * C + C * C + C * i + j],
-									basis_k);
+									basis_k, RadialCutoffForMu(mu), 2);
 								const bool decoupled_gate_scaling =
 									is_sh_potential_ && TwoLayerGateUsesDecoupledScaling();
 								if (decoupled_gate_scaling) {
@@ -6492,11 +6875,11 @@ void MLMTPR::Load(const string& filename)
 										base_rb_vals[xi] = p_RadialBasis->rb_vals[xi];
 										base_rb_ders[xi] = p_RadialBasis->rb_ders[xi];
 									}
-									p_RadialBasis->RB_Calc(
+									p_RadialBasis->RB_CalcForCutoff(
 										dr * n,
 										TwoLayerGateScalingSlope(k_, i, j),
 										TwoLayerGateScalingShift(k_, i, j),
-										basis_k);
+										basis_k, RadialCutoffForMu(mu), 2);
 								}
 							for (int xi = 0; xi < R; xi++)
 							{
@@ -6542,6 +6925,13 @@ void MLMTPR::Load(const string& filename)
 			    || tensor_scales_seen != (tensor_scale_fields == 1))
 				ERROR("SUS2-SH version 1.5.0 has misplaced optimizer-scale metadata");
 		}
+		if (effect_v111 && (!is_sh_potential_ || !effect_projection_seen))
+			ERROR("Version 1.11.0 requires ordered tanh-gate metadata");
+		if (effect_mix_v112 && (!is_sh_potential_ || !EffectUsesMixBasis()
+		    || effect_projection_seen != (effect_projection_fields == 1)))
+			ERROR("Version 1.12.0 requires ordered Effect mix-basis metadata");
+		if (EffectGateTanhProjection())
+			ValidateEffectTanhGate();
 		MemAlloc();
 		if (adaptive_v17 && (!latent_rank_seen || !activation_seen || !joint_enabled_seen))
 			ERROR("SUS2-SH version 1.7.0 rank/activation/joint metadata is misplaced");
@@ -6611,7 +7001,7 @@ void MLMTPR::CalcDescriptors(Configuration& cfg, ofstream& ofs)
 			ofs << '\t' << basis_vals[1 + i] ;
 		}
 		if (TwoLayerGateReadoutEnabled()) {
-			const int gate_count = TwoLayerGateReadoutCoeffCount();
+			const int gate_count = TwoLayerGateScalarCount();
 			const size_t value_offset = static_cast<size_t>(ind) * gate_count;
 			if (value_offset + gate_count
 			    > two_layer_gate_scalar_values_cache_.size())
@@ -6676,7 +7066,7 @@ void MLMTPR::CalcpartialE(Configuration& cfg, ofstream& ofs)
 			ofs << '\t' << linear_coeffs[species_count + i]*basis_vals[1 + i]*linear_coeffs[nbh.my_type] ;
 		}
 		if (TwoLayerGateReadoutEnabled()) {
-			const int gate_count = TwoLayerGateReadoutCoeffCount();
+			const int gate_count = TwoLayerGateScalarCount();
 			const size_t value_offset = static_cast<size_t>(ind) * gate_count;
 			if (value_offset + gate_count
 			    > two_layer_gate_scalar_values_cache_.size())
@@ -6685,7 +7075,7 @@ void MLMTPR::CalcpartialE(Configuration& cfg, ofstream& ofs)
 			for (int q = 0; q < gate_count; ++q)
 				ofs << '\t'
 				    << center_linear
-				       * TwoLayerGateReadoutCoeff(q)
+				       * TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset())
 				       * two_layer_gate_scalar_values_cache_[value_offset + q];
 		}
 //		ofs << '\t' << nbh.count;
@@ -6710,6 +7100,7 @@ void MLMTPR::CalcpartialE(Configuration& cfg, ofstream& ofs)
 
 void MLMTPR::CalcEij(Configuration& cfg, ofstream& ofs)
 {
+ if (TwoLayerGateReadoutIncludesConstant()) ERROR("calc-eij is not qualified for inner readout with a constant; use calc-efs");
 	if (UsesSpeciesReadout())
 		ERROR("calc-eij is not qualified for species readout; use calc-efs for total predictions");
 	if (!is_sh_potential_)
@@ -6786,13 +7177,13 @@ void MLMTPR::CalcEij(Configuration& cfg, ofstream& ofs)
 		}
 
 		if (TwoLayerGateReadoutEnabled()) {
-			const int gate_count = TwoLayerGateReadoutCoeffCount();
+			const int gate_count = TwoLayerGateScalarCount();
 			readout_scalar_coeffs.resize(gate_count);
 			const double center_linear = linear_coeffs[nbh.my_type];
 			bool has_nonzero_readout = false;
 			for (int q = 0; q < gate_count; ++q) {
 				readout_scalar_coeffs[q] =
-					center_linear * TwoLayerGateReadoutCoeff(q);
+					center_linear * TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset());
 				has_nonzero_readout = has_nonzero_readout
 					|| readout_scalar_coeffs[q] != 0.0;
 			}
@@ -6893,7 +7284,7 @@ void MLMTPR::CalcEij(Configuration& cfg, ofstream& ofs)
 void MLMTPR::Save(const string& filename)
 {
 	sus2::ValidateModelOutputPath(filename);
-	if (OuterUsesPureRadialMatrix() || OuterUsesAdaptiveRadialCoefficients() || UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k")) {
+	if (outer_channel_mode_=="grouped-cross" || OuterUsesPureRadialMatrix() || OuterUsesAdaptiveRadialCoefficients() || UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k")) {
 		ValidateOuterModeConfiguration();
 		ValidateSHProductGraphDefinitions();
 	}
@@ -6909,10 +7300,10 @@ void MLMTPR::Save(const string& filename)
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
 	ofs << "version = "
-	    << ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
-	         && (UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
+	    << (AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
+	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
 	        (AdaptiveRadialV17() ? "1.7.0" : (JointReadoutEnabled() ? "1.6.0" : (AdaptiveRadialExtendedLayout() ? "1.5.0" : (TensorMessageEnabled() ? "1.4.0" : (UsesSpeciesReadout() ? "1.3.0"
-	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0"))))))) << '\n';
+	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << '\n';
 	ofs << "potential_name = " << pot_desc << endl;
 	if(scaling != 1.0)
 		ofs << "scaling = " << scaling << endl;
@@ -6942,6 +7333,7 @@ void MLMTPR::Save(const string& filename)
 		ofs << "potential_tag = SUS2-SH" << endl;
 		ofs << "sh_l_max = " << sh_l_max_ << endl;
 		ofs << "sh_k_max = " << sh_k_max_ << endl;
+		if (EffectGateTanhProjection()) ofs << "effect_gate_projection = tanh-gate\n";
 		ofs << "sh_body_order = " << sh_body_order_ << endl;
 		ofs << "sh_parity = " << sh_parity_ << endl;
 		std::vector<int> body_lmax = sh_body_l_max_;
@@ -7069,7 +7461,7 @@ void MLMTPR::Save(const string& filename)
 	}
 	if (is_sh_potential_ && OuterKRankEnabled()) {
 		ValidateOuterModeConfiguration();
-		if (outer_k_rank_ > sh_k_max_ && !OuterUsesPureRadialMatrix())
+		if (outer_k_rank_ > sh_k_max_ && !OuterUsesPureRadialMatrix() && !AdaptiveUsesMixBasis() && outer_channel_mode_!="grouped-cross")
 			ERROR("SUS2-SH outer K-rank exceeds sh_k_max");
 		if (outer_k_rank1_basic_count_
 		    != outer_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1))
@@ -7080,10 +7472,11 @@ void MLMTPR::Save(const string& filename)
 		// original rank-1 experimental binary.
 		if (outer_k_rank_ != 1)
 			ofs << "outer_k_rank = " << outer_k_rank_ << '\n';
-			if (OuterUsesPureRadialMatrix() || OuterUsesAdaptiveRadialCoefficients() || UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k")) {
+			if (EffectGateTanhProjection() || outer_channel_mode_=="grouped-cross" || OuterUsesPureRadialMatrix() || OuterUsesAdaptiveRadialCoefficients() || UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k")) {
 			ofs << "outer_channel_mode = " << outer_channel_mode_ << '\n';
+            if (outer_channel_mode_=="grouped-cross") ofs << "outer_channel_block_size = " << outer_channel_block_size_ << '\n';
 				ofs << "outer_radial_mode = " << outer_radial_mode_ << '\n';
-				if (UsesSpeciesReadout() || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k") || TensorMessageEnabled() || AdaptiveRadialExtendedLayout() || JointReadoutEnabled())
+				if (EffectUsesMixBasis() || EffectGateTanhProjection() || UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k") || TensorMessageEnabled() || AdaptiveRadialExtendedLayout() || JointReadoutEnabled())
 					ofs << "readout_mode = " << readout_mode_ << '\n';
 				if (AdaptiveRadialExtendedLayout() || JointReadoutEnabled()) {
 					ofs << "adaptive_radial_projection = " << adaptive_radial_projection_ << '\n';
@@ -7131,12 +7524,13 @@ void MLMTPR::Save(const string& filename)
 	if (is_sh_potential_ && UsesSpeciesReadout() && !OuterKRankEnabled()) {
 		ofs << "readout_mode = " << readout_mode_ << '\n';
 		ofs << "outer_channel_mode = " << outer_channel_mode_ << '\n';
+            if (outer_channel_mode_=="grouped-cross") ofs << "outer_channel_block_size = " << outer_channel_block_size_ << '\n';
 		ofs << "outer_radial_mode = " << outer_radial_mode_ << '\n';
 	}
 	if (is_sh_potential_ && TwoLayerGateKRankEnabled()) {
 		if (!OuterKRankEnabled())
 			ERROR("SUS2-SH gate K-rank currently requires outer K-rank");
-		if (two_layer_gate_k_rank_ > sh_k_max_)
+		if (two_layer_gate_k_rank_ > sh_k_max_ && !EffectUsesMixBasis())
 			ERROR("SUS2-SH gate K-rank exceeds sh_k_max");
 		if (two_layer_gate_k_rank_basic_count_
 		    != two_layer_gate_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1))
@@ -7153,7 +7547,7 @@ void MLMTPR::Save(const string& filename)
 		ofs << "two_layer_gate_k_rank_weight_count = "
 		    << TwoLayerGateKRankWeightCount() << '\n';
 		ofs << "two_layer_gate_k_rank_weights = {";
-		for (int l = 0; l <= sh_l_max_; ++l) {
+		for (int l = 0; !EffectUsesMixBasis() && l <= sh_l_max_; ++l) {
 			for (int channel = 0; channel < two_layer_gate_k_rank_; ++channel) {
 				for (int k = 0; k < sh_k_max_; ++k) {
 					if (l != 0 || channel != 0 || k != 0)
@@ -7191,15 +7585,17 @@ void MLMTPR::Save(const string& filename)
 			if (gate_radial_count <= 0)
 				ERROR("SUS2-SH two-layer shared-radial gate has no radial coefficients");
 			ofs << "two_layer_gate_radial_mode = shared-radial\n";
-			ofs << "two_layer_gate_radial_coeff_count = " << gate_radial_count << '\n';
-			ofs << "two_layer_gate_radial_coeffs = {";
+			ofs << (EffectUsesMixBasis() ? "effect_inner_mix_coeff_count = " : "two_layer_gate_radial_coeff_count = ")
+			    << gate_radial_count << '\n';
+			ofs << (EffectUsesMixBasis() ? "effect_inner_mix_coeffs = {" : "two_layer_gate_radial_coeffs = {");
 			const int R = p_RadialBasis->rb_size;
 			for (int i = 0; i < gate_radial_count; ++i) {
 				if (i > 0)
 					ofs << ", ";
 				const int mu = i / R;
 				const int xi = i % R;
-				ofs << TwoLayerGateRadialCoeff(mu, xi);
+				ofs << (EffectUsesMixBasis() ? regression_coeffs[EffectInnerMixCoeffOffset() + i]
+				                            : TwoLayerGateRadialCoeff(mu, xi));
 			}
 			ofs << "}\n";
 		}
@@ -7250,7 +7646,7 @@ void MLMTPR::Save(const string& filename)
 			}
 			ofs << "}\n";
 		}
-		if (OuterUsesAdaptiveRadialCoefficients())
+		if (OuterUsesAdaptiveRadialCoefficients() || EffectGateTanhProjection())
 			ofs << "two_layer_gate_scalar_count = "
 			    << TwoLayerGateScalarCount() << '\n';
 		ofs << "two_layer_gate_weight_count = " << TwoLayerGateWeightCount() << '\n';
@@ -7377,9 +7773,8 @@ void MLMTPR::Save(const string& filename)
 					}
 				if (TwoLayerGateReadoutEnabled()) {
 				const int readout_count = TwoLayerGateReadoutCoeffCount();
-			if (readout_count != TwoLayerGateScalarCount())
-				ERROR("SUS2-SH gate readout coefficient count is inconsistent");
-			ofs << "two_layer_gate_readout_enabled = true\n";
+ofs << "two_layer_gate_readout_enabled = true\n";
+ if (TwoLayerGateReadoutIncludesConstant()) ofs << "two_layer_gate_readout_include_constant = true\n";
 			ofs << "two_layer_gate_readout_coeff_count = "
 			    << readout_count << '\n';
 			ofs << "two_layer_gate_readout_coeffs = {";
@@ -7547,6 +7942,7 @@ void MLMTPR::Save(const string& filename)
 	}
 	ofs << '}';
 
+	ScalingInitialization::Write(ofs, scaling_elements_, scaling_init_mode_);
 	ofs.flush();
 	if (!ofs.good())
 		ERROR("MLMTPR::Save(): Failed while writing file \"" + filename + "\"");
@@ -8515,8 +8911,8 @@ void MLMTPR::AccumulateTwoLayerGateForceChain(Configuration& cfg, const Neighbor
 {
 	bool has_readout_seed = false;
 	if (TwoLayerGateReadoutEnabled())
-		for (int q = 0; q < TwoLayerGateReadoutCoeffCount(); ++q)
-			if (TwoLayerGateReadoutCoeff(q) != 0.0) {
+		for (int q = 0; q < TwoLayerGateScalarCount(); ++q)
+			if (TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset()) != 0.0) {
 				has_readout_seed = true;
 				break;
 			}
@@ -8556,7 +8952,7 @@ void MLMTPR::AccumulateTwoLayerGateForceChain(Configuration& cfg, const Neighbor
 	const int gate_count = TwoLayerGateScalarCount();
 	const int body_count = TwoLayerGateBodyOrderCount();
 	const bool full_seed_blas =
-		TwoLayerGateUsesFullScalarWeights()
+		TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()
 		&& gate_count > 0
 		&& two_layer_gate_adjoints_.size()
 			== static_cast<size_t>(cfg.size()) * radial_func_count;
@@ -8630,13 +9026,13 @@ void MLMTPR::AccumulateTwoLayerGateForceChain(Configuration& cfg, const Neighbor
 			}
 		} else {
 			AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
-				gate_adjoints, scalar_seeds.data(), body_seed_scratch);
+				gate_adjoints, scalar_seeds.data(), body_seed_scratch, ind);
 		}
 		if (has_readout_seed) {
 			const double center_linear = linear_coeffs[neighborhoods[ind].my_type];
 			for (int q = 0; q < gate_count; ++q)
 				scalar_seed_values[q] +=
-					center_linear * TwoLayerGateReadoutCoeff(q);
+					center_linear * TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset());
 			has_adjoint = true;
 		}
 		if (!has_adjoint)
@@ -9023,7 +9419,7 @@ double MLMTPR::CalcSiteEnergyValue(const Neighborhood& nbh,
 		                                  * scalar_value));
 	}
 	if (TwoLayerGateReadoutEnabled()) {
-		const int gate_count = TwoLayerGateReadoutCoeffCount();
+		const int gate_count = TwoLayerGateScalarCount();
 		const int cache_atom_index = active_two_layer_edge_cache_atom_index_;
 		const size_t cache_offset =
 			cache_atom_index >= 0
@@ -9038,9 +9434,9 @@ double MLMTPR::CalcSiteEnergyValue(const Neighborhood& nbh,
 				nbh, sh_gate_scalar_values_, cache_atom_index);
 			gate_scalars = sh_gate_scalar_values_.data();
 		}
-		double readout_value = 0.0;
+		double readout_value = TwoLayerGateReadoutIncludesConstant() ? TwoLayerGateReadoutCoeff(0) : 0.0;
 		for (int q = 0; q < gate_count; ++q)
-			readout_value += TwoLayerGateReadoutCoeff(q) * gate_scalars[q];
+			readout_value += TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset()) * gate_scalars[q];
 		const double term = center_linear * readout_value;
 		site_energy += term;
 		site_energy0 += term;
@@ -9413,6 +9809,9 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 			if (multi_layer_gate_enabled_)
 				energy_second_gate_adjoints.assign(
 					static_cast<size_t>(cfg.size()) * radial_func_count, 0.0);
+			std::vector<double> effect_curvature_seed_cache;
+			if (EffectGateTanhProjection()) effect_curvature_seed_cache.assign(
+				static_cast<size_t>(cfg.size()) * TwoLayerGateScalarCount(), 0.0);
 			std::vector<double> gate_directional_moment_tangent_cache;
 		std::vector<char> gate_directional_moment_tangent_valid;
 		std::vector<double> second_gate_chain_directional_values;
@@ -9645,6 +10044,14 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 							out_grads_accumulator[directional_gate_weight_offset + q] +=
 								adjoint * tangent;
 					}
+				} else if (EffectGateTanhProjection()) {
+					AccumulateEffectGateProjectionGrad(
+						two_layer_gate_scalar_values_cache_.data() + static_cast<size_t>(ind) * directional_gate_count,
+						energy_gate_adjoint_by_mu,
+						out_grads_accumulator.data() + TwoLayerGateWeightOffset(),
+						gate_scalar_tangents.data(), directional_by_mu,
+						effect_curvature_seed_cache.data() + static_cast<size_t>(ind) * directional_gate_count,
+						effect_gate_hidden_values_cache_.data() + static_cast<size_t>(ind) * EffectGateHiddenCount());
 				} else if (TwoLayerGateUsesFullScalarWeights()) {
 					const int gate_count = TwoLayerGateScalarCount();
 					cblas_dgemv(CblasRowMajor,
@@ -9775,7 +10182,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 	const int gate_count_for_weights = TwoLayerGateScalarCount();
 	const int body_count_for_weights = TwoLayerGateBodyOrderCount();
 	const bool full_gate_weight_blas =
-		TwoLayerGateUsesFullScalarWeights()
+		TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()
 		&& gate_count_for_weights > 0
 		&& two_layer_gate_adjoints_.size()
 			== static_cast<size_t>(cfg.size()) * radial_func_count
@@ -9925,6 +10332,10 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 						out_grads_accumulator[gate_weight_offset + q] +=
 							body_adjoint * scalar_values[q];
 				}
+			} else if (EffectGateTanhProjection()) {
+				AccumulateEffectGateProjectionGrad(scalar_values, gate_adjoints_by_mu,
+					out_grads_accumulator.data() + TwoLayerGateWeightOffset(), nullptr, nullptr, nullptr,
+					effect_gate_hidden_values_cache_.data() + static_cast<size_t>(ind) * EffectGateHiddenCount());
 			} else if (TwoLayerGateUsesFullScalarWeights()) {
 				for (int mu = 0; mu < radial_func_count; ++mu) {
 					const double gate_adjoint = gate_adjoints_by_mu[mu];
@@ -9964,7 +10375,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 				const int gate_count = TwoLayerGateScalarCount();
 			const int body_count = TwoLayerGateBodyOrderCount();
 			const bool full_seed_blas =
-				TwoLayerGateUsesFullScalarWeights()
+				TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()
 				&& gate_count > 0
 				&& two_layer_gate_adjoints_.size()
 					== static_cast<size_t>(cfg.size()) * radial_func_count;
@@ -10088,7 +10499,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 					AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 						gate_adjoints_by_mu,
 						scalar_gate_seeds.data(),
-						scalar_seed_body_scratch);
+						scalar_seed_body_scratch, ind);
 					if (!energy_gate_adjoints.empty()) {
 						const double* energy_gate_adjoints_by_mu =
 							energy_gate_adjoints.data()
@@ -10096,13 +10507,17 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 						AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 							energy_gate_adjoints_by_mu,
 							scalar_energy_seeds.data(),
-							scalar_seed_body_scratch);
+							scalar_seed_body_scratch, ind);
 						scalar_energy_seed_values = scalar_energy_seeds.data();
 					} else {
 						std::fill(scalar_energy_seeds.begin(),
 						          scalar_energy_seeds.end(),
 						          0.0);
 					}
+				}
+				if (EffectGateTanhProjection() && !effect_curvature_seed_cache.empty()) {
+					const double* curvature = effect_curvature_seed_cache.data() + static_cast<size_t>(ind) * gate_count;
+					for (int q = 0; q < gate_count; ++q) scalar_gate_seeds[q] += curvature[q];
 				}
 				if (!full_seed_blas && !energy_gate_adjoints.empty()) {
 					scalar_energy_seed_values = scalar_energy_seeds.data();
@@ -10387,7 +10802,7 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
 	const int energy_gate_count_for_weights = TwoLayerGateScalarCount();
 	const int energy_body_count_for_weights = TwoLayerGateBodyOrderCount();
 	const bool energy_full_gate_weight_blas =
-		TwoLayerGateUsesFullScalarWeights()
+		TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()
 		&& energy_gate_count_for_weights > 0
 		&& two_layer_gate_adjoints_.size()
 			== static_cast<size_t>(cfg.size()) * radial_func_count
@@ -10540,6 +10955,10 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
 						out_grads_accumulator[gate_weight_offset + q] +=
 							body_adjoint * scalar_values[q];
 				}
+			} else if (EffectGateTanhProjection()) {
+				AccumulateEffectGateProjectionGrad(scalar_values, gate_adjoints_by_mu,
+					out_grads_accumulator.data() + TwoLayerGateWeightOffset(), nullptr, nullptr, nullptr,
+					effect_gate_hidden_values_cache_.data() + static_cast<size_t>(ind) * EffectGateHiddenCount());
 			} else if (TwoLayerGateUsesFullScalarWeights()) {
 				for (int mu = 0; mu < radial_func_count; ++mu) {
 					const double gate_adjoint = gate_adjoints_by_mu[mu];
@@ -10565,7 +10984,7 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
 			const int gate_count = TwoLayerGateScalarCount();
 			const int body_count = TwoLayerGateBodyOrderCount();
 			const bool full_seed_blas =
-				TwoLayerGateUsesFullScalarWeights()
+				TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()
 				&& gate_count > 0
 				&& two_layer_gate_adjoints_.size()
 					== static_cast<size_t>(cfg.size()) * radial_func_count;
@@ -10635,7 +11054,7 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
 					AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 						gate_adjoints_by_mu,
 						scalar_gate_seeds.data(),
-						scalar_seed_body_scratch);
+						scalar_seed_body_scratch, ind);
 				}
 					AccumulateTwoLayerGateScalarParamGradForScalarSeeds(
 					neighborhoods[ind],
@@ -10896,7 +11315,7 @@ void MLMTPR::ApplySHGateLinearComponentChain(
 				AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 					gate_adjoints,
 					first_scalar_seeds.data(),
-					body_seed_scratch);
+					body_seed_scratch, ind);
 				const Neighborhood& nbh = neighborhoods[ind];
 				CalcTwoLayerGateWeightedScalarDersForScalarSeeds(
 					nbh,
@@ -10942,10 +11361,11 @@ void MLMTPR::ApplySHGateLinearComponentChain(
 
 	// Evaluate A * W * D as A * (W * D). This avoids materializing the much
 	// wider ScalarReadoutCoeffCount() x gate_scalar_count intermediate.
-	sh_gate_linear_weight_matrix_.resize(
-		static_cast<size_t>(radial_func_count) * gate_scalar_count);
-	bool has_gate_weight = false;
-	for (int mu = 0; mu < radial_func_count; ++mu)
+	if (!EffectGateTanhProjection())
+		sh_gate_linear_weight_matrix_.resize(
+			static_cast<size_t>(radial_func_count) * gate_scalar_count);
+	bool has_gate_weight = EffectGateTanhProjection();
+	for (int mu = 0; !EffectGateTanhProjection() && mu < radial_func_count; ++mu)
 		for (int q = 0; q < gate_scalar_count; ++q) {
 			const double weight = TwoLayerGateWeight(mu, q);
 			sh_gate_linear_weight_matrix_[
@@ -10997,20 +11417,41 @@ void MLMTPR::ApplySHGateLinearComponentChain(
 
 			sh_gate_linear_mu_coord_ders_.resize(
 				static_cast<size_t>(radial_func_count) * coord_count);
-			cblas_dgemm(CblasRowMajor,
-			            CblasNoTrans,
-			            CblasNoTrans,
-			            radial_func_count,
-			            coord_count,
-			            gate_scalar_count,
-			            1.0,
-			            sh_gate_linear_weight_matrix_.data(),
-			            gate_scalar_count,
-			            sh_gate_scalar_ders_.data(),
-			            coord_count,
-			            0.0,
-			            sh_gate_linear_mu_coord_ders_.data(),
-			            coord_count);
+			if (EffectGateTanhProjection()) {
+				const int K = EffectGateHiddenCount();
+				const double* weights = TwoLayerGateFullWeightMatrixData();
+				const double* hidden = effect_gate_hidden_values_cache_.data() + static_cast<size_t>(ind) * K;
+				sh_gate_linear_weight_matrix_.resize(static_cast<size_t>(K) * coord_count);
+				// JVP: Wup * diag(tanh'(z)) * (Wdown * dS/dx).
+				cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+					K, coord_count, gate_scalar_count, 1.0, weights, gate_scalar_count,
+					sh_gate_scalar_ders_.data(), coord_count, 0.0,
+					sh_gate_linear_weight_matrix_.data(), coord_count);
+				for (int k = 0; k < K; ++k)
+					for (int c = 0; c < coord_count; ++c)
+						sh_gate_linear_weight_matrix_[static_cast<size_t>(k) * coord_count + c]
+							*= 1.0 - hidden[k] * hidden[k];
+				cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+					radial_func_count, coord_count, K, 1.0, weights + K * gate_scalar_count, K,
+					sh_gate_linear_weight_matrix_.data(), coord_count, 0.0,
+					sh_gate_linear_mu_coord_ders_.data(), coord_count);
+			} else {
+				cblas_dgemm(CblasRowMajor,
+				            CblasNoTrans,
+				            CblasNoTrans,
+				            radial_func_count,
+				            coord_count,
+				            gate_scalar_count,
+				            1.0,
+				            sh_gate_linear_weight_matrix_.data(),
+				            gate_scalar_count,
+				            sh_gate_scalar_ders_.data(),
+				            coord_count,
+				            0.0,
+				            sh_gate_linear_mu_coord_ders_.data(),
+				            coord_count);
+
+			}
 
 			sh_gate_linear_component_ders_.resize(
 				static_cast<size_t>(ScalarReadoutCoeffCount()) * coord_count);
@@ -11364,18 +11805,18 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 					profile_basis_calc_s += profile_after_basis - profile_basis_start;
 				for (int k = species_count; k < e1_linear_count; k++) {
 					const int i = k - species_count + 1;
-					energy_cmpnts[k] += basis_vals[i];
+					energy_cmpnts[k] += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_vals[i];
 					if (need_forces)
 						for (int j = 0; j < nbh.count; j++)
 							for (int a = 0; a < 3; a++) {
-								forces_cmpnts(ind, k, a) += basis_ders(i, j, a);
-								forces_cmpnts(nbh.inds[j], k, a) -= basis_ders(i, j, a);
+								forces_cmpnts(ind, k, a) += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a);
+								forces_cmpnts(nbh.inds[j], k, a) -= ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a);
 							}
 					if (need_stress)
 						for (int j = 0; j < nbh.count; j++)
 							for (int a = 0; a < 3; a++)
 									for (int b = 0; b < 3; b++)
-											stress_cmpnts[k][a][b] -= basis_ders(i, j, a) * nbh.vecs[j][b];
+											stress_cmpnts[k][a][b] -= ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a) * nbh.vecs[j][b];
 						}
 				if (profile_two_layer)
 					profile_component_fill_s += TwoLayerProfileNow() - profile_after_basis;
@@ -11388,7 +11829,8 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 						need_forces,
 						need_stress,
 						sh_gate_linear_adjoints_,
-						sh_gate_edge_l1_projection_linear_adjoints_);
+						sh_gate_edge_l1_projection_linear_adjoints_,
+ (fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0);
 					if (profile_two_layer)
 						profile_gate_adjoints_s +=
 							TwoLayerProfileNow() - profile_gate_adjoints_start;
@@ -11456,18 +11898,18 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 			for (int q = 0; q < alpha_scalar_moments; q++) {
 				const int k = scalar_column_begin + q;
 				const int i = q + 1;
-				energy_cmpnts[k] += basis_vals[i];
+				energy_cmpnts[k] += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_vals[i];
 				if (need_forces)
 					for (int j = 0; j < nbh.count; j++)
 						for (int a = 0; a < 3; a++) {
-							forces_cmpnts(ind, k, a) += basis_ders(i, j, a);
-							forces_cmpnts(nbh.inds[j], k, a) -= basis_ders(i, j, a);
+							forces_cmpnts(ind, k, a) += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a);
+							forces_cmpnts(nbh.inds[j], k, a) -= ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a);
 						}
 				if (need_stress)
 					for (int j = 0; j < nbh.count; j++)
 						for (int a = 0; a < 3; a++)
 							for (int b = 0; b < 3; b++)
-								stress_cmpnts[k][a][b] -= basis_ders(i, j, a) * nbh.vecs[j][b];
+								stress_cmpnts[k][a][b] -= ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_ders(i, j, a) * nbh.vecs[j][b];
 			}
 			if (need_gate_linear_chain) {
 				const double profile_gate_adjoints_start =
@@ -11478,18 +11920,20 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 					need_forces,
 					need_stress,
 					sh_gate_linear_adjoints_,
-					sh_gate_edge_l1_projection_linear_adjoints_);
+					sh_gate_edge_l1_projection_linear_adjoints_,
+ (fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0);
 				if (profile_two_layer)
 					profile_gate_adjoints_s +=
 						TwoLayerProfileNow() - profile_gate_adjoints_start;
 			}
 			if (TwoLayerGateReadoutEnabled()) {
-				const int gate_count = TwoLayerGateReadoutCoeffCount();
+				const int gate_count = TwoLayerGateScalarCount();
 				const int column_offset = TwoLayerGateReadoutLinearColumnOffset();
 				const double readout_column_scale =
 					fixed_center_readout_columns
 						? linear_coeffs[nbh.my_type]
 						: 1.0;
+				if (TwoLayerGateReadoutIncludesConstant()) energy_cmpnts[column_offset] += readout_column_scale;
 				const size_t value_offset = static_cast<size_t>(ind) * gate_count;
 				if (value_offset + gate_count
 				    > two_layer_gate_scalar_values_cache_.size())
@@ -11497,7 +11941,7 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 				const double* gate_scalars =
 					two_layer_gate_scalar_values_cache_.data() + value_offset;
 				for (int q = 0; q < gate_count; ++q)
-					energy_cmpnts[column_offset + q] +=
+					energy_cmpnts[column_offset + InnerReadoutScalarOffset() + q] +=
 						readout_column_scale * gate_scalars[q];
 				if (need_forces || need_stress) {
 					CalcTwoLayerGateScalarDers(nbh, sh_gate_scalar_ders_);
@@ -11506,7 +11950,7 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 					    != static_cast<size_t>(gate_count) * coord_count)
 						ERROR("SUS2-SH gate readout derivative buffer has inconsistent size");
 					for (int q = 0; q < gate_count; ++q) {
-						const int col = column_offset + q;
+						const int col = column_offset + InnerReadoutScalarOffset() + q;
 						const double* scalar_ders =
 							sh_gate_scalar_ders_.data()
 							+ static_cast<size_t>(q) * coord_count;
@@ -11605,7 +12049,7 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 			CalcBasisFuncs(nbh, basis_vals);
 			for (int k = species_count; k < e1_linear_count; k++) {
 				const int i = k - species_count + 1;
-				energy_cmpnts[k] += basis_vals[i];
+				energy_cmpnts[k] += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_vals[i];
 			}
 
 			active_two_layer_gate_values_ = nullptr;
@@ -11635,21 +12079,22 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 		{
 			const int k = species_count + (UsesSpeciesReadout() ? nbh.my_type * alpha_scalar_moments : 0) + q;
 			const int i = q + 1;
-			energy_cmpnts[k] += basis_vals[i];
+			energy_cmpnts[k] += ((fixed_center_readout_columns && !UsesSpeciesReadout()) ? linear_coeffs[nbh.my_type] : 1.0) * basis_vals[i];
 		}
 		if (TwoLayerGateReadoutEnabled()) {
-			const int gate_count = TwoLayerGateReadoutCoeffCount();
+			const int gate_count = TwoLayerGateScalarCount();
 			const int column_offset = TwoLayerGateReadoutLinearColumnOffset();
 			const double readout_column_scale =
 				fixed_center_readout_columns
 					? linear_coeffs[nbh.my_type]
 					: 1.0;
+			if (TwoLayerGateReadoutIncludesConstant()) energy_cmpnts[column_offset] += readout_column_scale;
 			const size_t value_offset = static_cast<size_t>(ind) * gate_count;
 			if (value_offset + gate_count
 			    > two_layer_gate_scalar_values_cache_.size())
 				ERROR("SUS2-SH gate readout scalar cache has inconsistent size");
 			for (int q = 0; q < gate_count; ++q)
-				energy_cmpnts[column_offset + q] +=
+				energy_cmpnts[column_offset + InnerReadoutScalarOffset() + q] +=
 					readout_column_scale
 					* two_layer_gate_scalar_values_cache_[value_offset + q];
 		}
@@ -11700,11 +12145,11 @@ void MLMTPR::CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals)
 			{
 				const int scaling_block = radial_eval_to_scaling_block_[eval_block];
 				const int basis_k = radial_eval_to_basis_k_[eval_block];
-				p_RadialBasis->RB_Calc(
+				p_RadialBasis->RB_CalcForCutoff(
 					Neighborhood.dists[j],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * type_central + type_outer],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * C + C * type_central + type_outer],
-					basis_k);
+					basis_k, RadialCutoffForEval(eval_block), 2);
 				for (int xi = 0; xi < p_RadialBasis->rb_size; xi++)
 					val_[eval_block * R + xi] = p_RadialBasis->rb_vals[xi] * scaling;
 			}
@@ -11811,11 +12256,11 @@ void MLMTPR::CalcBasisFuncsDers(const Neighborhood& Neighborhood)
 				const int radial_base = checked_eval_base(eval_block, "buffer fill");
 				const int scaling_block = radial_eval_to_scaling_block_[eval_block];
 				const int basis_k = radial_eval_to_basis_k_[eval_block];
-				p_RadialBasis->RB_Calc(
+				p_RadialBasis->RB_CalcForCutoff(
 					Neighborhood.dists[j],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * type_central + type_outer],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * C + C * type_central + type_outer],
-					basis_k);
+					basis_k, RadialCutoffForEval(eval_block), 2);
 				for (int xi = 0; xi < p_RadialBasis->rb_size; xi++) {
 					val_[radial_base + xi] = p_RadialBasis->rb_vals[xi] * scaling;
 					der_[radial_base + xi] = p_RadialBasis->rb_ders[xi] * scaling;
@@ -11941,6 +12386,10 @@ int MLMTPR::RadialBasisKForMu(int mu) const
 {
 	if (mu < 0 || mu >= radial_func_count)
 		ERROR("Radial-basis mu index is out of range");
+    // Both admitted split-cutoff bases are independent of k. Their raw
+    // polynomial recurrence shares an owner whenever sigma/shift share one.
+    if (p_RadialBasis->angular_max_dist != p_RadialBasis->max_dist)
+        return 0;
 	if (UsesJacobiIndexedBasis())
 		return JacobiIndexedBlockForMu(mu);
 	if (mu >= static_cast<int>(mu_to_sigma.size()))
@@ -11991,17 +12440,20 @@ void MLMTPR::MemAlloc()
 	mu_to_radial_eval_block_.resize(radial_func_count);
 	radial_eval_to_scaling_block_.clear();
 	radial_eval_to_basis_k_.clear();
+	radial_eval_positive_l_.clear();
 	std::map<std::pair<int, int>, int> radial_eval_lookup;
 	for (int mu = 0; mu < radial_func_count; ++mu) {
 		const int scaling_block = mu_to_K[mu];
 		const int basis_k = RadialBasisKForMu(mu);
-		const std::pair<int, int> eval_key(scaling_block, basis_k);
+		const int positive_l = p_RadialBasis->angular_max_dist != p_RadialBasis->max_dist && mu % (sh_l_max_+1) != 0;
+		const std::pair<int, int> eval_key(scaling_block, 2*basis_k+positive_l);
 		auto insert_result = radial_eval_lookup.emplace(eval_key, static_cast<int>(radial_eval_lookup.size()));
 		const int eval_block = insert_result.first->second;
 		mu_to_radial_eval_block_[mu] = eval_block;
 		if (insert_result.second) {
 			radial_eval_to_scaling_block_.push_back(scaling_block);
 			radial_eval_to_basis_k_.push_back(basis_k);
+			radial_eval_positive_l_.push_back(positive_l);
 		}
 	}
 	const int radial_eval_block_count = static_cast<int>(radial_eval_to_scaling_block_.size());
@@ -12555,7 +13007,7 @@ void MLMTPR::BuildGateLayerProductProgram(
 		required_moments[product.left] = 1;
 		required_moments[product.right] = 1;
 	}
-	if (TwoLayerGateKRankEnabled()) {
+	if (TwoLayerGateKRankEnabled() && !EffectUsesMixBasis()) {
 		for (int channel = 0; channel < two_layer_gate_k_rank_; ++channel) {
 			for (int l = sh_l_max_; l >= 0; --l) {
 				for (int m = -l; m <= l; ++m) {
@@ -12883,11 +13335,11 @@ void MLMTPR::CalcSiteEnergyDers(const Neighborhood& nbh)
 			{
 				const int scaling_block = radial_eval_to_scaling_block_[eval_block];
 				const int basis_k = radial_eval_to_basis_k_[eval_block];
-				p_RadialBasis->RB_Calc(
+				p_RadialBasis->RB_CalcForCutoff(
 					nbh.dists[j],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * type_central + type_outer],
 					1.0 * regression_coeffs[C + 2 * scaling_block * C * C + C * C + C * type_central + type_outer],
-					basis_k);
+					basis_k, RadialCutoffForEval(eval_block), 2);
 				for (int xi = 0; xi < p_RadialBasis->rb_size; xi++)
 					val_[eval_block * R + xi] = p_RadialBasis->rb_vals[xi] * scaling;
 				for (int xi = 0; xi < p_RadialBasis->rb_size * 5; xi++)
@@ -13143,11 +13595,11 @@ void MLMTPR::AccumulateCombinationGrad(	const Neighborhood& nbh,
 				for (int eval_block = 0; eval_block < static_cast<int>(radial_eval_to_scaling_block_.size()); ++eval_block) {
 					const int scaling_block = radial_eval_to_scaling_block_[eval_block];
 					const int basis_k = radial_eval_to_basis_k_[eval_block];
-					p_RadialBasis->RB_Calc(
+					p_RadialBasis->RB_CalcForCutoff(
 						r,
 						regression_coeffs[C + 2 * scaling_block * C * C + C * type_central + type_outer],
 						regression_coeffs[C + 2 * scaling_block * C * C + C * C + C * type_central + type_outer],
-						basis_k);
+						basis_k, RadialCutoffForEval(eval_block), 2);
 					for (int xi = 0; xi < R; xi++)
 						cache.radial_vals[eval_block * R + xi] = p_RadialBasis->rb_vals[xi] * scaling;
 					for (int xi = 0; xi < R * 5; xi++)
@@ -13686,64 +14138,60 @@ void MLMTPR::AddRadialSmoothnessPenalty(const double coeff,
 	if (!(cutoff > 0.0))
 		ERROR("Radial smoothness penalty requires a positive cutoff");
 	if (OuterUsesPureRadialMatrix()) {
-		// This model regularizes the actual distance matrix, not the retired
-		// outer R table and not weight-normalization chart coordinates:
-		// lambda / ((L+1)*O*K*C*C) * sum(l,o,k,p,q) int_0^cutoff |W'_lok|^2 dr.
-		// The grid is the same midpoint quadrature as in the legacy objective.
-		// Averaging over O keeps the penalty strength independent of width.
-		// Type/gate multipliers already belong to x and are not part of W.
-		// No gate-radial penalty is added: legacy gate scalar/full L2 stays
-		// in AddScalarWeightL2Penalty, exactly as before.
-		const int matrix_rows = TwoLayerGateRadialMixingCoeffCount() / R;
-		if (matrix_rows <= 0)
-			ERROR("Pure distance-matrix smoothness requires nonempty W rows");
-		const double matrix_weight = coeff * cutoff
-			/ (static_cast<double>(grid_size) * matrix_rows
-			   * static_cast<double>(C) * C);
-		for (int type_central = 0; type_central < C; ++type_central) {
-			for (int type_outer = 0; type_outer < C; ++type_outer) {
-				for (int q = 0; q < grid_size; ++q) {
-					const double r = cutoff * (static_cast<double>(q) + 0.5)
-						/ static_cast<double>(grid_size);
-					for (int l = 0; l <= sh_l_max_; ++l) {
-						for (int k = 0; k < sh_k_max_; ++k) {
-							const int mu = k * (sh_l_max_ + 1) + l;
-							const int scaling_block = mu_to_K[mu];
-							const int slope_offset = ScalingSlopeOffset(
-								scaling_block, type_central, type_outer);
-							const int shift_offset = ScalingShiftOffset(
-								scaling_block, type_central, type_outer);
-							p_RadialBasis->RB_Calc(r,
-								regression_coeffs[slope_offset],
-								regression_coeffs[shift_offset], RadialBasisKForMu(mu));
-							// All O entries share the basis/scaling of this input
-							// (k,l). Evaluate it once, accumulate every output's
-							// chain-rule contribution to the shared scal/s slots.
-							for (int o = 0; o < outer_k_rank_; ++o) {
-								const int row_begin =
-									TwoLayerGateRadialMixingCoeffIndex(l, o, k, 0);
-								double w_der = 0.0;
-								double w_der_slope = 0.0;
-								double w_der_shift = 0.0;
-								for (int b = 0; b < R; ++b) {
-									const double c = regression_coeffs[row_begin + b] * scaling;
-									w_der += c * p_RadialBasis->rb_ders[b];
-									if (out_penalty_grad_accumulator != nullptr) {
-										w_der_slope += c * p_RadialBasis->rb_ders[2 * R + b];
-										w_der_shift += c * p_RadialBasis->rb_ders[4 * R + b];
+		// Integrate each matrix's physical squared radial derivative. Average
+		// over its rows and ordered element pairs, keeping the weights
+		// independent of inner/outer width. Prefactors stay outside W.
+		const int matrix_count = EffectUsesMixBasis() ? 2 : 1;
+		for (int matrix = 0; matrix < matrix_count; ++matrix) {
+			const bool inner = matrix == 1;
+			const int rows = (inner ? EffectInnerMixCoeffCount()
+				: TwoLayerGateRadialMixingCoeffCount()) / R;
+			const int channels = inner ? two_layer_gate_k_rank_ : outer_k_rank_;
+			if (rows <= 0)
+				ERROR("Distance-matrix smoothness requires nonempty W rows");
+			const double norm = coeff / (static_cast<double>(grid_size) * rows * C * C);
+			for (int center = 0; center < C; ++center) {
+				for (int neighbor = 0; neighbor < C; ++neighbor) {
+					for (int q = 0; q < grid_size; ++q) {
+						for (int ell = 0; ell <= sh_l_max_; ++ell) {
+							const double local_cutoff = RadialCutoffForMu(ell);
+							const double r = local_cutoff * (q + 0.5) / grid_size;
+							const double local_weight = norm * local_cutoff;
+							for (int k = 0; k < sh_k_max_; ++k) {
+								const int mu = k * (sh_l_max_ + 1) + ell;
+								const int warp = mu_to_K[mu];
+								const int slope = inner
+									? TwoLayerGateScalingSlopeOffset(warp, center, neighbor)
+									: ScalingSlopeOffset(warp, center, neighbor);
+								const int shift = inner
+									? TwoLayerGateScalingShiftOffset(warp, center, neighbor)
+									: ScalingShiftOffset(warp, center, neighbor);
+								p_RadialBasis->RB_CalcForCutoff(r,
+									regression_coeffs[slope], regression_coeffs[shift],
+									RadialBasisKForMu(mu), local_cutoff, 2);
+								for (int channel = 0; channel < channels; ++channel) {
+									const int row = inner
+										? EffectInnerMixCoeffIndex(ell, channel, k, 0)
+										: TwoLayerGateRadialMixingCoeffIndex(ell, channel, k, 0);
+									double der = 0.0, der_slope = 0.0, der_shift = 0.0;
+									for (int n = 0; n < R; ++n) {
+										const double w = regression_coeffs[row + n] * scaling;
+										der += w * p_RadialBasis->rb_ders[n];
+										if (out_penalty_grad_accumulator != nullptr) {
+											der_slope += w * p_RadialBasis->rb_ders[2*R + n];
+											der_shift += w * p_RadialBasis->rb_ders[4*R + n];
+										}
 									}
+									out_penalty_accumulator += local_weight * der * der;
+									if (out_penalty_grad_accumulator == nullptr)
+										continue;
+									const double seed = 2.0 * local_weight * der;
+									for (int n = 0; n < R; ++n)
+										(*out_penalty_grad_accumulator)[row + n] +=
+											seed * p_RadialBasis->rb_ders[n] * scaling;
+									(*out_penalty_grad_accumulator)[slope] += seed * der_slope;
+									(*out_penalty_grad_accumulator)[shift] += seed * der_shift;
 								}
-								out_penalty_accumulator += matrix_weight * w_der * w_der;
-								if (out_penalty_grad_accumulator == nullptr)
-									continue;
-								const double common_grad = 2.0 * matrix_weight * w_der;
-								for (int b = 0; b < R; ++b)
-									(*out_penalty_grad_accumulator)[row_begin + b] +=
-										common_grad * p_RadialBasis->rb_ders[b] * scaling;
-								(*out_penalty_grad_accumulator)[slope_offset] +=
-									common_grad * w_der_slope;
-								(*out_penalty_grad_accumulator)[shift_offset] +=
-									common_grad * w_der_shift;
 							}
 						}
 					}
@@ -13763,16 +14211,18 @@ void MLMTPR::AddRadialSmoothnessPenalty(const double coeff,
 				const double r = cutoff * (static_cast<double>(q) + 0.5)
 				               / static_cast<double>(grid_size);
 				for (int mu = 0; mu < radial_func_count; ++mu) {
+                    const double r = RadialCutoffForMu(mu)*(q+0.5)/grid_size;
+                    const double local_weight = mu%(sh_l_max_+1)>0 && AngularCutoffActive()>0 ? weight*RadialCutoffForMu(mu)/cutoff : weight;
 					const int scaling_block = mu_to_K[mu];
 					const int basis_k = RadialBasisKForMu(mu);
 					const int slope_offset = ScalingSlopeOffset(scaling_block, type_central, type_outer);
 					const int shift_offset = ScalingShiftOffset(scaling_block, type_central, type_outer);
 					const int radial_offset = radial_begin + mu * block_size;
 
-					p_RadialBasis->RB_Calc(r,
+					p_RadialBasis->RB_CalcForCutoff(r,
 						regression_coeffs[slope_offset],
 						regression_coeffs[shift_offset],
-						basis_k);
+						basis_k, RadialCutoffForMu(mu), 2);
 
 					double dot_der = 0.0;
 					double dot_der_slope = 0.0;
@@ -13790,11 +14240,11 @@ void MLMTPR::AddRadialSmoothnessPenalty(const double coeff,
 						const double type_scale = center_type_coeff * outer_type_coeff;
 						const double radial_der = type_scale * dot_der;
 
-					out_penalty_accumulator += weight * radial_der * radial_der;
+					out_penalty_accumulator += local_weight * radial_der * radial_der;
 					if (out_penalty_grad_accumulator == nullptr)
 						continue;
 
-					const double common_grad = 2.0 * weight * radial_der;
+					const double common_grad = 2.0 * local_weight * radial_der;
 					for (int xi = 0; xi < R; ++xi)
 						(*out_penalty_grad_accumulator)[radial_offset + xi] +=
 							common_grad * type_scale * p_RadialBasis->rb_ders[xi] * scaling;
@@ -13941,7 +14391,7 @@ void MLMTPR::AddScalarWeightL2Penalty(const double head_coeff,
 					inv2[q]=1.0/(scale*scale);
 				}
 				for (int block=0;block<row_count/R;++block) {
-					const int u0=weight_begin+block*T*scalar_count;
+					const int u0=weight_begin+AdaptiveRadialProjectionRow(block*R)*scalar_count;
 					std::fill(gram.begin(),gram.end(),0.0);
 					std::fill(metric.begin(),metric.end(),0.0);
 					for (int t=0;t<T;++t) for (int u=0;u<T;++u) for (int q=0;q<scalar_count;++q)

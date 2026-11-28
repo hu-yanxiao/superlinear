@@ -45,7 +45,18 @@ For nonperiodic molecules, use Cartesian coordinates and omit `Supercell` from
 the CFG frame. No vacuum box is needed; periodic and molecular frames can be
 mixed in the training file. See the [molecular CFG example](docs/boxless-cfg.md).
 
+### Adaptive shared-o
+
+Adaptive models can share the environment projection across O with
+`model.response.layout: shared-o`. C++, PT, LAMMPS, GPUMD and the native Python
+interface use the compact layout. See [configuration and mathematics](docs/ADAPTIVE_SHARED_O.md).
+
 ### Training acceleration
+
+SH training can use two physical radial cutoffs: `model.neighbor_cutoff` for
+`l=0` and optional `model.angular_cutoff` for all `l>0`. Inner and outer layers
+share this pair; omission preserves the original single-cutoff model. See
+[configuration, simulation support and limits](docs/scalar-angular-cutoffs.md).
 
 Exact parameter-gradient contractions and per-atom reuse during linear
 initialization are automatic on supported `coordination-effect` paths.

@@ -92,8 +92,11 @@ protected:
 	bool outer_k_rank1_direct_radial_ = false;
 	// Absent model metadata retains the legacy factorized/cross-channel model.
 		std::string outer_channel_mode_ = "cross-channel";
+		int outer_channel_block_size_ = 0;
 		std::string outer_radial_mode_ = "legacy-plus-mixer";
 		std::string readout_mode_ = "shared";
+		bool effect_tanh_gate_ = false;
+		std::vector<double> effect_gate_hidden_values_cache_;
 		std::string adaptive_radial_projection_ = "full";
 		std::string adaptive_radial_amplitude_mode_ = "shared";
 		int adaptive_radial_shared_n_rank_ = 1;
@@ -288,7 +291,8 @@ protected:
 	void FinishAdaptiveRadialGateComponents(Configuration& cfg,
 	                                        const Neighborhoods& neighborhoods,
 	                                        bool need_forces,
-	                                        bool need_stress);
+	                                        bool need_stress,
+	                                        bool include_center, bool inner_only);
 			std::vector<double> two_layer_gate_tanh_mu_cache_;
 			std::vector<char> two_layer_gate_tanh_mu_cache_valid_;
 			int two_layer_gate_tanh_mu_cache_atom_count_ = 0;
@@ -454,7 +458,7 @@ protected:
 		bool need_forces,
 		bool need_stress,
 		std::vector<double>& gate_linear_adjoints,
-		std::vector<double>& edge_l1_projection_linear_adjoints);
+		std::vector<double>& edge_l1_projection_linear_adjoints, double center_scale = 1.0);
 	void ApplySHGateLinearComponentChain(
 		Configuration& cfg,
 		const Neighborhoods& neighborhoods,
@@ -539,6 +543,23 @@ protected:
 	int TwoLayerGateKRankBasicIndex(int channel, int l, int m) const;
 	int TwoLayerGateKRankRawBasicIndex(int l, int m, int k) const;
 	void ContractTwoLayerGateKRankValues(double* values) const;
+	std::vector<double> effect_inner_edge_values_;
+	std::vector<double> effect_inner_edge_ders_;
+	std::vector<double> effect_inner_edge_values_scratch_;
+	std::vector<double> effect_inner_edge_ders_scratch_;
+	void EvalEffectInnerBasis(double r, int center, int neighbor, int derivatives);
+	void ContractEffectInnerBasis(int center, int neighbor, const double* rb_vals,
+		const double* rb_ders, double* values, double* ders) const;
+	void AccumulateEffectInnerEdge(const double* sh_values, const double* sh_ders,
+		const double* radial, const double* radial_der, const Vector3* direction,
+		double radial_direction, double* values, double* tangents) const;
+	void AccumulateEffectInnerPrimitives(const Neighborhood& nbh, int cache_atom,
+		const Vector3* directions, double* values, double* tangents);
+	void CalcEffectInnerCoordinateDers(const Neighborhood& nbh, int cache_atom,
+		const double* adjoints, std::vector<Vector3>& ders);
+	void AccumulateEffectInnerParamGrad(const Neighborhood& nbh, int cache_atom,
+		const double* value_adjoints, const double* energy_adjoints,
+		const Vector3* directions, double* gradient);
 	void BackpropTwoLayerGateKRankAdjoints(std::vector<double>& adjoints) const;
 	void AccumulateTwoLayerGateKRankWeightGrad(
 		std::vector<double>& out_grad,
@@ -552,6 +573,7 @@ protected:
 	void TraceSHSiteDerivativeCacheOnce(int neighbor_count,
 										int sh_count,
 										int radial_func_count);
+	int GroupedOuterNode(int node,int group) const;
 	void ApplySHProductRowsForward();
 	void ApplySHProductRowsDers(const Neighborhood& nbh);
 	void AccumulateSHProductRowsForward(const std::vector<double>& input_values,
@@ -585,6 +607,10 @@ protected:
 		std::vector<double>& edge_basic_values);
 
 	std::vector<int> radial_eval_to_basis_k_;
+	std::vector<int> radial_eval_positive_l_;
+	double AngularCutoffActive() const { return p_RadialBasis->angular_max_dist!=p_RadialBasis->max_dist ? p_RadialBasis->angular_max_dist : 0.0; }
+	double RadialCutoffForMu(int mu) const { return is_sh_potential_ && mu % (sh_l_max_+1) ? p_RadialBasis->angular_max_dist : p_RadialBasis->max_dist; }
+	double RadialCutoffForEval(int block) const { return radial_eval_positive_l_[block] ? p_RadialBasis->angular_max_dist : p_RadialBasis->max_dist; }
 
 
 
@@ -665,6 +691,7 @@ public:
 					std::string two_layer_gate_radial_mixing_ = "none";
 					std::vector<double> two_layer_gate_radial_mixing_coeffs_;
 					bool two_layer_gate_readout_enabled_ = false;
+ bool two_layer_gate_readout_include_constant_ = false;
 				std::vector<double> two_layer_gate_readout_coeffs_;
 				bool multi_layer_gate_enabled_ = false;
 				bool second_layer_gate_shared_radial_ = false;
@@ -1022,12 +1049,19 @@ public:
 						bool OuterKRank1Enabled() const { return outer_k_rank1_enabled_; }
 						bool OuterKRankEnabled() const { return outer_k_rank_ > 0; }
 						int OuterKRank() const { return outer_k_rank_; }
+						bool AdaptiveUsesMixBasis() const { return outer_radial_mode_ == "adaptive-mix-basis"; }
+						int AdaptiveInputWidth() const { return AdaptiveUsesMixBasis() ? sh_k_max_ : 1; }
+						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis" || AdaptiveUsesMixBasis(); }
+						int EffectInnerMixCoeffCount() const;
+						int EffectInnerMixCoeffOffset() const { return TwoLayerGateRadialCoeffOffset(); }
+						int EffectInnerMixCoeffIndex(int l, int channel, int k, int n) const;
 						bool OuterUsesPureRadialMatrix() const {
-							return OuterKRankEnabled() && outer_radial_mode_ == "pure-matrix";
+							return OuterKRankEnabled()
+								&& (outer_radial_mode_ == "pure-matrix" || outer_radial_mode_ == "effect-mix-basis");
 						}
 						bool OuterUsesAdaptiveRadialCoefficients() const {
 							return OuterKRankEnabled()
-								&& outer_radial_mode_ == "adaptive-coefficients";
+								&& (outer_radial_mode_ == "adaptive-coefficients" || AdaptiveUsesMixBasis());
 						}
 						bool OuterUsesSameChannelGraph() const {
 							return OuterKRankEnabled() && outer_channel_mode_ == "same-channel";
@@ -1107,6 +1141,9 @@ public:
 								void EnableTwoLayerGateRadialMixingFull();
 								void UpgradeTwoLayerGateToEdgeL1();
 							void EnableTwoLayerGateReadout();
+ void EnableInnerReadout();
+ bool TwoLayerGateReadoutIncludesConstant() const { return two_layer_gate_readout_include_constant_; }
+ int InnerReadoutScalarOffset() const { return two_layer_gate_readout_include_constant_ ? 1 : 0; }
 							bool TwoLayerGateReadoutEnabled() const {
 								return two_layer_gate_readout_enabled_;
 							}
@@ -1134,6 +1171,13 @@ public:
 			return two_layer_gate_scalar_moment_indices_[scalar_weight_index];
 		}
 		int TwoLayerGateScalarBodyOrder(int scalar_weight_index) const;
+			const char* EffectGateProjection() const { return effect_tanh_gate_ ? "tanh-gate" : "linear"; }
+			bool EffectGateTanhProjection() const { return effect_tanh_gate_; }
+			int EffectGateHiddenCount() const { return sh_k_max_; }
+			void ValidateEffectTanhGate() const;
+			void AccumulateEffectGateProjectionGrad(const double* scalars, const double* adjoints,
+				double* gradient, const double* tangents, double* values,
+				double* curvature_seeds, const double* hidden) const;
 			int TwoLayerGateWeightCount() const;
 			int TwoLayerGateWeightOffset() const;
 			int TwoLayerGateBodyMixWeightCount() const;
@@ -1154,7 +1198,8 @@ public:
 			int AdaptiveRadialLatentCount() const { return AdaptiveRadialSharedN() ? adaptive_radial_shared_n_rank_ : 1; }
 			const std::string& AdaptiveRadialActivation() const { return adaptive_radial_activation_; }
 			bool AdaptiveRadialTanh() const { return adaptive_radial_activation_ == "tanh"; }
-			bool AdaptiveRadialV17() const { return adaptive_radial_shared_n_rank_ != 1 || AdaptiveRadialTanh(); }
+			bool AdaptiveRadialV17() const { return AdaptiveUsesMixBasis() || AdaptiveRadialSharedO() || (OuterUsesAdaptiveRadialCoefficients() && outer_channel_mode_=="grouped-cross") || adaptive_radial_shared_n_rank_ != 1 || AdaptiveRadialTanh(); }
+			bool AdaptiveRadialSharedO() const { return adaptive_radial_projection_ == "shared-o"; }
 			bool AdaptiveRadialSharedN() const { return adaptive_radial_projection_ == "shared-n"; }
 			bool AdaptiveRadialSpeciesAmplitude() const { return adaptive_radial_amplitude_mode_ == "species"; }
 			bool AdaptiveRadialExtendedLayout() const { return AdaptiveRadialSharedN() || AdaptiveRadialSpeciesAmplitude() || AdaptiveRadialV17(); }
@@ -1283,7 +1328,7 @@ public:
 			void AccumulateTwoLayerGateScalarSeedsFromMuAdjoints(
 				const double* mu_adjoints,
 				double* scalar_seeds,
-				std::vector<double>& body_scratch) const;
+				std::vector<double>& body_scratch, int atom_index = -1) const;
 			double TwoLayerResidualE0Coeff(int scalar_index) const;
 			void InitializeTwoLayerGateRadialCoeffsFromBase();
 			void InitializeTwoLayerGateScalingCoeffsFromBase();
@@ -2022,6 +2067,10 @@ public:
 	int alpha_scalar_moments;						//!< = alpha_count-1 (MTP-basis except constant function)
 		int radial_func_count;							//!< number of radial basis functions used
 		int species_count;							//!< number of components present in the potential
+		std::string scaling_init_mode_ = "legacy";
+		std::vector<std::string> scaling_elements_;
+		std::vector<double> scaling_pair_covalent_, scaling_pair_vdw_;
+		void ConfigureScalingInitialization(const std::vector<std::string>& elements, const std::string& mode);
 		bool custom_scaling_slope_range = false;
 		bool custom_scaling_shift_range = false;
 		double scaling_slope_range_start = 0.0;
