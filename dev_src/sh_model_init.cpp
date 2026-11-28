@@ -1260,7 +1260,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
 	const bool adaptive_mix_basis = effect_mix_basis && superlinear_mode == "radial-coefficient-gate";
 	if (HasOpt(opts, "effect-radial-layout") && superlinear_mode == "pure-w-channelwise")
-		ERROR("--effect-radial-layout requires coordination-effect.");
+		ERROR("--effect-radial-layout requires coordination-effect or coordination-adaptive.");
 	if (effect_mix_basis && scaling_map != "K" && scaling_map != "LK")
 		ERROR("--effect-radial-layout=mix-basis requires --scaling-map=K or LK.");
 	const bool pure_w_channelwise = superlinear_mode == "pure-w-channelwise";
