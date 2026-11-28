@@ -17,7 +17,7 @@ double dense_compare(const Model&m,bool table,std::size_t budget=std::numeric_li
   double error=0.;auto compare=[&](double a,double b){if(!std::isfinite(a)||!std::isfinite(b))throw std::runtime_error("nonfinite dense E/F/virial");error=std::max(error,std::abs(a-b)/(1.+std::abs(b)));};
   for(int step=0;step<2;++step){reference.begin(n,n,types,edges);reference.outer();const auto&r=reference.finish();device.begin();device.outer();device.finish();if(device.error_code())throw std::runtime_error("dense device error");auto e=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),device.site_energy);auto f=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),device.force);auto v=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),device.virial);for(int i=0;i<n;++i){compare(e(i),r.site_energy[i]);for(int q=0;q<3;++q)compare(f(i,q),r.force[i][q]);}for(int q=0;q<6;++q){double z=0.;for(int i=0;i<n;++i)z+=v(i,q);compare(z,r.virial[q]);}}
   const auto stats=device.radial_stats();
-  if(table && m.text("outer_radial_mode")=="effect-mix-basis" && !std::getenv("SUS2_TEST_NO_RADIAL_COUNTS")){
+  if(table && (m.text("outer_radial_mode")=="effect-mix-basis"||m.text("outer_radial_mode")=="adaptive-mix-basis") && !std::getenv("SUS2_TEST_NO_RADIAL_COUNTS")){
     if(budget==0 && (stats.bytes||stats.tables||stats.hits||!stats.memory_fallbacks))
       throw std::runtime_error("mix-basis zero-budget table did not use exact direct fallback");
     if(budget && std::getenv("SUS2_TEST_REQUIRE_MIX_TABLE_HITS") &&
@@ -71,7 +71,7 @@ int main(int argc,char**argv){if(argc<2){std::cerr<<"Usage: kokkos-kernel-parity
   // species/head arrays, even when there is no edge to discover the bad type.
   KK invalid(m);invalid.prepare(1,1,0);auto it=Kokkos::create_mirror_view(invalid.types);it(0)=m.species_count;Kokkos::deep_copy(invalid.types,it);Kokkos::deep_copy(invalid.offsets,0);Kokkos::deep_copy(invalid.positions,0.);invalid.begin();if(invalid.error_code()!=3)throw std::runtime_error("isolated type was not validated during begin");invalid.outer();invalid.finish();if(invalid.error_code()!=3)throw std::runtime_error("invalid type status lost");
   error=std::max(error,dense_compare(m,table));
-  if(table&&m.text("outer_radial_mode")=="effect-mix-basis")
+  if(table&&(m.text("outer_radial_mode")=="effect-mix-basis"||m.text("outer_radial_mode")=="adaptive-mix-basis"))
     error=std::max(error,dense_compare(m,true,0));
   const auto stats=gpu.radial_stats();if(std::getenv("SUS2_TEST_NO_RADIAL_COUNTS")&&(stats.hits||stats.direct_fallbacks))throw std::runtime_error("disabled radial counters changed");
   std::cout<<"KOKKOS_EXECUTION_JSON {\"execution_space\":\""<<Kokkos::DefaultExecutionSpace::name()<<"\",\"device_cuda_arch\":"<<device_arch<<",\"requested_context\":"<<gpu.uses_table_context()<<",\"active_context\":"<<gpu.table_context_active()<<",\"requested_packed\":"<<gpu.uses_table_packed()<<",\"active_packed\":"<<gpu.table_packed_active()<<",\"role\":"<<gpu.uses_forward_role_specialize()<<",\"tile\":"<<gpu.uses_forward_radial_tile()<<",\"seed_rows\":"<<gpu.uses_effect_seed_rows()<<",\"seed_row_count\":"<<gpu.effect_seed_row_count()<<"}\n";

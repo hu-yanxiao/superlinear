@@ -80,6 +80,9 @@ template<class DeviceType> class DeviceRadial {
                                           int k,int n,double& v,double& d) const;
  private:
   int kind_=ChebSSS,B_=0,C_=0,F_=0,L_=0,K_=0,O_=0,G_=0,sm_=3,p_=5,basis_channels_=0;
+  bool adaptive_mix_=false, mix_shared_n_=false, mix_species_amplitude_=false;
+  int mix_width_=0;
+  RealView mix_amplitude_;
   bool polynomial_=false,frozen_outer_=true,needs_basis_=false,count_enabled_=true;
   bool context_enabled_=false,packed_enabled_=false,packed_active_=false;
   std::uint64_t generation_=0;
@@ -148,14 +151,14 @@ template<class DeviceType> class DeviceRadial {
   template<bool Derivative,int Rows>
   KOKKOS_INLINE_FUNCTION void direct_rows(double r,double slope,double shift,int k,
       const RealView& co,std::size_t base,std::size_t stride,int lanes,
-      double (&value)[Rows],double (&deriv)[Rows],double upper) const {
+      double (&value)[Rows],double (&deriv)[Rows],double upper,int n_stride=1,int active_n=-1) const {
     for(int a=0;a<Rows;++a)value[a]=deriv[a]=0.;
     const bool cheb=kind_==ChebSSS||kind_==ChebSSS_LMP||kind_==ChebRational||kind_==ChebRational_LMP;
     const bool lag=kind_==Laguerre||kind_==Laguerre_LMP||kind_==LaguerrePos||kind_==LaguerrePos_LMP||kind_==LaguerreNoenv||kind_==LaguerreNoenv_LMP;
     if(!cheb&&!lag){for(int n=0;n<B_;++n){double v,d;direct_basis(r,slope,shift,k,n,v,d);
       for(int a=0;a<lanes;++a){
-        const auto off=base+a*stride+n;
-        const double c=off<co.extent(0)?co(off):0;
+        const auto off=base+a*stride+n*n_stride;
+        const double c=(active_n<0||n==active_n)&&off<co.extent(0)?co(off):0;
         value[a]+=c*v;if(Derivative)deriv[a]+=c*d;
       }
     }return;}
@@ -175,8 +178,8 @@ template<class DeviceType> class DeviceRadial {
     double pv=0,pd=0;
     for(int n=0;n<B_;++n){
       for(int a=0;a<lanes;++a){
-        const auto off=base+a*stride+n;
-        const double c=off<co.extent(0)?co(off):0;
+        const auto off=base+a*stride+n*n_stride;
+        const double c=(active_n<0||n==active_n)&&off<co.extent(0)?co(off):0;
         value[a]+=c*v;if(Derivative)deriv[a]+=c*d;
       }
       if(n+1==B_)break;double nv,nd;
@@ -323,7 +326,14 @@ template<class D> DeviceRadial<D>::DeviceRadial(const Model& m) {
   gate_scale_=upload("SUS2 gate radial warp",m.numbers("two_layer_gate_scaling_coeffs"));
   coeff_=upload("SUS2 radial coefficients",m.radial_coeffs);
   gate_coeff_=upload("SUS2 gate radial coefficients",m.numbers("two_layer_gate_radial_coeffs"));
-  if(m.text("outer_radial_mode")=="effect-mix-basis"){
+  adaptive_mix_=m.text("outer_radial_mode")=="adaptive-mix-basis";
+  if(adaptive_mix_){
+    mix_shared_n_=m.text("adaptive_radial_projection")=="shared-n";
+    mix_width_=mix_shared_n_?m.integer("adaptive_radial_shared_n_rank",1):B_;
+    mix_species_amplitude_=m.text("adaptive_radial_amplitude_mode")=="species";
+    mix_amplitude_=upload("SUS2 adaptive mix amplitudes",m.numbers("adaptive_radial_amplitudes"));
+  }
+  if(adaptive_mix_ || m.text("outer_radial_mode")=="effect-mix-basis"){
     angular_=m.angular_max_dist;G_=m.integer("two_layer_gate_k_rank");
     inner_mix_=upload("SUS2 inner mix",m.numbers("effect_inner_mix_coeffs"));
     outer_mix_=upload("SUS2 outer mix",m.numbers("two_layer_gate_radial_mixing_coeffs"));
@@ -660,7 +670,7 @@ KOKKOS_INLINE_FUNCTION void DeviceRadial<D>::mix_rows(
     const MixContext& context,double (&v)[Rows],double (&d)[Rows]) const {
   const int shell=l>0,rank=Gate?G_:O_;
   if(context.width) {
-    const int row=((l-shell)*(Gate?1:K_)+k)*rank+first;
+    const int row=((l-shell)*(Gate?1:adaptive_mix_?1+mix_width_:K_)+k)*rank+first;
     for(int a=0;a<lanes;++a){
       const auto left=context.knot+row+a,right=left+2*context.width;
       v[a]=context.value[0]*knots_(left)+context.value[1]*knots_(left+context.width)
@@ -675,14 +685,23 @@ KOKKOS_INLINE_FUNCTION void DeviceRadial<D>::mix_rows(
   const auto& scales=Gate&&gate_scale_.extent(0)?gate_scale_:scale_;
   const auto& weights=Gate?inner_mix_:outer_mix_;
   const std::size_t pairs=static_cast<std::size_t>(C_)*C_,stride=static_cast<std::size_t>(K_)*B_;
-  const int start=Gate?0:k,end=Gate?K_:k+1;
+  const bool response=!Gate && adaptive_mix_ && k>0;
+  const int nt=response && mix_shared_n_?mix_width_:1;
+  const int source=response && mix_species_amplitude_?tj:0;
+  const int start=Gate||adaptive_mix_?0:k,end=Gate||adaptive_mix_?K_:k+1;
   for(int h=start;h<end;++h) {
     const int mu=h*L_+l;
     const auto warp=2*static_cast<std::size_t>(sm_==2?h:mu)*pairs+ti*C_+tj;
     const auto base=(l*rank+first)*stride+h*B_;
     double x[Rows],dx[Rows];
-    direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,weights,base,stride,lanes,x,dx,shell?angular_:hi_);
-    const double species=Gate?mix_species_(ti*F_+mu)*mix_species_(tj*F_+mu):1.;
+    if(response){
+      const auto offset=(source*static_cast<std::size_t>(L_)*rank*stride+base)*nt+
+                        (mix_shared_n_?k-1:0);
+      direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,mix_amplitude_,offset,
+                              stride*nt,lanes,x,dx,shell?angular_:hi_,nt,mix_shared_n_?-1:k-1);
+    }else direct_rows<Derivative>(r,scales(warp),scales(warp+pairs),h,weights,base,stride,lanes,x,dx,shell?angular_:hi_);
+    const double species=Gate?mix_species_(ti*F_+mu)*mix_species_(tj*F_+mu):adaptive_mix_?
+      coeff_(mu*(B_+C_)+B_+ti)*coeff_(mu*(B_+C_)+B_+tj):1.;
     for(int a=0;a<lanes;++a){
       v[a]+=species*x[a];if(Derivative)d[a]+=species*dx[a];
     }
@@ -695,7 +714,7 @@ template<class D> RadialTableStats DeviceRadial<D>::stats() const {
     s.hits=h(0);s.direct_fallbacks=h(1);s.domain_fallbacks=h(2);s.memory_fallbacks=h(3);s.invalid_fallbacks=h(4);}return s;
 }
 template<class D> std::size_t DeviceRadial<D>::memory_usage() const {
-  return sizeof(double)*(scale_.extent(0)+gate_scale_.extent(0)+coeff_.extent(0)+gate_coeff_.extent(0)+shape_.extent(0)+knots_.extent(0)+inner_mix_.extent(0)+outer_mix_.extent(0)+mix_species_.extent(0))
+  return sizeof(double)*(scale_.extent(0)+gate_scale_.extent(0)+coeff_.extent(0)+gate_coeff_.extent(0)+shape_.extent(0)+knots_.extent(0)+inner_mix_.extent(0)+outer_mix_.extent(0)+mix_species_.extent(0)+mix_amplitude_.extent(0))
     +sizeof(int)*(species_slots_.extent(0)+frozen_handles_.extent(0))
     +sizeof(Table)*(basis_tables_.extent(0)+frozen_tables_.extent(0))+sizeof(std::uint64_t)*counters_.extent(0);
 }

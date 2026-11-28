@@ -96,7 +96,7 @@ template<class DeviceType> class KokkosKernel {
     int owned=0,all=0,edges=0,C=0,L=0,H=0,K=0,F=0,B=0,G=0,O=0,Q=0,W=0;
     int mode=0,tensor_lmax=0,tensor_components=0,latent=1,P=0,Drows=0,scaling_map=3;
     bool gated=false,mixing=false,species_readout=false,species_amplitude=false;
-    bool mix_basis=false,mix_tanh=false,shared_n=false,activation_tanh=false,gate_readout=false,zbl=false;
+    bool adaptive_mix=false,shared_o=false,mix_basis=false,mix_tanh=false,shared_n=false,activation_tanh=false,gate_readout=false,gate_constant=false,zbl=false;
     double cutoff=0,angular_cutoff=0,zbl_inner=.7,zbl_outer=1.4,zbl_factor=0;
     PublicMatrix x,s,sa,f,v;
     I type,off,nbr,error,inner_rank,inner_basic,outer_basic,outer_rank,gate_feature,gate_scalar;
@@ -583,13 +583,32 @@ template<class DeviceType> class KokkosKernel {
         for(int l=0;l<levels;++l)for(int a=0;a<rank;a+=tile) {
           const int lanes=rank-a<tile?rank-a:tile;
           double v[tile]={},dv[tile]={},angular_seed[tile]={};
-          if(Reverse)for(int lane=0;lane<lanes;++lane)for(int c=0;c<2*l+1;++c)
-            angular_seed[lane]+=moments(i,ranks((l*rank+a+lane)*9+c))*y[l*l+c];
-          for(int k=0;k<(Gate?1:d.K);++k) {
+          const bool adaptive=!Gate && d.adaptive_mix;
+          const bool tensor=adaptive && l>0 && l<=d.tensor_lmax;
+          if(Reverse)for(int lane=0;lane<lanes;++lane)for(int c=0;c<2*l+1;++c){
+            double angular_value=y[l*l+c];
+            if(tensor)angular_value+=d.tensor_value(j,(a+lane)*d.tensor_components+l*l-1+c);
+            angular_seed[lane]+=moments(i,ranks((l*rank+a+lane)*9+c))*angular_value;
+          }
+          const int width=d.shared_n?d.latent:d.B;
+          const int rows=Gate?1:adaptive?width+1:d.K;
+          for(int k=0;k<rows;++k) {
             double curve[tile],dcurve[tile];
             d.radial.template mix_rows<Gate,Reverse>(r,ti,tj,k,l,a,lanes,l?angular:scalar,curve,dcurve);
             double signal=1.;
-            if(!Gate) {
+            if(adaptive && k>0){
+              for(int lane=0;lane<lanes;++lane){
+                const int p=(d.shared_o?l:l*d.O+a+lane)*width+k-1;
+                const double h=d.projection(j,p);
+                v[lane]+=h*curve[lane];
+                if(Reverse){
+                  dv[lane]+=h*dcurve[lane];
+                  Kokkos::atomic_add(&d.coeff_adj(j,p),angular_seed[lane]*curve[lane]);
+                }
+              }
+              continue;
+            }
+            if(!Gate && !adaptive) {
               const int mu=k*d.L+l;
               const double central=d.outer_species(ti*d.F+mu),alpha=d.additive(tj*d.F+mu);
               signal=central*(d.outer_species(tj*d.F+mu)+alpha*d.s(j,mu));
@@ -609,8 +628,13 @@ template<class DeviceType> class KokkosKernel {
               for(int q=0;q<3;++q)gradient[q]+=angular_seed[lane]*dv[lane]*delta[q]/r;
               for(int c=0;c<2*l+1;++c)for(int q=0;q<3;++q)
                 gradient[q]+=moments(i,ranks(row+c))*v[lane]*dy[3*(l*l+c)+q];
-            } else for(int c=0;c<2*l+1;++c)
-              Kokkos::atomic_add(&moments(i,ranks(row+c)),v[lane]*y[l*l+c]);
+              if(tensor)for(int c=0;c<2*l+1;++c)
+                Kokkos::atomic_add(&d.tensor_adj(j,(a+lane)*d.tensor_components+l*l-1+c),v[lane]*moments(i,ranks(row+c)));
+            } else for(int c=0;c<2*l+1;++c){
+              double angular_value=y[l*l+c];
+              if(tensor)angular_value+=d.tensor_value(j,(a+lane)*d.tensor_components+l*l-1+c);
+              Kokkos::atomic_add(&moments(i,ranks(row+c)),v[lane]*angular_value);
+            }
           }
         }
         if(Reverse)d.add_edge(i,j,delta,gradient);
@@ -701,11 +725,15 @@ template<class DeviceType> class KokkosKernel {
       }
     });
     }else message_reverse_team();
-    if(d.mode!=3)return;
+    if(d.mode==3)adaptive_pullback();
+  }
+  void adaptive_pullback() {
+    const auto d=d_;
     Kokkos::parallel_for("sus2_adaptive_source_pullback",Range(0,static_cast<std::size_t>(all_)*d.P),KOKKOS_LAMBDA(std::size_t idx){
       const int j=static_cast<int>(idx%d.all),p=static_cast<int>(idx/d.all),first=d.shared_n?(p/d.latent)*d.B:p,t=d.shared_n?p%d.latent:0,count=d.shared_n?d.B:1;double z=0.;
       if(!d.valid_type(j))return;
-      for(int n=0;n<count;++n)z+=d.amplitude(((d.species_amplitude?d.type(j)*d.Drows:0)+first+n)*d.latent+t)*d.coeff_adj(j,first+n);
+      if(d.adaptive_mix)z=d.coeff_adj(j,p);
+      else for(int n=0;n<count;++n)z+=d.amplitude(((d.species_amplitude?d.type(j)*d.Drows:0)+first+n)*d.latent+t)*d.coeff_adj(j,first+n);
       if(d.activation_tanh){const double phi=d.projection(j,p);z*=1.-phi*phi;}d.projection(j,p)=z;
     });
     Kokkos::parallel_for("sus2_adaptive_source_Utranspose",Range(0,static_cast<std::size_t>(all_)*d.Q),KOKKOS_LAMBDA(std::size_t idx){
@@ -738,7 +766,8 @@ template<class DeviceType> class KokkosKernel {
  public:
   explicit KokkosKernel(const Model&m):d_(m),model_(m) {
     m.validate();
-    d_.mix_basis=m.text("outer_radial_mode")=="effect-mix-basis";
+    d_.adaptive_mix=m.text("outer_radial_mode")=="adaptive-mix-basis";
+    d_.mix_basis=d_.adaptive_mix||m.text("outer_radial_mode")=="effect-mix-basis";
     d_.mix_tanh=d_.mix_basis&&m.has("effect_gate_projection");
     d_.angular_cutoff=m.angular_max_dist;
     if (!d_.mix_basis && m.lmax > 0 && m.angular_max_dist != m.max_dist)
@@ -755,15 +784,16 @@ template<class DeviceType> class KokkosKernel {
     table_packed_=environment_switch("SUS2_SL_KOKKOS_TABLE_PACKED");
     d_.radial.configure_lookup(table_context_,table_packed_);
     d_.G=m.integer("two_layer_gate_k_rank");d_.O=m.boolean("outer_k_rank1_enabled")?m.integer("outer_k_rank",1):0;
-    d_.gated=m.boolean("two_layer_gate_enabled");const auto mode=m.text("outer_radial_mode","legacy-plus-mixer");d_.mode=mode=="adaptive-coefficients"?3:(mode=="pure-matrix"||d_.mix_basis)?2:d_.gated?1:0;
+    d_.gated=m.boolean("two_layer_gate_enabled");const auto mode=m.text("outer_radial_mode","legacy-plus-mixer");d_.mode=(d_.adaptive_mix||mode=="adaptive-coefficients")?3:(mode=="pure-matrix"||d_.mix_basis)?2:d_.gated?1:0;
     d_.mixing=m.text("two_layer_gate_radial_mixing")=="full";d_.cutoff=m.max_dist;d_.species_readout=m.text("readout_mode")=="species";
     d_.Q=m.integer("two_layer_gate_scalar_count");d_.tensor_lmax=m.integer("tensor_message_lmax");d_.tensor_components=(d_.tensor_lmax+1)*(d_.tensor_lmax+1)-1;
     d_.shared_n=m.text("adaptive_radial_projection","full")=="shared-n";d_.latent=d_.shared_n?m.integer("adaptive_radial_shared_n_rank",1):1;
     d_.species_amplitude=m.text("adaptive_radial_amplitude_mode","shared")=="species";d_.activation_tanh=m.text("adaptive_radial_activation","none")=="tanh";
-    d_.Drows=d_.mode==3?d_.L*d_.O*d_.B:0;d_.P=d_.mode==3?(d_.shared_n?d_.L*d_.O*d_.latent:d_.Drows):d_.mix_tanh?d_.K:0;
+    d_.shared_o=d_.adaptive_mix&&m.text("adaptive_radial_projection")=="shared-o";
+    d_.Drows=d_.mode==3&&!d_.adaptive_mix?d_.L*d_.O*d_.B:0;d_.P=d_.mode==3?(d_.shared_n?d_.L*d_.O*d_.latent:d_.L*(d_.shared_o?1:d_.O)*d_.B):d_.mix_tanh?d_.K:0;
     d_.W=d_.gated?(d_.mode==3?d_.Q+d_.G*d_.tensor_components:d_.F):0;
     const auto sm=m.text("scaling_map","LK");d_.scaling_map=sm=="pair"?0:sm=="L"?1:sm=="K"?2:3;
-    d_.gate_readout=m.boolean("two_layer_gate_readout_enabled");d_.zbl=m.boolean("zbl_enabled");
+    d_.gate_readout=m.boolean("two_layer_gate_readout_enabled");d_.gate_constant=m.boolean("two_layer_gate_readout_include_constant");d_.zbl=m.boolean("zbl_enabled");
     if(m.boolean("multi_layer_gate_enabled")||m.boolean("two_layer_gate_edge_l1_enabled")||m.boolean("two_layer_residual_enabled")|| (d_.gated&&m.text("two_layer_gate_site_mode","neighbor")!="neighbor"))throw std::runtime_error("SUS2 Kokkos requires the current native neighbor-gate model");
     if(d_.mode==2&&!d_.mixing)throw std::runtime_error("SUS2 Kokkos Pure-W requires its serialized full mixer");
     gate_.map.assign(m.moments,-1);outer_.map.assign(m.moments,-1);
@@ -810,8 +840,8 @@ template<class DeviceType> class KokkosKernel {
       d_.mixer=parameter("sus2_direct_k_mixer",m.numbers("two_layer_gate_radial_mixing_coeffs"));
       d_.scale=parameter("sus2_scaling",m.numbers("scal_coeffs"));
     }
-    std::vector<double>base(d_.Drows);for(int l=0;l<d_.L&&d_.mode==3;++l)for(int o=0;o<d_.O;++o)for(int n=0;n<d_.B;++n)base[(l*d_.O+o)*d_.B+n]=m.radial_coeffs.at((o*d_.L+l)*(d_.B+d_.C)+n);
-    d_.base=parameter("sus2_adaptive_base",base);d_.amplitude=parameter("sus2_adaptive_amplitude",m.numbers("adaptive_radial_amplitudes"));d_.U=parameter("sus2_adaptive_U",m.numbers("adaptive_radial_weights"));d_.tensor=parameter("sus2_tensor_B",m.numbers("tensor_message_coeffs"));
+    std::vector<double>base(d_.Drows);for(int l=0;l<d_.L&&d_.Drows;++l)for(int o=0;o<d_.O;++o)for(int n=0;n<d_.B;++n)base[(l*d_.O+o)*d_.B+n]=m.radial_coeffs.at((o*d_.L+l)*(d_.B+d_.C)+n);
+    d_.base=parameter("sus2_adaptive_base",base);if(!d_.adaptive_mix)d_.amplitude=parameter("sus2_adaptive_amplitude",m.numbers("adaptive_radial_amplitudes"));d_.U=parameter("sus2_adaptive_U",m.numbers("adaptive_radial_weights"));d_.tensor=parameter("sus2_tensor_B",m.numbers("tensor_message_coeffs"));
     if(m.boolean("joint_readout_enabled")){
       const int jm=m.integer("joint_readout_alpha_moments_count");joint_.map.assign(jm,-1);const auto basics=m.rows("joint_readout_alpha_index_basic",3);std::vector<int>source,lvalues,mvalues,gate_source(basics.size()*d_.G,-1),outer_source(basics.size()*d_.O,-1);
       for(std::size_t b=0;b<basics.size();++b){use(joint_,static_cast<int>(b));const int src=static_cast<int>(basics[b][0]),l=static_cast<int>(basics[b][1]),mm=static_cast<int>(basics[b][2]);source.push_back(src);lvalues.push_back(l);mvalues.push_back(mm);for(int a=0;a<(src?d_.G:d_.O);++a){const int logical=(src?gb:ob)+kokkos_detail::ranked(src?d_.G:d_.O,d_.H,l,a,mm);if(src)gate_source[b*d_.G+a]=use(gate_,logical);else outer_source[b*d_.O+a]=use(outer_,logical);}}
@@ -846,7 +876,7 @@ template<class DeviceType> class KokkosKernel {
     auto matrix=[](Matrix&v,const char*name,int atoms,int width){if(v.extent(0)!=static_cast<std::size_t>(atoms)||v.extent(1)!=static_cast<std::size_t>(width))v=Matrix(std::string(name),atoms,width);};
     matrix(gate_.values,"sus2_gate_values",nowned,d_.gated?gate_.width:0);matrix(gate_.adjoint,"sus2_gate_adjoints",nowned,d_.gated?gate_.width:0);matrix(outer_.values,"sus2_outer_values",nowned,outer_.width);matrix(outer_.adjoint,"sus2_outer_adjoints",nowned,outer_.width);
     matrix(joint_.values,"sus2_joint_values",nowned,joint_.width);matrix(joint_.adjoint,"sus2_joint_adjoints",nowned,joint_.width);
-    matrix(d_.projection,"sus2_projection",nall,d_.P);matrix(d_.coeff,"sus2_coefficients",nall,d_.Drows);matrix(d_.coeff_adj,"sus2_coefficient_adjoints",nall,d_.Drows);matrix(d_.tensor_value,"sus2_tensor_values",nall,d_.mode==3?d_.O*d_.tensor_components:0);matrix(d_.tensor_adj,"sus2_tensor_adjoints",nall,d_.mode==3?d_.O*d_.tensor_components:0);
+    matrix(d_.projection,"sus2_projection",nall,d_.P);matrix(d_.coeff,"sus2_coefficients",nall,d_.Drows);matrix(d_.coeff_adj,"sus2_coefficient_adjoints",nall,d_.adaptive_mix?d_.P:d_.Drows);matrix(d_.tensor_value,"sus2_tensor_values",nall,d_.mode==3?d_.O*d_.tensor_components:0);matrix(d_.tensor_adj,"sus2_tensor_adjoints",nall,d_.mode==3?d_.O*d_.tensor_components:0);
     d_.x=positions;d_.type=types;d_.off=offsets;d_.nbr=neighbors;d_.s=signal;d_.sa=signal_adjoint;d_.f=force;d_.v=virial;d_.energy=site_energy;
     d_.gv=gate_.values;d_.ga=gate_.adjoint;d_.ov=outer_.values;d_.oa=outer_.adjoint;d_.jv=joint_.values;d_.ja=joint_.adjoint;
   }
@@ -869,7 +899,7 @@ template<class DeviceType> class KokkosKernel {
     const auto d=d_;const int scalars=static_cast<int>(d.outer_scalar.size());
     Kokkos::parallel_for("sus2_outer_readout",Range(0,owned_),KOKKOS_LAMBDA(std::size_t ii){const int i=static_cast<int>(ii),type=d.type(i);if(!d.valid_type(i))return;double energy=d.species(type)+d.bias(type),center=d.species_readout?1.:d.species(type);for(int q=0;q<scalars;++q){const double c=center*d.head((d.species_readout?type*scalars:0)+q);energy+=c*d.ov(i,d.outer_scalar(q));d.oa(i,d.outer_scalar(q))+=c;}d.energy(i)=energy;});
     joint_forward_reverse();execute(outer_.reverse,d_.ov,d_.oa,true,false);execute(outer_.transpose,d_.ov,d_.oa,true,true);
-    if(d_.mode<2)raw_reverse(false);if(d_.mix_basis)mix_edges<false,true>();else if(d_.mixing||d_.mode==3)message_reverse();
+    if(d_.mode<2)raw_reverse(false);if(d_.mix_basis){mix_edges<false,true>();if(d_.adaptive_mix)adaptive_pullback();}else if(d_.mixing||d_.mode==3)message_reverse();
   }
   void finish() {
     const auto d=d_;const int qcount=static_cast<int>(d.gate_scalar.size());
@@ -887,7 +917,7 @@ template<class DeviceType> class KokkosKernel {
             for(int q=0;q<qcount;++q)d.ga(i,d.gate_scalar(q))+=z*d.gate_weights(k*qcount+q);
           }
         }else for(int q=0;q<qcount;++q){double z=0.;for(int mu=0;mu<d.F;++mu)z+=d.sa(i,mu)*d.gate_weights(mu*qcount+q);d.ga(i,d.gate_scalar(q))+=z;}
-        if(d.gate_readout){const double center=d.species_readout?1.:d.species(d.type(i));double energy=0.;for(int q=0;q<qcount;++q){const double c=center*d.gate_head(q);d.ga(i,d.gate_scalar(q))+=c;energy+=c*d.gv(i,d.gate_scalar(q));}d.energy(i)+=energy;}
+        if(d.gate_readout){const double center=d.species_readout?1.:d.species(d.type(i));double energy=d.gate_constant?center*d.gate_head(0):0.;for(int q=0;q<qcount;++q){const double c=center*d.gate_head(q+int(d.gate_constant));d.ga(i,d.gate_scalar(q))+=c;energy+=c*d.gv(i,d.gate_scalar(q));}d.energy(i)+=energy;}
       });
       }
       execute(gate_.reverse,d_.gv,d_.ga,true,false);execute(gate_.transpose,d_.gv,d_.ga,true,true);if(d_.mix_basis)mix_edges<true,true>();else raw_reverse(true);
