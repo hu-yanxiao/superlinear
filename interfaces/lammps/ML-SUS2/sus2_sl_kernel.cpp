@@ -50,13 +50,14 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  weights_=m.numbers("two_layer_gate_weights"); gate_nodes_=m.integers("two_layer_gate_scalar_moment_indices"); body_=m.integers("two_layer_gate_scalar_body_orders");
  if(gate_nodes_.empty()) for(int q:m.integers("two_layer_gate_scalar_indices")) gate_nodes_.push_back(m.scalar_mapping.at(q));
  linear_=m.numbers("moment_coeffs"); gate_type_=m.numbers("two_layer_gate_type_coeffs"); gate_add_=m.numbers("two_layer_gate_additive_coeffs"); gate_radial_=m.numbers("two_layer_gate_radial_coeffs");
- if(m.text("outer_radial_mode")=="effect-mix-basis") mix_.reset(new MixRadial(model_));
+ const bool adaptive_mix=m.text("outer_radial_mode")=="adaptive-mix-basis";
+ if(adaptive_mix || m.text("outer_radial_mode")=="effect-mix-basis") mix_.reset(new MixRadial(model_));
  else {scal_=m.numbers("scal_coeffs"); gate_scal_=m.numbers("two_layer_gate_scaling_coeffs");}
  gate_rank_weights_=m.numbers("two_layer_gate_k_rank_weights");outer_rank_weights_=m.numbers("outer_k_rank1_weights");species_=m.numbers("species_coeffs");bias_=m.numbers("shift_coeffs");body_mix_=m.numbers("two_layer_gate_body_mix_weights");
  if(gate_type_.empty()){gate_type_.resize(m.species_count*m.radial_funcs);for(int t=0;t<m.species_count;++t)for(int mu=0;mu<m.radial_funcs;++mu)gate_type_[t*m.radial_funcs+mu]=at(m.radial_coeffs,mu*(m.radial_size+m.species_count)+m.radial_size+t);}
  mix_tanh_=mix_ && m.has("effect_gate_projection");
  pure_=mix_ || m.text("outer_radial_mode")=="pure-matrix";mixing_=m.text("two_layer_gate_radial_mixing","none")=="full";
- adaptive_mode_=m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
+ adaptive_mode_=adaptive_mix || m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
  const auto effect_option=[](const char* name){
   const char* value=std::getenv(name);
   if(value && std::string(value)!="0" && std::string(value)!="1")
@@ -82,9 +83,13 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  const char* projected_comm=std::getenv("SUS2_SL_ADAPTIVE_PROJECTED_COMM");
  if(projected_comm && std::string(projected_comm)!="0" && std::string(projected_comm)!="1")
   throw std::runtime_error("SUS2_SL_ADAPTIVE_PROJECTED_COMM must be 0 or 1");
- // Owners perform the linear projection and its transpose once per atom.
- // Nonlinear/shared-n/tensor projections retain raw-signal communication.
- adaptive_projected_comm_=(!projected_comm || std::string(projected_comm)=="1") && adaptive_ && !mixing_ && adaptive_->projection_width()>0;
+ // A mix model can exchange either the source projection or its raw features.
+ // A tensor message also needs the raw feature vector on each receiving rank.
+ if (adaptive_ && adaptive_->projection_width()>0 &&
+     (!mixing_ || (adaptive_mix && !adaptive_->has_tensor()))) {
+   adaptive_projected_comm_ = projected_comm ? std::string(projected_comm)=="1"
+       : !adaptive_mix || adaptive_->projection_width()<=feature_width_;
+ }
 
  if(!mix_)mixer_=m.numbers("two_layer_gate_radial_mixing_coeffs");
  std::string sm=m.text("scaling_map","LK");scaling_mode_=sm=="pair"?0:(sm=="L"?1:(sm=="K"?2:3));
@@ -257,19 +262,21 @@ void Kernel::project_mix_tanh(int atom,double* moments){
  }
 }
 
-template<bool Gate,bool Reverse>
+template<bool Gate,bool Reverse,bool AdaptiveMix>
 void Kernel::mix_edges(){
  const auto&m=model_;
- const int L=m.lmax+1,H=L*L,K=m.kmax,F=m.radial_funcs,M=m.moments;
+ const int L=m.lmax+1,H=L*L,F=m.radial_funcs,M=m.moments;
  const int rank=Gate?gate_rank_:outer_rank_,begin=Gate?gate_begin_:outer_begin_;
- const int stride=Gate?1:K;
+ const int stride=Gate?1:mix_->outer_stride();
+ const int pw=AdaptiveMix?adaptive_->projection_width():0;
+ const bool tensor=AdaptiveMix && adaptive_->has_tensor();
  auto& array=Gate?(Reverse?gate_moment_adj_:gate_moments_):(Reverse?outer_adj_:outer_moments_);
  for(const auto&e:edges_){
   const double r=std::sqrt(e.d[0]*e.d[0]+e.d[1]*e.d[1]+e.d[2]*e.d[2]);
   if(r>=m.max_dist)continue;
   const int active=r<m.angular_max_dist?L:1;
   harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
-  if(!Gate)prepare_edge_coefficients<false>(e);
+  if(!Gate && !AdaptiveMix)prepare_edge_coefficients<false>(e);
   auto* row=array.data()+e.i*M+begin;
   std::array<double,3> gradient{{0,0,0}};
   for(int shell=0;shell<(active==1?1:2);++shell){
@@ -280,26 +287,53 @@ void Kernel::mix_edges(){
    for(int l=first;l<last;++l) for(int a=0;a<rank;++a){
     double v=0,d=0;
     const int offset=rank*(H-(l+1)*(l+1))+(rank-1-a)*(2*l+1);
+    const double *message=y_scratch_.data()+l*l;
+    double tensor_message[9];  // 2*lmax+1, with lmax <= 4 checked by the loader.
+    if(tensor){
+     for(int j=0;j<2*l+1;++j)
+      tensor_message[j]=message[j]+adaptive_->mix_tensor(l,a,j,gate_.data()+e.j*feature_width_);
+     message=tensor_message;
+    }
     double angular_seed=0;
-    if(Reverse)for(int j=0;j<2*l+1;++j)angular_seed+=row[offset+j]*y_scratch_[l*l+j];
-    for(int k=0;k<stride;++k){
-     const int idx=((l-first)*stride+k)*rank+a;
-     const double curve=mix_values_[idx];
-     double signal=1;
-     if(!Gate){
-      const int mu=k*L+l;
-      const auto& c=edge_coeff_scratch_[mu];
-      signal=c[0]*c[3];
-      if(Reverse)gate_adj_[e.j*F+mu]+=angular_seed*c[0]*c[2]*curve;
+    if(Reverse)for(int j=0;j<2*l+1;++j)angular_seed+=row[offset+j]*message[j];
+    const int base=(l-first)*stride*rank+a;
+    if(AdaptiveMix){
+     // Row zero is W contracted with the basis. Each subsequent row is a
+     // response to one h lane, already summed over all input k.
+     v=mix_values_[base];
+     if(Reverse)d=mix_derivatives_[base];
+     const auto projection=static_cast<std::size_t>(e.j)*pw+adaptive_->mix_projection_start(l,a);
+     for(int lane=1;lane<stride;++lane){
+      const int idx=base+lane*rank;
+      const auto source=projection+lane-1;
+      const double signal=adaptive_projected_[source];
+      v+=signal*mix_values_[idx];
+      if(Reverse){
+       d+=signal*mix_derivatives_[idx];
+       adaptive_projected_adj_[source]+=angular_seed*mix_values_[idx];
+      }
      }
-     v+=signal*curve;
-     if(Reverse)d+=signal*mix_derivatives_[idx];
+    }else{
+     for(int k=0;k<stride;++k){
+      const int idx=base+k*rank;
+      double signal=1.;
+      if(!Gate){
+       const int mu=k*L+l;
+       const auto& c=edge_coeff_scratch_[mu];
+       signal=c[0]*c[3];
+       if(Reverse)gate_adj_[e.j*F+mu]+=angular_seed*c[0]*c[2]*mix_values_[idx];
+      }
+      v+=signal*mix_values_[idx];
+      if(Reverse)d+=signal*mix_derivatives_[idx];
+     }
     }
     if(Reverse){
      for(int q=0;q<3;++q)gradient[q]+=angular_seed*d*e.d[q]/r;
      for(int j=0;j<2*l+1;++j)for(int q=0;q<3;++q)
       gradient[q]+=row[offset+j]*v*dy_scratch_[3*(l*l+j)+q];
-    }else for(int j=0;j<2*l+1;++j)row[offset+j]+=v*y_scratch_[l*l+j];
+     if(tensor)for(int j=0;j<2*l+1;++j)
+      adaptive_->mix_tensor(l,a,j,gate_.data()+e.j*feature_width_,row[offset+j]*v,gate_adj_.data()+e.j*feature_width_);
+    }else for(int j=0;j<2*l+1;++j)row[offset+j]+=v*message[j];
    }
   }
   if(Reverse)add_force(partial_,e,gradient);
@@ -389,7 +423,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  // Check before multiplying or allocating; a huge layout must fail clearly,
  // not wrap into a small allocation. Empty ranks remain legal.
  const auto limit=static_cast<std::size_t>(std::numeric_limits<int>::max());
- if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || (adaptive_projected_comm_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
+ if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || (adaptive_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
   throw std::runtime_error("SUS2 embedded: atom graph/communication layout exceeds int index capacity; use more MPI ranks");
  owned_=n;all_=all;types_=t;edges_=e;
  if(effect_source_cache_){
@@ -399,7 +433,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  step_fixed_radial_.clear();
  step_adaptive_radial_.clear();
  step_fixed_ready_.clear();
- step_adaptive_width_=adaptive_?adaptive_->cached_radial_width():0;
+ step_adaptive_width_=adaptive_ && !mix_?adaptive_->cached_radial_width():0;
  if(step_radial_cache_enabled_ && !edges_.empty()){
   // Retain complete slots for a bounded prefix; all other edges evaluate normally.
   const std::size_t fixed_width=4*std::size_t(F);
@@ -519,9 +553,10 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  const auto&species=species_;bool sp=species_readout_;
  for(int i=0;i<owned_;++i)contract(outer_moments_.data()+i*M,false);
  stage(0);
- if(mix_)mix_edges<false,false>();
+ if(mix_ && adaptive_mode_)mix_edges<false,false,true>();
+ else if(mix_)mix_edges<false,false>();
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,false>(e,v,d,s);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
- if(adaptive_)for(const auto&e:edges_){adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,v,d,s,false,nullptr,nullptr,PW?projected.data()+e.j*PW:nullptr,nullptr,
+ if(adaptive_ && !mix_)for(const auto&e:edges_){adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,v,d,s,false,nullptr,nullptr,PW?projected.data()+e.j*PW:nullptr,nullptr,
       std::size_t(&e-edges_.data())<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+std::size_t(&e-edges_.data())*step_adaptive_width_:nullptr,false);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
  stage(1);
  for(int i=0;i<owned_;++i){double*row=outer_moments_.data()+i*M;double*a=outer_adj_.data()+i*M;graph(row,false);
@@ -530,14 +565,15 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  // Outer coordinate and gate adjoints; coordinates are accumulated in finish.
  if(!pure_&&!adaptive_mode_){if(reverse_stream_)coordinate_reverse<Frozen,true,false>(outer_adj_,partial_);else coordinate_reverse<Frozen,false,false>(outer_adj_,partial_);}
  stage(3);
- if(mix_)mix_edges<false,true>();
+ if(mix_ && adaptive_mode_)mix_edges<false,true,true>();
+ else if(mix_)mix_edges<false,true>();
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,true>(e,v,d,s);std::array<double,3>g{{0,0,0}};for(std::size_t b=0;b<v.size();++b){double adj=outer_adj_[e.i*M+outer_begin_+b];if(gated_)for(int mu=0;mu<F;++mu)gate_adj_[e.j*F+mu]+=adj*s[b*F+mu];for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];}add_force(partial_,e,g);}
- if(adaptive_)for(const auto&e:edges_){adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,v,d,s,true,outer_adj_.data()+e.i*M+outer_begin_,gate_adj_.data()+e.j*feature_width_,PW?projected.data()+e.j*PW:nullptr,PW?projected_adj.data()+e.j*PW:nullptr,
+ if(adaptive_ && !mix_)for(const auto&e:edges_){adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,v,d,s,true,outer_adj_.data()+e.i*M+outer_begin_,gate_adj_.data()+e.j*feature_width_,PW?projected.data()+e.j*PW:nullptr,PW?projected_adj.data()+e.j*PW:nullptr,
       std::size_t(&e-edges_.data())<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+std::size_t(&e-edges_.data())*step_adaptive_width_:nullptr,true);std::array<double,3>g{{0,0,0}};for(std::size_t b=0;b<v.size();++b){double adj=outer_adj_[e.i*M+outer_begin_+b];for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];}add_force(partial_,e,g);}
  // Reduce to the original q-width signal before the existing reverse MPI exchange.
  if(PW && !adaptive_projected_comm_){
   for(std::size_t i=0;i<types_.size();++i){
-   if(active[i])adaptive_->project_reverse(projected_adj.data()+i*PW,gate_adj_.data()+i*feature_width_);
+   if(active[i])adaptive_->project_reverse(projected_adj.data()+i*PW,gate_adj_.data()+i*feature_width_,projected.data()+i*PW);
   }
  }
  stage(4);
@@ -550,12 +586,14 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
  if(adaptive_projected_comm_){
   const std::size_t width=adaptive_->projection_width();
   for(int i=0;i<owned_;++i)
-   adaptive_->project_reverse(adaptive_projected_adj_.data()+i*width,gate_adj_.data()+i*feature_width_);
+   adaptive_->project_reverse(adaptive_projected_adj_.data()+i*width,gate_adj_.data()+i*feature_width_,adaptive_projected_.data()+i*width);
  }
  const auto&species=species_;const auto&bias=bias_;bool sp=species_readout_;
  for(int i=0;i<owned_;++i){double E=at(species,types_[i])+at(bias,types_[i])+extra_energy_[i];for(int q=0;q<m.scalar_count;++q)E+=(sp?1:at(species,types_[i]))*linear_[(sp?types_[i]*m.scalar_count:0)+q]*outer_moments_[i*M+m.scalar_mapping[q]];out.site_energy[i]=E;out.energy+=E;}
- const auto&gate_readout=gate_readout_;if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
- if(gated_){gate_moment_adj_.assign(owned_*M,0);auto&adj=gate_moment_adj_;for(int i=0;i<owned_;++i){double*a=adj.data()+i*M;if(joint_)std::copy(local_gate_adj_.begin()+i*M,local_gate_adj_.begin()+(i+1)*M,a);if(adaptive_mode_)for(int q=0;q<feature_width_;++q)a[feature_nodes_[q]]+=gate_adj_[i*feature_width_+q];else if(mix_tanh_)project_mix_tanh<true>(i,a);else for(int mu=0;mu<F;++mu)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=gate_adj_[i*F+mu]*gate_weight(mu,q);if(gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q);graph(a,true,true,gate_moments_.data()+i*M);contract(a,true,true);}
+ const auto&gate_readout=gate_readout_;
+ const int readout_offset=gate_readout_enabled_ && m.boolean("two_layer_gate_readout_include_constant");
+ if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=readout_offset?(sp?1:at(species,types_[i]))*gate_readout[0]:0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
+ if(gated_){gate_moment_adj_.assign(owned_*M,0);auto&adj=gate_moment_adj_;for(int i=0;i<owned_;++i){double*a=adj.data()+i*M;if(joint_)std::copy(local_gate_adj_.begin()+i*M,local_gate_adj_.begin()+(i+1)*M,a);if(adaptive_mode_)for(int q=0;q<feature_width_;++q)a[feature_nodes_[q]]+=gate_adj_[i*feature_width_+q];else if(mix_tanh_)project_mix_tanh<true>(i,a);else for(int mu=0;mu<F;++mu)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=gate_adj_[i*F+mu]*gate_weight(mu,q);if(gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset);graph(a,true,true,gate_moments_.data()+i*M);contract(a,true,true);}
   if(mix_)mix_edges<true,true>();else if(reverse_stream_&&!pure_&&!adaptive_mode_)coordinate_reverse<Frozen,true,true>(adj,out);else coordinate_reverse<Frozen,false,true>(adj,out);}
  if(zbl_)for(const auto&e:edges_){double r2=0;for(double x:e.d)r2+=x*x;double r=std::sqrt(r2);int pair=types_[e.i]*m.species_count+types_[e.j];auto p=sus2_sl_zbl::ComputePairHostCached(zbl_constants_[pair],r,zbl_inner_[pair],zbl_outer_[pair]);double E=.5*p.energy;out.site_energy[e.i]+=E;out.energy+=E;std::array<double,3>g;for(int q=0;q<3;++q)g[q]=.5*p.dEdr*e.d[q]/r;add_force(out,e,g);}
  return out;

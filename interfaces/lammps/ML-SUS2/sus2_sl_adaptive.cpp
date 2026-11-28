@@ -20,26 +20,37 @@ template<bool Derivatives> void harmonics(const std::array<double,3>&x,int L,con
 }
 }
 Adaptive::Adaptive(const Model&m):model_(m),q_(m.integer("two_layer_gate_scalar_count")),o_(m.integer("outer_k_rank",1)),g_(m.integer("two_layer_gate_k_rank")),tl_(m.integer("tensor_message_lmax")),latent_(1),rows_((m.lmax+1)*o_*m.radial_size),width_(q_),shared_n_(m.text("adaptive_radial_projection","full")=="shared-n"),species_(m.text("adaptive_radial_amplitude_mode","shared")=="species"),tanh_(m.text("adaptive_radial_activation","none")=="tanh") {
- m.validate();if(m.text("outer_radial_mode")!="adaptive-coefficients")throw std::runtime_error("Adaptive requires adaptive-coefficients model");
+ m.validate();mix_=m.text("outer_radial_mode")=="adaptive-mix-basis";if(!mix_ && m.text("outer_radial_mode")!="adaptive-coefficients")throw std::runtime_error("Adaptive requires adaptive-coefficients model");
  const char* cc=std::getenv("SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE");
  if(cc && std::string(cc)!="0" && std::string(cc)!="1")throw std::runtime_error("SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE must be 0 or 1");
  // Cache exact source coefficients by default for linear full projections.
  // Unsupported projections keep their existing edge evaluation path.
- coefficient_cache_=(!cc || std::string(cc)=="1") && projection_width()>0;
+ coefficient_cache_=!mix_ && (!cc || std::string(cc)=="1") && projection_width()>0;
  latent_=shared_n_?m.integer("adaptive_radial_shared_n_rank",1):1;
  const std::string sm=m.text("scaling_map","LK");scaling_map_=sm=="pair"?0:sm=="L"?1:sm=="K"?2:3;
+ shared_o_=m.text("adaptive_radial_projection","full")=="shared-o";
+ mix_lanes_=shared_n_?latent_:m.radial_size;
+ mix_projection_rows_=(m.lmax+1)*(shared_o_?1:o_)*mix_lanes_;
  width_+=g_*((tl_+1)*(tl_+1)-1);
- amplitude_=m.numbers("adaptive_radial_amplitudes");weight_=m.numbers("adaptive_radial_weights");tensor_=m.numbers("tensor_message_coeffs");scale_=m.numbers("scal_coeffs");
+ if(!mix_)amplitude_=m.numbers("adaptive_radial_amplitudes");
+ weight_=m.numbers("adaptive_radial_weights");tensor_=m.numbers("tensor_message_coeffs");scale_=m.numbers("scal_coeffs");
  harmonic_norm_.fill(0);const double pi=std::acos(-1.);
  for(int l=0;l<=m.lmax;++l)for(int mm=0;mm<=l;++mm){double ratio=1;for(int a=l-mm+1;a<=l+mm;++a)ratio/=a;harmonic_norm_[harmonic(l,mm)]=std::sqrt((2*l+1)*ratio/(4*pi))*(mm?std::sqrt(2.)*(mm%2?-1:1):1.);}
  y_.reserve((m.lmax+1)*(m.lmax+1));dy_.reserve(3*(m.lmax+1)*(m.lmax+1));rb_.reserve(m.radial_size);dr_.reserve(m.radial_size);rq_.reserve(q_);
- const int projection_rows=shared_n_?(m.lmax+1)*o_*latent_:rows_;phi_.resize(projection_rows);first_.resize(projection_rows);
+ if(!mix_){const int projection_rows=shared_n_?(m.lmax+1)*o_*latent_:rows_;phi_.resize(projection_rows);first_.resize(projection_rows);}
  gate_nodes_=m.integers("two_layer_gate_scalar_moment_indices");
  if(gate_nodes_.empty())for(int q:m.integers("two_layer_gate_scalar_indices"))gate_nodes_.push_back(m.scalar_mapping.at(q));
 }
-void Adaptive::project(const double* s,double* p)const{for(int r=0;r<rows_;++r){double z=0;for(int q=0;q<q_;++q)z+=weight_[r*q_+q]*s[q];p[r]=z;}}
+void Adaptive::project(const double* raw,double* projected)const {
+ const int count=mix_?mix_projection_rows_:rows_;
+ for(int r=0;r<count;++r){
+  double value=0.;
+  for(int q=0;q<q_;++q)value+=weight_[r*q_+q]*raw[q];
+  projected[r]=mix_&&tanh_?std::tanh(value):value;
+ }
+}
 void Adaptive::prepare_coefficients(double* projected,int source_type)const {
- if(!coefficient_cache_)return;
+ if(mix_ || !coefficient_cache_)return;
  const int radial_size=model_.radial_size;
  const int species_count=model_.species_count;
  const int angular_count=model_.lmax+1;
@@ -55,7 +66,24 @@ void Adaptive::prepare_coefficients(double* projected,int source_type)const {
   projected[row]=coefficient;
  }
 }
-void Adaptive::project_reverse(const double* p,double* s)const{for(int r=0;r<rows_;++r)for(int q=0;q<q_;++q)s[q]+=p[r]*weight_[r*q_+q];}
+void Adaptive::project_reverse(const double* adj,double* raw,const double* projected)const{
+ const int count=mix_?mix_projection_rows_:rows_;
+ for(int r=0;r<count;++r){
+  const double z=mix_&&tanh_?adj[r]*(1.-projected[r]*projected[r]):adj[r];
+  for(int q=0;q<q_;++q)raw[q]+=z*weight_[r*q_+q];
+ }
+}
+double Adaptive::mix_tensor(int l,int o,int component,const double* raw,double adj,double* raw_adj)const {
+ if(l==0 || l>tl_)return 0.;
+ double value=0.;
+ for(int g=0;g<g_;++g){
+  const int idx=q_+(l*l-1)*g_+g*(2*l+1)+component;
+  const double weight=tensor_[((l-1)*o_+o)*g_+g];
+  value+=weight*raw[idx];
+  if(raw_adj)raw_adj[idx]+=adj*weight;
+ }
+ return value;
+}
 int Adaptive::signal_width()const{return width_;}
 int Adaptive::cached_radial_width()const {
  const int shells=scaling_map_==2?(model_.angular_max_dist==model_.max_dist?1:2):model_.lmax+1;

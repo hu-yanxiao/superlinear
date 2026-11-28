@@ -232,6 +232,23 @@ The bundled two-species fixtures cover a K/tanh model and a decoupled LK/linear
 model. Run `tests/mix_basis_check.py --native /path/to/mlp-sus2 --embedded /path/to/embedded_efs`
 to check their energy, forces and virial with one and two simulated domains.
 
+Adaptive mix-basis checkpoints (version 1.13.0) work with the same pair
+style and radial options. The inner table stores one curve per output
+channel at each angular order. The outer table stores one base curve and one
+response curve per independent gate component for each ordered species pair,
+angular order and output channel. A full gate has one component per basis
+index; `shared-o` reuses these components across output channels. A
+`shared-n` gate uses its configured latent width. Contracting the input
+channels into these curves leaves the source environment and its force
+derivative dynamic at every MD step.
+
+For scalar Adaptive mix, the CPU pair style exchanges the shorter of the
+raw feature vector and the projected gate by default. Set
+`SUS2_SL_ADAPTIVE_PROJECTED_COMM=0` to exchange raw features, or `1`
+to exchange projected features. Tensor messages use raw features. The
+owner accumulates the contributions from its ghost copies before applying
+the remaining source derivatives.
+
 Tables use cubic Hermite values and the derivative of the **same interpolant**.
 Fixed inner/outer radial coefficient contractions are tabulated together with
 their derivatives; identical complete requests share storage. Dynamic Adaptive

@@ -236,7 +236,15 @@ fallback against CPU Direct. The optional environment variable requires
 resident hits on a fixture whose spacing and radial domain admit tables.
 The driver deliberately prebuilds tables for all serialized species, so use
 the actual LAMMPS pair for large models to exercise its active-species cache
-and byte cap. The execution marker reports the tested backend. A Serial
+and byte cap. Adaptive mix-basis (version 1.13.0) uses the same device pair style and
+radial options. On a table hit it reads the base and response curves already
+contracted over input channels. Direct evaluation reuses the radial basis
+across response lanes. A source projection is computed per atom and used
+by all its incident edges. The deterministic cross-engine check
+`tests/kokkos_adaptive_mix_oracle.py` generates models and compares the
+three projection layouts with native and PyTorch energies, forces and virials.
+
+The execution marker reports the tested backend. A Serial
 result establishes host parity.
 
 ## Ownership and communication

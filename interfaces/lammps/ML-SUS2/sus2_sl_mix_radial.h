@@ -1,5 +1,6 @@
-// Frozen radial rows for Effect mix-basis. Only the outer environment signal
-// varies per neighbor; keep its k index until the atom's gate is available.
+// Contract all environment-independent radial factors before interpolating.
+// Effect keeps one outer curve per k; Adaptive keeps a base curve and
+// one response curve per source projection lane.
 #ifndef LMP_SUS2_SL_MIX_RADIAL_H
 #define LMP_SUS2_SL_MIX_RADIAL_H
 #include "sus2_sl_radial.h"
@@ -15,11 +16,19 @@ class MixRadial {
       : model_(m), basis_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,
                           m.scaling,m.text("radial_cutoff_type","legacy"),
                           m.integer("radial_cutoff_p",5),m.angular_max_dist),
-        L_(m.lmax+1), K_(m.kmax), G_(m.integer("two_layer_gate_k_rank")), O_(m.integer("outer_k_rank")),
+        L_(m.lmax+1), K_(m.kmax), G_(m.integer("two_layer_gate_k_rank")), O_(m.integer("outer_k_rank",1)),
         inner_(m.numbers("effect_inner_mix_coeffs")), outer_(m.numbers("two_layer_gate_radial_mixing_coeffs")),
         scales_(m.numbers("scal_coeffs")), separate_(m.numbers("two_layer_gate_scaling_coeffs")),
         type_(m.numbers("two_layer_gate_type_coeffs")), by_k_(m.text("scaling_map")=="K") {
     const int C=m.species_count, F=m.radial_funcs;
+    adaptive_=m.text("outer_radial_mode")=="adaptive-mix-basis";
+    if(adaptive_) {
+      const auto projection=m.text("adaptive_radial_projection","full");
+      shared_n_=projection=="shared-n";
+      source_species_=m.text("adaptive_radial_amplitude_mode","shared")=="species";
+      lanes_=shared_n_?m.integer("adaptive_radial_shared_n_rank",1):m.radial_size;
+      amplitude_=m.numbers("adaptive_radial_amplitudes");
+    }
     if(type_.size()!=static_cast<std::size_t>(C)*F) {
       const auto old=type_;
       type_.resize(static_cast<std::size_t>(C)*F);
@@ -35,8 +44,9 @@ class MixRadial {
   }
 
   // Each shell is independent so interpolation never crosses a cutoff.
-  // Layout within a shell: inner [l,g], outer [l,k,o].
-  int rows(bool gate,int shell) const {return (shell?L_-1:1)*(gate?G_:K_*O_);}
+  // Within a shell inner rows are [l,g] and outer rows are [l,lane,o].
+  int outer_stride() const {return adaptive_?1+lanes_:K_;}
+  int rows(bool gate,int shell) const {return (shell?L_-1:1)*(gate?G_:outer_stride()*O_);}
   double cutoff(int shell) const {return shell?model_.angular_max_dist:model_.max_dist;}
   const RadialTableStats& stats() const {return stats_;}
 
@@ -83,7 +93,9 @@ class MixRadial {
   Radial basis_;
   const int L_,K_,G_,O_;
   std::vector<double> inner_,outer_,scales_,separate_,type_,rb_,dr_;
-  bool by_k_;
+  bool by_k_, adaptive_=false, shared_n_=false, source_species_=false;
+  int lanes_=0;
+  std::vector<double> amplitude_;
   RadialTableMode mode_=RadialTableMode::Direct;
   double spacing_=0.001;
   std::size_t budget_=0;
@@ -96,7 +108,7 @@ class MixRadial {
     const auto &scale=gate && !separate_.empty()?separate_:scales_;
     const auto &weights=gate?inner_:outer_;
     const int first=shell?1:0, end=shell?L_:1;
-    if(gate){std::fill(v,v+rows(true,shell),0.);if(deriv)std::fill(d,d+rows(true,shell),0.);}
+    if(gate || adaptive_){std::fill(v,v+rows(gate,shell),0.);if(deriv)std::fill(d,d+rows(gate,shell),0.);}
     for(int k=0;k<K_;++k) for(int l=first;l<end;++l) {
       const int mu=k*L_+l;
       if(!by_k_ || l==first) {
@@ -105,7 +117,28 @@ class MixRadial {
       }
       const double factor=gate?type_[ti*F+mu]*type_[tj*F+mu]:1.;
       for(int c=0;c<channels;++c){
-        const double *w=weights.data()+((l*channels+c)*K_+k)*B;
+        const std::size_t row=(static_cast<std::size_t>(l)*channels+c)*K_+k;
+        const double *w=weights.data()+row*B;
+        if(!gate && adaptive_) {
+          const int base=((l-first)*outer_stride())*O_+c;
+          const auto &types=m.radial_coeffs;
+          const double pair=types[mu*(B+C)+B+ti]*types[mu*(B+C)+B+tj];
+          const int latent=shared_n_?lanes_:1;
+          const auto species_offset=source_species_?static_cast<std::size_t>(tj)*L_*O_*K_:0;
+          const double *amp=amplitude_.data()+(species_offset+row)*B*latent;
+          for(int n=0;n<B;++n){
+            const double value=pair*rb_[n], slope=deriv?pair*dr_[n]:0.;
+            v[base]+=w[n]*value;
+            if(deriv)d[base]+=w[n]*slope;
+            for(int t=0;t<latent;++t){
+              const int response=base+(1+(shared_n_?t:n))*O_;
+              const double gain=amp[n*latent+t];
+              v[response]+=gain*value;
+              if(deriv)d[response]+=gain*slope;
+            }
+          }
+          continue;
+        }
         double a=0,b=0;
         for(int n=0;n<B;++n){a+=w[n]*rb_[n];if(deriv)b+=w[n]*dr_[n];}
         if(gate){const int idx=(l-first)*G_+c;v[idx]+=factor*a;if(deriv)d[idx]+=factor*b;}

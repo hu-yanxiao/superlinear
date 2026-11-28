@@ -50,7 +50,7 @@ class Kernel {
   std::unique_ptr<MixRadial> mix_;
   bool mix_tanh_=false;
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
-  template<bool Gate,bool Reverse> void mix_edges();
+  template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges();
   template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;
   bool zbl_=false;
