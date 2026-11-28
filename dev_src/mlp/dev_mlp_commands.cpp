@@ -2611,7 +2611,7 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"Supported SH radial basis types: RBChebyshev_sss, RBChebyshev_sss_rational, RBLaguerre_log1p, RBJacobi_sss\n"
 				"Options: --scaling-map=K|L|LK|pair (default=LK),\n"
 				"         --effect-gate-projection=linear|tanh-gate (coordination-effect only; default=linear),\n"
-				"         --effect-radial-layout=legacy|mix-basis (coordination-effect only; default=legacy),\n"
+				"         --effect-radial-layout=legacy|mix-basis (coordination-effect or coordination-adaptive; default=legacy),\n"
 				"         --superlinear-mode=legacy|pure-w-channelwise|radial-coefficient-gate (default=legacy),\n"
 				"           pure-w-channelwise: complete distance matrix W_l(K x O), no P*R residual, O may exceed K;\n"
 				"           one K=1 angular graph is bound to O independent channels; requires --outer-k-rank=O;\n"

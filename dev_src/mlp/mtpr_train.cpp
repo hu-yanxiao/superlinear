@@ -2527,7 +2527,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	if (!opts["effect-radial-layout"].empty()
 	    && ((mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis())
 	        || opts["effect-radial-layout"] != (mtpr.EffectUsesMixBasis() ? "mix-basis" : "legacy")))
-		ERROR("--effect-radial-layout must match the saved Effect architecture");
+		ERROR("--effect-radial-layout must match the saved Effect or Adaptive radial layout");
 	if (!opts["effect-gate-projection"].empty()
 	    && opts["effect-gate-projection"] != mtpr.EffectGateProjection())
 		ERROR("--effect-gate-projection must match the saved architecture; initialize a new model to change it");

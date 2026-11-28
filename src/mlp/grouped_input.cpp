@@ -617,7 +617,7 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         if (block && (block > o || o % block)) Fail("interaction.channel_block_size must divide interaction.channels");
         const bool effect_mix_basis = opts.count("effect-radial-layout")
             && opts.at("effect-radial-layout") == "mix-basis";
-        if (effect_mix_basis && l > 4) Fail("Effect mix-basis runtime requires L=0..4");
+        if (effect_mix_basis && l > 4) Fail("Mix-basis runtime requires L=0..4");
         if (l > 6 || !k || !o || !g || body < 2 || body > 6 || gate_body < 2 || gate_body > 6 || !n || tensor > 2 || tensor > l)
             Fail("invalid architecture: require L=0..6, positive K/R/O and basis_size, body orders=2..6, tensor L<=min(2,L)");
         if (!effect_mix_basis && (g > k || (!block && o > k)))
@@ -771,7 +771,7 @@ const char* Help() {
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
            "    --effect-gate-projection linear|tanh-gate (default linear; hidden width K)\n"
-           "    --model.radial.layout legacy|mix-basis (coordination-effect; default legacy)\n"
+           "    --model.radial.layout legacy|mix-basis (coordination-effect or coordination-adaptive; default legacy)\n"
            "    --coord-coupling cross|diagonal --interaction-coupling cross|diagonal\n"
            "    --coord-enabled false: static radial weights, no coordination/response keys\n"
            "    --distance-warp-sharing L|K|LK|pair (default LK; semantic aliases remain valid)\n"
