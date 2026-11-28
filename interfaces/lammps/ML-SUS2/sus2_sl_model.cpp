@@ -356,7 +356,7 @@ void Model::validate() const {
   const auto channel=text("outer_channel_mode","cross-channel"); require(channel=="cross-channel" || channel=="same-channel" || (mix && channel=="grouped-cross"),"invalid outer_channel_mode");
   if(channel=="grouped-cross"){
     const int group=integer("outer_channel_block_size");
-    require(group>0 && integer("outer_k_rank")%group==0,"invalid outer channel block size");
+    require(group>0 && integer("outer_k_rank",1)%group==0,"invalid outer channel block size");
   }
   const auto readout=text("readout_mode","shared"); require(readout=="shared" || readout=="species","invalid readout_mode");
   count("moment_coeffs",static_cast<size_t>(scalar_count)*(readout=="species" ? species_count : 1));
