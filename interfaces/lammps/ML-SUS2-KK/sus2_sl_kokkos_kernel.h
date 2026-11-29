@@ -104,7 +104,7 @@ template<class DeviceType> class KokkosKernel {
     I atomic_number;
     D norm,gate_species,outer_species,additive,gate_weights,gate_head,head,species,bias;
     D mixer,scale,base,amplitude,U,tensor,joint_head;
-    Matrix gv,ga,ov,oa,jv,ja,projection,coeff,coeff_adj,tensor_value,tensor_adj;
+    Matrix edge_harmonics,gv,ga,ov,oa,jv,ja,projection,coeff,coeff_adj,tensor_value,tensor_adj;
     D energy;
     explicit State(const Model&m):radial(m){}
     KOKKOS_INLINE_FUNCTION bool valid_type(int i)const {
@@ -559,6 +559,18 @@ template<class DeviceType> class KokkosKernel {
     });
   }
   template<bool Gate,bool Reverse> void mix_edges() {
+    if(d_.edge_harmonics.extent(1)){
+      if(Gate) mix_edges_impl<Gate,Reverse,false,false,true>();
+      else if(d_.radial.uses_direct_basis()) mix_edges_impl<Gate,Reverse,true,true,true>();
+      else mix_edges_impl<Gate,Reverse,true,false,true>();
+    } else if (!Gate && d_.adaptive_mix) {
+      if (d_.radial.uses_direct_basis()) mix_edges_impl<Gate,Reverse,true,true,false>();
+      else mix_edges_impl<Gate,Reverse,true,false,false>();
+    } else mix_edges_impl<Gate,Reverse,false,false,false>();
+  }
+  // Keeping the Adaptive outer contraction in its own kernel lets CUDA
+  // allocate registers independently from the fixed Effect and table paths.
+  template<bool Gate,bool Reverse,bool Adaptive,bool Direct,bool Cache> void mix_edges_impl() {
     if(!owned_)return;
     const auto d=d_;
     const auto ranks=Gate?d.inner_rank:d.outer_rank;
@@ -575,7 +587,16 @@ template<class DeviceType> class KokkosKernel {
         if(!d.geometry(i,j,delta,r)||r>=d.cutoff)return;
         const int tj=d.type(j),levels=r<d.angular_cutoff?d.L:1;
         double y[25],dy[75],gradient[3]={};
-        kokkos_detail::harmonics<Reverse>(delta[0],delta[1],delta[2],levels-1,d.norm,y,dy);
+        if(Cache && !(Gate && !Reverse)){
+          for(int c=0;c<levels*levels;++c)y[c]=d.edge_harmonics(e,c);
+          if(Reverse)for(int c=0;c<3*levels*levels;++c)dy[c]=d.edge_harmonics(e,d.H+c);
+        }else{
+          kokkos_detail::harmonics<Reverse || Cache>(delta[0],delta[1],delta[2],levels-1,d.norm,y,dy);
+          if(Cache){
+            for(int c=0;c<levels*levels;++c)d.edge_harmonics(e,c)=y[c];
+            for(int c=0;c<3*levels*levels;++c)d.edge_harmonics(e,d.H+c)=dy[c];
+          }
+        }
         constexpr int tile=4;
         const auto scalar=d.radial.template mix_context<Reverse>(r,ti,tj,Gate,0);
         const auto angular=levels>1?d.radial.template mix_context<Reverse>(r,ti,tj,Gate,1):
@@ -583,7 +604,7 @@ template<class DeviceType> class KokkosKernel {
         for(int l=0;l<levels;++l)for(int a=0;a<rank;a+=tile) {
           const int lanes=rank-a<tile?rank-a:tile;
           double v[tile]={},dv[tile]={},angular_seed[tile]={};
-          const bool adaptive=!Gate && d.adaptive_mix;
+          constexpr bool adaptive=Adaptive;
           const bool tensor=adaptive && l>0 && l<=d.tensor_lmax;
           if(Reverse)for(int lane=0;lane<lanes;++lane)for(int c=0;c<2*l+1;++c){
             double angular_value=y[l*l+c];
@@ -593,7 +614,7 @@ template<class DeviceType> class KokkosKernel {
           const int width=d.shared_n?d.latent:d.B;
           const int rows=Gate?1:adaptive?width+1:d.K;
           const auto& context=l?angular:scalar;
-          if(adaptive && !context.width){
+          if(adaptive && (Direct || !context.width)){
             d.radial.template adaptive_mix_direct<Reverse>(r,ti,tj,j,l,a,lanes,d.shared_o,
               d.projection,d.coeff_adj,angular_seed,context,v,dv);
           }else for(int k=0;k<rows;++k) {
@@ -878,6 +899,12 @@ template<class DeviceType> class KokkosKernel {
     if(neighbors.extent(0)!=static_cast<std::size_t>(nedges))neighbors=I("sus2_CSR_neighbors",nedges);
     if(site_energy.extent(0)!=static_cast<std::size_t>(nowned)||virial.extent(1)!=6){site_energy=D("sus2_site_energy",nowned);virial=PublicMatrix("sus2_virial",nowned,6);}
     auto matrix=[](Matrix&v,const char*name,int atoms,int width){if(v.extent(0)!=static_cast<std::size_t>(atoms)||v.extent(1)!=static_cast<std::size_t>(width))v=Matrix(std::string(name),atoms,width);};
+    // Neighbor-list slots are stable through all four passes of one force call.
+    // Keep the common case coalesced by edge and bound additional device storage.
+    constexpr std::size_t max_harmonic_values=128ULL*1024*1024/sizeof(double);
+    const int harmonic_width=d_.adaptive_mix && nedges>0 &&
+      std::size_t(nedges)<=max_harmonic_values/(4*d_.H)?4*d_.H:0;
+    matrix(d_.edge_harmonics,"sus2_edge_harmonics",nedges,harmonic_width);
     matrix(gate_.values,"sus2_gate_values",nowned,d_.gated?gate_.width:0);matrix(gate_.adjoint,"sus2_gate_adjoints",nowned,d_.gated?gate_.width:0);matrix(outer_.values,"sus2_outer_values",nowned,outer_.width);matrix(outer_.adjoint,"sus2_outer_adjoints",nowned,outer_.width);
     matrix(joint_.values,"sus2_joint_values",nowned,joint_.width);matrix(joint_.adjoint,"sus2_joint_adjoints",nowned,joint_.width);
     matrix(d_.projection,"sus2_projection",nall,d_.P);matrix(d_.coeff,"sus2_coefficients",nall,d_.Drows);matrix(d_.coeff_adj,"sus2_coefficient_adjoints",nall,d_.adaptive_mix?d_.P:d_.Drows);matrix(d_.tensor_value,"sus2_tensor_values",nall,d_.mode==3?d_.O*d_.tensor_components:0);matrix(d_.tensor_adj,"sus2_tensor_adjoints",nall,d_.mode==3?d_.O*d_.tensor_components:0);
@@ -926,11 +953,29 @@ template<class DeviceType> class KokkosKernel {
       }
       execute(gate_.reverse,d_.gv,d_.ga,true,false);execute(gate_.transpose,d_.gv,d_.ga,true,true);if(d_.mix_basis)mix_edges<true,true>();else raw_reverse(true);
     }
-    if(d_.zbl)Kokkos::parallel_for("sus2_ZBL",Range(0,owned_),KOKKOS_LAMBDA(std::size_t ii){const int i=static_cast<int>(ii);int lo,hi;if(!d.edge_range(i,lo,hi))return;double energy=0.;for(int e=lo;e<hi;++e){const int j=d.nbr(e);double delta[3],r;if(!d.geometry(i,j,delta,r))continue;const auto p=sus2_sl_zbl::ComputePairKokkos<double>(d.atomic_number(d.type(i)),d.atomic_number(d.type(j)),r,d.zbl_inner,d.zbl_outer,d.zbl_factor);energy+=.5*p.energy;double g[3];for(int q=0;q<3;++q)g[q]=.5*p.dEdr*delta[q]/r;d.add_edge(i,j,delta,g);}d.energy(i)+=energy;});
+    if(d_.zbl)Kokkos::parallel_for("sus2_ZBL",TeamPolicy(owned_,Kokkos::AUTO,1),KOKKOS_LAMBDA(const TeamMember& team){
+      const int i=team.league_rank();
+      int lo,hi;if(!d.edge_range(i,lo,hi))return;
+      double energy=0.;
+      Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team,lo,hi),[&](int e,double& sum){
+        const int j=d.nbr(e);
+        double delta[3],r;
+        // Every typewise cutoff is bounded by the global ZBL outer cutoff.
+        if(!d.geometry(i,j,delta,r)||r>=d.cutoff||r>=d.zbl_outer)return;
+        const auto pair=sus2_sl_zbl::ComputePairKokkos<double>(d.atomic_number(d.type(i)),
+          d.atomic_number(d.type(j)),r,d.zbl_inner,d.zbl_outer,d.zbl_factor);
+        sum+=.5*pair.energy;
+        if(pair.dEdr==0.)return;
+        double g[3];
+        for(int q=0;q<3;++q)g[q]=.5*pair.dEdr*delta[q]/r;
+        d.add_edge(i,j,delta,g);
+      },energy);
+      Kokkos::single(Kokkos::PerTeam(team),[&](){d.energy(i)+=energy;});
+    });
   }
   double memory_usage()const {
     std::size_t bytes=model_bytes_+d_.radial.memory_usage();
-    const Matrix*a[]={&d_.gv,&d_.ga,&d_.ov,&d_.oa,&d_.jv,&d_.ja,&d_.projection,&d_.coeff,&d_.coeff_adj,&d_.tensor_value,&d_.tensor_adj};for(const auto*v:a)bytes+=v->size()*sizeof(double);
+    const Matrix*a[]={&d_.edge_harmonics,&d_.gv,&d_.ga,&d_.ov,&d_.oa,&d_.jv,&d_.ja,&d_.projection,&d_.coeff,&d_.coeff_adj,&d_.tensor_value,&d_.tensor_adj};for(const auto*v:a)bytes+=v->size()*sizeof(double);
     bytes+=(positions.size()+signal.size()+signal_adjoint.size()+force.size()+virial.size()+site_energy.size())*sizeof(double)+(types.size()+offsets.size()+neighbors.size()+error_flag.size())*sizeof(int);
     const Stage*s[]={&gate_,&outer_,&joint_};for(const auto*stage:s)bytes+=stage->forward.bytes()+stage->reverse.bytes()+stage->contract.bytes()+stage->transpose.bytes();return static_cast<double>(bytes);
   }

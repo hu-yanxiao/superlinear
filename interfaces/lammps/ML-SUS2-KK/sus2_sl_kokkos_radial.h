@@ -60,6 +60,7 @@ template<class DeviceType> class DeviceRadial {
   KOKKOS_INLINE_FUNCTION void mix_rows(double r,int ti,int tj,int k,int l,int first,int lanes,
       const MixContext& context,double (&v)[Rows],double (&d)[Rows]) const;
   void configure_lookup(bool context,bool packed) {context_enabled_=context;packed_enabled_=packed;}
+  bool uses_direct_basis() const {return table_mode_==0;}
   bool uses_context() const {return context_enabled_&&table_mode_&&frozen_intervals_!=0;}
   bool uses_packed() const {return packed_active_;}
   // Host launch control: copies captured by already-launched kernels retain
