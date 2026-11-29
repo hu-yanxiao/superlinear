@@ -49,6 +49,11 @@ class Kernel {
   std::vector<double> mixer_;
   std::unique_ptr<MixRadial> mix_;
   bool mix_tanh_=false;
+  // A bounded prefix of the directed edges shares Y, dY and radial curves
+  // across gate/outer forward and reverse in a single MD force call.
+  std::vector<double> mix_edge_cache_;
+  std::size_t mix_cache_stride_=0;
+  bool mix_cache_enabled_=false;
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
   template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges();
   template<bool Reverse> void project_mix_tanh(int i,double *moments);

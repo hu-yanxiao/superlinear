@@ -134,7 +134,7 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
  std::vector<EdgeMetadata>().swap(edge_metadata_);
  radial_mode_=m;edge_metadata_requested_=enabled;
  radial_.configure(m,s,n);
- if(mix_){mix_->configure(m,s,n);step_radial_cache_enabled_=false;frozen_enabled_=false;return;}
+ if(mix_){mix_->configure(m,s,n);mix_cache_enabled_=adaptive_mode_ && step_radial_cache_enabled_;step_radial_cache_enabled_=false;frozen_enabled_=false;return;}
  if(m!=RadialTableMode::Direct){
   if(species_configured_)radial_.freeze(model_,active_species_);
   else radial_.freeze(model_);
@@ -275,19 +275,34 @@ void Kernel::mix_edges(){
   const double r=std::sqrt(e.d[0]*e.d[0]+e.d[1]*e.d[1]+e.d[2]*e.d[2]);
   if(r>=m.max_dist)continue;
   const int active=r<m.angular_max_dist?L:1;
-  harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
+  const auto ei=static_cast<std::size_t>(&e-edges_.data());
+  double *cache=mix_cache_stride_ && ei<mix_edge_cache_.size()/mix_cache_stride_
+      ? mix_edge_cache_.data()+ei*mix_cache_stride_ : nullptr;
+  if(cache && Gate && !Reverse){
+   harmonics<true>(e.d,active-1,y_scratch_,dy_scratch_);
+   std::copy_n(y_scratch_.data(),active*active,cache);
+   std::copy_n(dy_scratch_.data(),3*active*active,cache+H);
+  }else if(!cache)harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
+  const double *y=cache?cache:y_scratch_.data(),*dy=cache?cache+H:dy_scratch_.data();
+  double* curves=cache?cache+4*H:nullptr;
+  if(curves && !Gate)curves+=2*L*gate_rank_;
   if(!Gate && !AdaptiveMix)prepare_edge_coefficients<false>(e);
   auto* row=array.data()+e.i*M+begin;
   std::array<double,3> gradient{{0,0,0}};
   for(int shell=0;shell<(active==1?1:2);++shell){
    const int width=mix_->rows(Gate,shell);
-   mix_values_.resize(width);if(Reverse)mix_derivatives_.resize(width);
-   mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse,mix_values_.data(),mix_derivatives_.data());
+   double *values=curves,*slopes=curves?curves+width:nullptr;
+   if(!curves){
+    mix_values_.resize(width);if(Reverse)mix_derivatives_.resize(width);
+    values=mix_values_.data();slopes=mix_derivatives_.data();
+   }
+   if(!Reverse || !curves)mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse || curves,values,slopes);
+   if(curves)curves+=2*width;
    const int first=shell?1:0,last=shell?active:1;
    for(int l=first;l<last;++l) for(int a=0;a<rank;++a){
     double v=0,d=0;
     const int offset=rank*(H-(l+1)*(l+1))+(rank-1-a)*(2*l+1);
-    const double *message=y_scratch_.data()+l*l;
+    const double *message=y+l*l;
     double tensor_message[9];  // 2*lmax+1, with lmax <= 4 checked by the loader.
     if(tensor){
      for(int j=0;j<2*l+1;++j)
@@ -300,17 +315,17 @@ void Kernel::mix_edges(){
     if(AdaptiveMix){
      // Row zero is W contracted with the basis. Each subsequent row is a
      // response to one h lane, already summed over all input k.
-     v=mix_values_[base];
-     if(Reverse)d=mix_derivatives_[base];
+     v=values[base];
+     if(Reverse)d=slopes[base];
      const auto projection=static_cast<std::size_t>(e.j)*pw+adaptive_->mix_projection_start(l,a);
      for(int lane=1;lane<stride;++lane){
       const int idx=base+lane*rank;
       const auto source=projection+lane-1;
       const double signal=adaptive_projected_[source];
-      v+=signal*mix_values_[idx];
+      v+=signal*values[idx];
       if(Reverse){
-       d+=signal*mix_derivatives_[idx];
-       adaptive_projected_adj_[source]+=angular_seed*mix_values_[idx];
+       d+=signal*slopes[idx];
+       adaptive_projected_adj_[source]+=angular_seed*values[idx];
       }
      }
     }else{
@@ -321,16 +336,16 @@ void Kernel::mix_edges(){
        const int mu=k*L+l;
        const auto& c=edge_coeff_scratch_[mu];
        signal=c[0]*c[3];
-       if(Reverse)gate_adj_[e.j*F+mu]+=angular_seed*c[0]*c[2]*mix_values_[idx];
+       if(Reverse)gate_adj_[e.j*F+mu]+=angular_seed*c[0]*c[2]*values[idx];
       }
-      v+=signal*mix_values_[idx];
-      if(Reverse)d+=signal*mix_derivatives_[idx];
+      v+=signal*values[idx];
+      if(Reverse)d+=signal*slopes[idx];
      }
     }
     if(Reverse){
      for(int q=0;q<3;++q)gradient[q]+=angular_seed*d*e.d[q]/r;
      for(int j=0;j<2*l+1;++j)for(int q=0;q<3;++q)
-      gradient[q]+=row[offset+j]*v*dy_scratch_[3*(l*l+j)+q];
+      gradient[q]+=row[offset+j]*v*dy[3*(l*l+j)+q];
      if(tensor)for(int j=0;j<2*l+1;++j)
       adaptive_->mix_tensor(l,a,j,gate_.data()+e.j*feature_width_,row[offset+j]*v,gate_adj_.data()+e.j*feature_width_);
     }else for(int j=0;j<2*l+1;++j)row[offset+j]+=v*message[j];
@@ -426,6 +441,16 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || (adaptive_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
   throw std::runtime_error("SUS2 embedded: atom graph/communication layout exceeds int index capacity; use more MPI ranks");
  owned_=n;all_=all;types_=t;edges_=e;
+ if(mix_cache_enabled_){
+  const std::size_t L=model_.lmax+1;
+  mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
+  const auto count=std::min(e.size(),step_radial_budget_/sizeof(double)/mix_cache_stride_);
+  try{
+   const auto size=count*mix_cache_stride_;
+   if(size>mix_edge_cache_.capacity())std::vector<double>(size).swap(mix_edge_cache_);
+   else mix_edge_cache_.resize(size);
+  }catch(const std::bad_alloc&){std::vector<double>().swap(mix_edge_cache_);}
+ }else mix_cache_stride_=0;
  if(effect_source_cache_){
   effect_source_signal_.resize(std::size_t(all)*F);
   effect_source_ready_.assign(all,0);
@@ -601,7 +626,7 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
 double Kernel::memory_usage() const {
  const std::vector<double>* arrays[]={&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
  std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes;
- bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity());
+ bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity()+mix_edge_cache_.capacity());
  if(joint_)bytes+=joint_->memory_usage();
  bytes+=sizeof(EdgeMetadata)*edge_metadata_.capacity();
  bytes+=sizeof(double)*(step_fixed_radial_.capacity()+step_adaptive_radial_.capacity());
