@@ -2461,6 +2461,10 @@ void MTPR_trainer::random_sample(int prank, std::vector<Configuration>& training
 
 			std::cout << "Random sample of nonlinear coefficients" << std::endl;
 			p_mlmtpr->RandomizeNonlinearCoeffs(generator, 0.5, true, 0.20);
+			if (freeze_radial_shifts)
+				for (int i = 0; i < n_coeffe; ++i)
+					if (p_mlmtpr->IsRadialScalingShift(i))
+						x[i] = _x[i];
 		}
 #ifdef MLIP_MPI
 		MPI_Bcast(&x[0], p_mlmtpr->CoeffCount(), MPI_DOUBLE, 0, train_comm);

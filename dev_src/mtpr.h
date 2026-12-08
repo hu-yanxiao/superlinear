@@ -1348,10 +1348,11 @@ public:
 	bool IsUnusedOuterRadialCoeff(int coeff_index) const;
 	// Empty groups preserve historical all-active behavior. A nonempty allowlist
 	// is for complete adaptive models; coefficients outside it are never packed.
+	bool IsRadialScalingShift(int coeff_index) const;
 	void BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 	                            bool exclude_scal_coeffs = false,
 	                            const std::string& trainable_groups = "",
-	                     bool freeze_radial_shifts = false) const;
+	                            bool freeze_radial_shifts = false) const;
 	int ActiveCoeffCount(bool exclude_scal_coeffs = false,
 	                     const std::string& trainable_groups = "",
 	                     bool freeze_radial_shifts = false) const;

@@ -4085,6 +4085,18 @@ bool MLMTPR::IsUnusedOuterRadialCoeff(int coeff_index) const
 	return k >= outer_k_rank_;
 }
 
+bool MLMTPR::IsRadialScalingShift(int coeff_index) const
+{
+	// Each warp stores all ordered-pair slopes followed by their shifts.
+	int local = coeff_index - species_count;
+	if (local < 0 || local >= ScalingCoeffCount()) {
+		local = coeff_index - TwoLayerGateScalingCoeffOffset();
+		if (local < 0 || local >= TwoLayerGateScalingCoeffCount())
+			return false;
+	}
+	return (local / (species_count * species_count)) % 2 == 1;
+}
+
 void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
                                    bool exclude_scal_coeffs,
                                    const std::string& trainable_groups, bool freeze_radial_shifts) const
@@ -4148,16 +4160,8 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 			if (!selected)
 				continue;
 		}
-		// Each warp block stores all ordered-pair slopes followed by their shifts.
-		if (freeze_radial_shifts) {
-			int offset = -1;
-			if (coeff_index >= scal_begin && coeff_index < scal_end)
-				offset = coeff_index - scal_begin;
-			else if (coeff_index >= gate_scal_begin && coeff_index < gate_scal_end)
-				offset = coeff_index - gate_scal_begin;
-			if (offset >= 0 && (offset / (species_count * species_count)) % 2 == 1)
-				continue;
-		}
+		if (freeze_radial_shifts && IsRadialScalingShift(coeff_index))
+			continue;
 		if (exclude_scal_coeffs
 		    && ((coeff_index >= scal_begin && coeff_index < scal_end)
 		        || (coeff_index >= gate_scal_begin && coeff_index < gate_scal_end)))
