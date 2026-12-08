@@ -330,6 +330,7 @@ O>1 时保留独立 W；不要把静态 W 误认成配位响应 U。
 | `training.iterations` | `max-iter`；BFGS 迭代上限，不是 Adam epoch；默认 1000 |
 | `training.convergence_tolerance` | `optimizer-conv-tol`；非负收敛阈值，保持原生默认 |
 | `training.trainable_groups` | 仅完整 checkpoint 续训；`shift/readout/radial/adaptive_amplitude/adaptive_weight` |
+| `training.freeze_radial_shifts` | 默认 `false`。`true` 固定所有径向映射 `scal × (r − s)` 的中心 `s`，包括独立的内层映射。新训练固定初始化值，续训固定载入模型中的值。`scal` 仍按原有训练组选项优化。 |
 | `loss.profile` | 仅 `sus2-legacy`；不改变损失平均方式 |
 | `loss.energy_weight/force_weight/virial_weight` | `energy-weight/force-weight/stress-weight`；默认 1/0.01/0.001；不转换 virial/stress 单位或数据 |
 | `data.train/valid` | 训练 CFG / 可选验证 CFG；不读取或自动添加 test |

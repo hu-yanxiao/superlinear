@@ -76,6 +76,15 @@ int main() {
         Require(a.args.size() == 1 && a.args[0] == root + "/train with spaces.cfg", "relative input path");
         Require(a.opts.at("k-max") == "8" && a.opts.at("two-layer-gate-k-rank") == "4" && a.opts.at("outer-k-rank") == "4", "K/G/O mapping");
         Require(a.opts.at("max-iter") == "2000" && a.opts.at("stress-weight") == "5", "training mapping");
+        Require(!a.opts.count("freeze-radial-shifts"), "radial shifts train by default");
+        std::string frozen_training = training;
+        frozen_training.insert(frozen_training.find("  optimizer:"), "  freeze_radial_shifts: true\n");
+        const std::string frozen = Fixture(model + frozen_training, "freeze.yaml");
+        Require(Run({"train", frozen, "--check-config"}).opts.at("freeze-radial-shifts") == "true",
+                "YAML freezes radial shifts");
+        Require(Run({"train", config, "--training.freeze_radial_shifts=false", "--check-config"})
+                    .opts.at("freeze-radial-shifts") == "false", "explicitly train radial shifts");
+        Bad({"train", config, "--training.freeze_radial_shifts=invalid", "--check-config"}, "requires true or false");
         Require(a.opts.at("species-count") == "2", "element ordering count");
         Require(!a.opts.count("two-layer-gate-decoupled-scaling") && !a.opts.count("zbl-elements"), "presence flags must be absent");
         struct stat info; Require(stat((root + "/run").c_str(), &info) != 0, "check must create nothing");
@@ -179,8 +188,10 @@ int main() {
             "Effect mix-basis layout and warp mapping");
         Bad({"train", Fixture(legacy_model + training), "--model.radial.layout=mix-basis",
             "--model.radial.warp_sharing=L", "--check-config"}, "requires radial.warp_sharing K or LK");
-        Bad({"train", Fixture(model + training), "--model.radial.layout=mix-basis", "--check-config"},
-            "requires coordination-effect");
+        const auto frozen_adaptive = Run({"train", frozen, "--model.radial.layout=mix-basis",
+            "--model.radial.warp_sharing=LK", "--check-config"});
+        Require(frozen_adaptive.opts.at("effect-radial-layout") == "mix-basis" &&
+                frozen_adaptive.opts.at("freeze-radial-shifts") == "true", "Adaptive mix with fixed radial centers");
         Bad({"train", Fixture(static_model + training), "--model.readout.joint=true", "--check-config"}, "joint: false");
         Bad({"train", Fixture(static_model + training), "--interaction-coupling=diagonal", "--check-config"}, "conflicting");
         Bad({"train", Fixture(static_model + training), "--regularization.coordination_response_l2=0", "--check-config"}, "unavailable");

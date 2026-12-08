@@ -64,6 +64,7 @@ const Rule rules[] = {
     {"training.optimizer", "optimizer", "bfgs=bfgs"},
     {"training.convergence_tolerance", "optimizer-conv-tol", "nonnegative-real"},
     {"training.trainable_groups", "trainable-groups", "groups"},
+    {"training.freeze_radial_shifts", "freeze-radial-shifts", "bool"},
     {"loss.energy_weight", "energy-weight", "nonnegative-real"},
     {"loss.force_weight", "force-weight", "nonnegative-real"},
     {"loss.virial_weight", "stress-weight", "nonnegative-real"},
