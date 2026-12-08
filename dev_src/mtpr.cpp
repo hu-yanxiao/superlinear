@@ -4087,7 +4087,7 @@ bool MLMTPR::IsUnusedOuterRadialCoeff(int coeff_index) const
 
 void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
                                    bool exclude_scal_coeffs,
-                                   const std::string& trainable_groups) const
+                                   const std::string& trainable_groups, bool freeze_radial_shifts) const
 {
 	std::vector<std::pair<int, int>> selected_ranges;
 	if (!trainable_groups.empty()) {
@@ -4148,6 +4148,16 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 			if (!selected)
 				continue;
 		}
+		// Each warp block stores all ordered-pair slopes followed by their shifts.
+		if (freeze_radial_shifts) {
+			int offset = -1;
+			if (coeff_index >= scal_begin && coeff_index < scal_end)
+				offset = coeff_index - scal_begin;
+			else if (coeff_index >= gate_scal_begin && coeff_index < gate_scal_end)
+				offset = coeff_index - gate_scal_begin;
+			if (offset >= 0 && (offset / (species_count * species_count)) % 2 == 1)
+				continue;
+		}
 		if (exclude_scal_coeffs
 		    && ((coeff_index >= scal_begin && coeff_index < scal_end)
 		        || (coeff_index >= gate_scal_begin && coeff_index < gate_scal_end)))
@@ -4162,10 +4172,10 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 	}
 }
 
-int MLMTPR::ActiveCoeffCount(bool exclude_scal_coeffs, const std::string& trainable_groups) const
+int MLMTPR::ActiveCoeffCount(bool exclude_scal_coeffs, const std::string& trainable_groups, bool freeze_radial_shifts) const
 {
 	std::vector<int> active_coeff_indices;
-	BuildActiveCoeffIndices(active_coeff_indices, exclude_scal_coeffs, trainable_groups);
+	BuildActiveCoeffIndices(active_coeff_indices, exclude_scal_coeffs, trainable_groups, freeze_radial_shifts);
 	return static_cast<int>(active_coeff_indices.size());
 }
 

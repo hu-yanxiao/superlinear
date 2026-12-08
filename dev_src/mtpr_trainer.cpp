@@ -2663,7 +2663,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 	const int scal_coeff_begin = p_mlmtpr->species_count;
 	const int scal_coeff_end = p_mlmtpr->RadialCoeffOffset();
 	std::vector<int> active_coeff_indices;
-	p_mlmtpr->BuildActiveCoeffIndices(active_coeff_indices, freeze_scal_coeffs, trainable_groups);
+	p_mlmtpr->BuildActiveCoeffIndices(active_coeff_indices, freeze_scal_coeffs, trainable_groups, freeze_radial_shifts);
 	if (p_mlmtpr->TwoLayerResidualEnabled()
 	    && two_layer_residual_stage != kResidualStageFull) {
 		std::vector<int> stage_active_coeff_indices;

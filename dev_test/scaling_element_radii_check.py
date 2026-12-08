@@ -249,6 +249,42 @@ def main():
         assert vals(target.read_text(), "scal_coeffs") == vals(
             resumed.read_text(), "scal_coeffs"
         )
+    # Resume from learned offsets, then verify every ordered pair in each warp.
+    for mode in ("static", "effect", "adaptive"):
+        source = out / (mode + ("-K-complete.sus2" if mode == "adaptive" else "-random.sus2"))
+        fields = ["scal_coeffs"]
+        if mode != "static":
+            fields.append("two_layer_gate_scaling_coeffs")
+        parameter_counts = []
+        for freeze in (False, True):
+            label = mode + ("-freeze-shifts" if freeze else "-learn-shifts")
+            target = out / (label + ".sus2")
+            run(label, "train", source, cfg, "--max-iter=4", "--optimizer-conv-tol=0",
+                "--init-params=same", "--skip-preinit", "--no-do-lin",
+                "--trained-pot-name=" + str(target),
+                "--curr-pot-name=" + str(out / (label + "-current.sus2")),
+                *(["--freeze-radial-shifts"] if freeze else []))
+            log = (out / (label + ".log")).read_text()
+            parameter_counts.append(int(re.search(r"num_of_parameters: (\d+)", log)[1]))
+            for field in fields:
+                before = vals(source.read_text(), field)
+                after = vals(target.read_text(), field)
+                assert len(before) == len(after) == 24
+                changed = [a != b for a, b in zip(before, after)]
+                assert any(c for i, c in enumerate(changed) if i // 4 % 2 == 0), (label, field)
+                assert any(c for i, c in enumerate(changed) if i // 4 % 2) == (not freeze), (label, field)
+            if not freeze:
+                # Exercise restart with a non-radius shift while retaining the
+                # original fixture's measurable gate-slope gradients.
+                text = source.read_text()
+                for field in fields:
+                    coefficients = vals(text, field)
+                    coefficients[4] += 0.015
+                    text = re.sub(r"(?m)^" + field + r" = \{[^}]+\}",
+                                  field + " = {" + ", ".join(map(str, coefficients)) + "}", text)
+                source = out / (mode + "-offset-checkpoint.sus2")
+                source.write_text(text)
+        assert parameter_counts[0] - parameter_counts[1] == len(fields) * 12
     for index, malformed in enumerate(("", "{}", "H,,O", "{H,O]", "H,O,")):
         run(
             "bad-elements-" + str(index),

@@ -1350,9 +1350,11 @@ public:
 	// is for complete adaptive models; coefficients outside it are never packed.
 	void BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 	                            bool exclude_scal_coeffs = false,
-	                            const std::string& trainable_groups = "") const;
+	                            const std::string& trainable_groups = "",
+	                     bool freeze_radial_shifts = false) const;
 	int ActiveCoeffCount(bool exclude_scal_coeffs = false,
-	                     const std::string& trainable_groups = "") const;
+	                     const std::string& trainable_groups = "",
+	                     bool freeze_radial_shifts = false) const;
 	int ScalingSlopeOffset(int scaling_block, int type_central, int type_outer) const;
 	int ScalingShiftOffset(int scaling_block, int type_central, int type_outer) const;
 		double OrderedPairStrength(int type_central, int type_outer) const;

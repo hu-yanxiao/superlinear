@@ -697,6 +697,7 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
 			"                         do-lin is active. Default=50\n"
 			"    Untrained/incomplete initial models run one implicit rescale+TrainLinear\n"
 			"    warmup before BFGS even when --do-lin is not set.\n"
+			"    --freeze-radial-shifts: hold radial coordinate shifts s fixed during optimization.\n"
 			"    --fine-tune: require a complete trained model, freeze scal_coeffs, and\n"
 		"                 run one initial rescale+linear solve before BFGS.\n"
 		"    --do-samp: disable random sampling used in pre-training.\n"

@@ -1892,6 +1892,11 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	bool do_lin_rescale = false;
 	if (opts["do-lin-rescale"] != "")
 		do_lin_rescale = true;
+	const std::string freeze_shift_option = opts["freeze-radial-shifts"];
+	if (!freeze_shift_option.empty() && freeze_shift_option != "true" && freeze_shift_option != "false"
+	    && freeze_shift_option != "1" && freeze_shift_option != "0")
+		ERROR("--freeze-radial-shifts expects true or false");
+	const bool freeze_radial_shifts = freeze_shift_option == "true" || freeze_shift_option == "1";
 	bool fine_tune = false;
 	if (opts["fine-tune"] != "")
 		fine_tune = true;
@@ -2902,6 +2907,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	trainer.do_lin_step_limit = do_lin_step_limit;
 	trainer.do_lin_frequency = do_lin_frequency;
 	trainer.freeze_scal_coeffs = fine_tune;
+	trainer.freeze_radial_shifts = freeze_radial_shifts;
 	trainer.trainable_groups = trainable_groups;
 	trainer.std_scaling = weight_std;
         trainer.stdd_scaling = weight_stdd;
@@ -3284,7 +3290,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
                                 std::cout <<"validation structures: " << valid_cfg_total << std::endl;
                                 std::cout <<"validation atoms: " << valid_atom_total << std::endl;
                          }
-                         std::cout <<"num_of_parameters: " <<mtpr.ActiveCoeffCount(fine_tune, trainable_groups)  <<std::endl;
+                         std::cout <<"num_of_parameters: " <<mtpr.ActiveCoeffCount(fine_tune, trainable_groups, freeze_radial_shifts)  <<std::endl;
                          if (!trainable_groups.empty())
                              std::cout << "trainable_groups: " << trainable_groups << std::endl;
                          std::cout <<"num_of_stored_coefficients: " <<mtpr.regression_coeffs.size()  <<std::endl;
