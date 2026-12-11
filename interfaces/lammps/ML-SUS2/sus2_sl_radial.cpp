@@ -144,7 +144,7 @@ void Radial::freeze(const Model& m,const std::vector<int>& used_species) {
  std::map<std::vector<std::uint64_t>,std::size_t> unique;
  for(int gate=0;gate<2;++gate)for(int ti:species)for(int tj:species)for(int mu=0;mu<frozen_funcs_;++mu){
   const std::size_t pair=std::size_t(ti)*Csize+std::size_t(tj);
-  Frozen f;f.channel=mu/L;const int l=mu%L;f.cutoff=l?m.angular_max_dist:m.max_dist;
+  Frozen f;f.channel=mu/L;const int l=mu%L;f.cutoff=l?angular_cutoff_:basis_->max_dist;
   const int sb=sm=="K"?f.channel:(sm=="L"?l:(sm=="pair"?0:mu));
   const auto& sc=gate&&!gscale.empty()?gscale:scale;const std::size_t off=2*std::size_t(sb)*model_pairs+pair;
   f.slope=number(sc,off,1);f.shift=number(sc,off+model_pairs);
@@ -173,7 +173,7 @@ void Radial::pack_frozen(Frozen& f) {
   try{frozen_tiles_.emplace_back();}catch(const std::bad_alloc&){return;}
   tail=group;
  }
- Tile& tile=frozen_tiles_[group];tile.intervals=f.intervals;tile.cutoff=f.cutoff;const std::size_t old=tile.lanes,lanes=old+1,nodes=f.intervals+1;
+ Tile& tile=frozen_tiles_[group];const std::size_t old=tile.lanes,lanes=old+1,nodes=f.intervals+1;
  // Bound transient repacking to one small tile. Large grids retain scalar
  // ownership. No knot is duplicated persistently or reserved before admission.
  if(nodes>1024*1024/sizeof(double)/2/lanes)return;

@@ -51,8 +51,7 @@ class Radial {
     std::vector<double> coeff, knots;
   };
   struct Tile {
-    std::size_t lanes=0, intervals=0;
-    double cutoff=0;
+    std::size_t lanes=0;
     // [grid point][occupied lane][value, derivative], no padding lanes.
     std::vector<double> knots;
   };

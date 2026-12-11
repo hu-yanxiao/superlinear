@@ -44,24 +44,26 @@ void validate_index_capacity(const Model &m) {
   const int body_max=m.integer("two_layer_gate_body_order_max");
   require(body_max>=0 && body_max<=6 && (!gated || body_max>=2),"invalid gate body order");
   const auto outer=m.text("outer_radial_mode","legacy-plus-mixer");
-  if(outer=="adaptive-coefficients") {
+  const bool adaptive_mix=outer=="adaptive-mix-basis";
+  if(adaptive_mix || outer=="effect-mix-basis")
+    index_product("Effect inner mix matrix",{L,G,m.kmax,R});
+  if(adaptive_mix || outer=="adaptive-coefficients") {
     const bool shared=m.text("adaptive_radial_projection","full")=="shared-n";
     const int latent=shared?m.integer("adaptive_radial_shared_n_rank",1):1;
     require(O>0 && latent>0,"invalid adaptive rank");
     const int rows=index_product("Adaptive rows",{L,O,R});
     const bool shared_o=m.text("adaptive_radial_projection","full")=="shared-o";
-    const int projection=shared?index_product("Adaptive projection rows",{L,O,latent}):shared_o?index_product("Adaptive projection rows",{L,R}):rows;
+    const int projection=shared?index_product("Adaptive projection rows",{L,O,latent}):shared_o?rows/O:rows;
+    if(adaptive_mix) {
+      const int signals=shared?latent:R;
+      index_product("Adaptive mixed outer cache",{L,1LL+signals,O});
+    }
     index_product("Adaptive projection weights",{projection,Q});
-    index_product("Adaptive source amplitudes",{m.text("adaptive_radial_amplitude_mode","shared")=="species"?C:1,rows,latent});
+    index_product("Adaptive source amplitudes",{m.text("adaptive_radial_amplitude_mode","shared")=="species"?C:1,rows,adaptive_mix?m.kmax:1,latent});
     const int tensor_features=index_product("Adaptive tensor features",{G,(tl+1)*(tl+1)-1});
     const long long width=static_cast<long long>(Q)+tensor_features;
     require(width<=std::numeric_limits<int>::max(),"int index capacity exceeded in Adaptive signal width");
     index_product("Adaptive primitive signal Jacobian",{O,H,width});
-    if(shared_o) {
-      const long long compact_width=static_cast<long long>(projection)+tensor_features;
-      require(compact_width<=std::numeric_limits<int>::max(),"int index capacity exceeded in Adaptive compact signal width");
-      index_product("Adaptive compact primitive Jacobian",{O,H,compact_width});
-    }
     index_product("Adaptive tensor coefficients",{tl,O,G});
   }
   const long long stride=static_cast<long long>(R)+C;
@@ -86,15 +88,16 @@ void validate_index_capacity(const Model &m) {
   if(gated) {
     index_product("gate radial coefficients",{F,R});
     index_product("gate type coefficients",{C,F});
-    if(outer!="adaptive-coefficients") {
+    if(!adaptive_mix && outer!="adaptive-coefficients") {
       if(m.text("two_layer_gate_mode")=="mu-body-linear-combo")
         index_product("gate body mix weights",{F,body_max-1});
-      else index_product("gate scalar weights",{F,Q});
+      else if(outer!="effect-mix-basis" || !m.has("effect_gate_projection"))
+        index_product("gate scalar weights",{F,Q});
     }
   }
   if(m.text("two_layer_gate_radial_mixing","none")=="full") {
     index_product("radial mixer coefficients",{L,O,m.kmax,R});
-    index_product("radial mixer signal Jacobian",{O,H,F});
+    if(!adaptive_mix && outer!="effect-mix-basis") index_product("radial mixer signal Jacobian",{O,H,F});
   }
   if(m.boolean("joint_readout_enabled"))
     index_product("joint scalar readout",{heads,m.integer("joint_readout_scalar_count")});
@@ -238,13 +241,30 @@ void Model::load(const std::string &path) {
   scalar_mapping=integers("alpha_moment_mapping");
   if(boolean("two_layer_gate_enabled") && !has("two_layer_gate_scalar_count"))
     fields["two_layer_gate_scalar_count"]=std::to_string(numbers("two_layer_gate_scalar_indices").size());
-  if(text("adaptive_radial_projection")=="share-o") fields["adaptive_radial_projection"]="shared-o";
   validate();
+  if(text("outer_radial_mode")=="effect-mix-basis") {
+    if(!has("two_layer_gate_additive_coeffs")) {
+      const auto n=static_cast<size_t>(species_count)*radial_funcs;
+      fields["two_layer_gate_additive_coeffs"]=list_string(std::vector<double>(n,1.0/12.0));
+      fields["two_layer_gate_additive_coeff_count"]=std::to_string(n);
+    }
+    // The native loader broadcasts historical one-value-per-element gate rows.
+    for(const char* base:{"two_layer_gate_type","two_layer_gate_additive"}) {
+      const std::string key=std::string(base)+"_coeffs";
+      const auto values=numbers(key);
+      if(radial_funcs==1 || values.size()!=static_cast<size_t>(species_count)) continue;
+      std::vector<double> expanded;
+      expanded.reserve(static_cast<size_t>(species_count)*radial_funcs);
+      for(double value:values) expanded.insert(expanded.end(),radial_funcs,value);
+      fields[key]=list_string(expanded);
+      fields[std::string(base)+"_coeff_count"]=std::to_string(expanded.size());
+    }
+  }
 }
 void Model::validate() const {
   validate_index_capacity(*this);
   const auto ver=text("version");
-  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || ver=="1.9.0" || ver=="1.10.0","unsupported version "+ver);
+  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || ver=="1.12.0" || ver=="1.13.0","unsupported version "+ver);
   const std::set<std::string> adaptive_keys={"adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_shared_n_rank","adaptive_radial_activation","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights","adaptive_radial_amplitude_optimizer_scales","adaptive_radial_weight_optimizer_scales"};
   const std::set<std::string> tensor_keys={"tensor_message_lmax","tensor_message_coeff_count","tensor_message_coeffs","tensor_message_optimizer_scales"};
   const std::set<std::string> joint_keys={"joint_readout_enabled","joint_readout_l_max","joint_readout_body_order","joint_readout_body_l_max","joint_readout_alpha_moments_count","joint_readout_alpha_index_basic_count","joint_readout_alpha_index_basic","joint_readout_sh_product_count","joint_readout_sh_products","joint_readout_scalar_count","joint_readout_scalar_mapping","joint_readout_scalar_info_count","joint_readout_scalar_info","joint_readout_coeff_count","joint_readout_coeffs","joint_readout_optimizer_scales"};
@@ -254,12 +274,10 @@ void Model::validate() const {
     if(f.first.compare(0,14,"joint_readout_")==0) require(joint_keys.count(f.first),"unknown joint metadata "+f.first);
     if(ver=="1.8.0") require(!adaptive_keys.count(f.first) && !tensor_keys.count(f.first) && !joint_keys.count(f.first),"version 1.8.0 is reserved for Legacy scalar models");
   }
-  const bool adaptive_schema=ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ((ver=="1.9.0" || ver=="1.10.0") && text("outer_radial_mode")=="adaptive-coefficients");
-  if(adaptive_schema) {
+  if(ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.13.0") {
     for(const char *key:{"readout_mode","tensor_message_lmax","adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights"}) require(has(key),"missing required field "+std::string(key));
   }
-  require((ver=="1.10.0")== (text("adaptive_radial_projection")=="shared-o" && text("outer_radial_mode")=="adaptive-coefficients"),"shared-o requires version 1.10.0 and Adaptive mode");
-  if(ver=="1.7.0" || ((ver=="1.9.0" || ver=="1.10.0") && adaptive_schema)) for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required Adaptive field "+std::string(key));
+  if(ver=="1.7.0" || ver=="1.13.0") for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required v1.7 field "+std::string(key));
   require(text("potential_tag")=="SUS2-SH","requires a SUS2-SH spherical harmonic model");
   require(lmax>=0 && lmax<=4 && kmax>0 && integer("L")==lmax && static_cast<long long>(kmax)*(lmax+1)==radial_funcs,"inconsistent L/K dimensions");
   require(integer("sh_body_order")>=2 && integer("sh_body_order")<=6 && text("sh_parity")=="even","unsupported body order or parity");
@@ -281,23 +299,64 @@ void Model::validate() const {
   for(int i:integers("sh_body_l_max")) require(i>=0 && i<=lmax,"body angular limit out of range");
   require(!boolean("two_layer_residual_enabled") && integer("multi_layer_gate_layers",1)<=1 && !boolean("multi_layer_gate_enabled"),"old residual/multilayer models are unsupported");
   const auto outer=text("outer_radial_mode","legacy-plus-mixer");
-  require(outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
+  const bool adaptive_mix=outer=="adaptive-mix-basis";
+  const bool mix=adaptive_mix || outer=="effect-mix-basis";
+  require(adaptive_mix==(ver=="1.13.0"),"adaptive-mix-basis requires version 1.13.0 and vice versa");
+  require((outer=="effect-mix-basis")==(ver=="1.12.0"),"effect-mix-basis requires version 1.12.0 and vice versa");
+  require(mix || outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
+  require(!has("effect_gate_projection") || (!adaptive_mix && mix && text("effect_gate_projection")=="tanh-gate"),
+          "unsupported Effect gate projection");
+  require(mix || (!has("effect_inner_mix_coeffs") && !has("effect_inner_mix_coeff_count")),
+          "unexpected Effect inner mix coefficients");
   const auto radial_mode=text("two_layer_gate_radial_mode","base-radial");
   require(radial_mode=="shared-radial" || radial_mode=="base-radial" || radial_mode=="legacy","unknown two_layer_gate_radial_mode");
   // Native files omit the mixer section when inactive; an explicit section
   // only admits the current full/direct-k layout.
+  if(mix) {
+    const int G=integer("two_layer_gate_k_rank"), O=integer("outer_k_rank",1);
+    const int Q=integer("two_layer_gate_scalar_count");
+    require(sm=="K" || sm=="LK","Effect mix-basis requires K or LK scaling");
+    const std::string basis=text("radial_basis_type");
+    if(basis=="RBShapeev") require(radial_size<=12,"RBShapeev supports at most 12 basis functions");
+    if(basis=="RBChebyshev_ssss") require(radial_size>=4,"RBChebyshev_ssss requires two blocks of at least two functions");
+    if(basis=="RBChebyshev_sssss") require(radial_size>=6,"RBChebyshev_sssss requires three blocks of at least two functions");
+    if(basis=="RBChebyshev_sssw" || basis.find("RBJacobi_sss")==0)
+      require(kmax<=6,"radial basis supports at most six indexed channels");
+    const auto scale_mode=text("two_layer_gate_scaling_mode","shared-scaling");
+    if(scale_mode!="decoupled") require(numbers("two_layer_gate_scaling_coeffs").empty(),"independent gate warps require decoupled scaling");
+    for(const char* key:{"two_layer_gate_type_coeffs","two_layer_gate_additive_coeffs"}) {
+      const auto n=numbers(key).size();
+      require(!has(key) || n==static_cast<size_t>(species_count) ||
+              n==static_cast<size_t>(species_count)*radial_funcs,
+              std::string("expected element or element/channel coefficients in ")+key);
+    }
+    require(boolean("two_layer_gate_enabled") && boolean("outer_k_rank1_enabled") && G>0 && O>0 && Q>0,
+            "Effect mix-basis requires ranked gate and outer primitives");
+    require(text("two_layer_gate_mode")=="mu-scalar-full" && text("two_layer_gate_scale_mode")=="additive-node" &&
+            radial_mode=="shared-radial" && text("two_layer_gate_site_mode","neighbor")=="neighbor" &&
+            !boolean("two_layer_gate_edge_l1_enabled") && (adaptive_mix || !boolean("two_layer_gate_readout_enabled")),
+            "incompatible Effect mix-basis gate");
+    require(!has("two_layer_gate_radial_coeffs") && !has("two_layer_gate_radial_coeff_count") &&
+            numbers("outer_k_rank1_weights").empty() && numbers("two_layer_gate_k_rank_weights").empty(),
+            "factorized radial weights in Effect mix-basis model");
+    require(text("two_layer_gate_radial_mixing")=="full","missing Effect outer mix matrix");
+    const int inner=index_product("Effect inner mix matrix",{lmax+1,G,kmax,radial_size});
+    require(integer("effect_inner_mix_coeff_count",-1)==inner,"wrong Effect inner mix coefficient count");
+    count("effect_inner_mix_coeffs",inner);
+    count("two_layer_gate_radial_mixing_coeffs",index_product("Effect outer mix matrix",{lmax+1,O,kmax,radial_size}));
+    const int weights=adaptive_mix ? 0 : has("effect_gate_projection")
+        ? index_product("Effect tanh projection",{kmax,static_cast<long long>(Q)+radial_funcs})
+        : index_product("Effect linear projection",{Q,radial_funcs});
+    count("two_layer_gate_weights",weights);
+  }
   if(has("two_layer_gate_radial_mixing")) {
     require(text("two_layer_gate_radial_mixing")=="full","unknown two_layer_gate_radial_mixing");
     require(text("two_layer_gate_radial_mixing_layout")=="direct-k","unsupported two_layer_gate_radial_mixing_layout");
   }
-  const auto channel=text("outer_channel_mode","cross-channel"); require(channel=="cross-channel" || channel=="same-channel" || channel=="grouped-cross","invalid outer_channel_mode");
-  if(channel=="grouped-cross") {
-    require((ver=="1.9.0" || ver=="1.10.0") && boolean("outer_k_rank1_enabled"),"grouped-cross requires version 1.9.0/1.10.0 and ranked outer primitives");
-    const int width=integer("outer_channel_block_size"), rank=integer("outer_k_rank",1);
-    require(width>0 && rank>0 && rank%width==0,"outer_channel_block_size must be positive and divide outer_k_rank");
-  } else {
-    require(!has("outer_channel_block_size"),"outer_channel_block_size requires grouped-cross");
-    require(ver!="1.9.0","version 1.9.0 requires grouped-cross");
+  const auto channel=text("outer_channel_mode","cross-channel"); require(channel=="cross-channel" || channel=="same-channel" || (mix && channel=="grouped-cross"),"invalid outer_channel_mode");
+  if(channel=="grouped-cross"){
+    const int group=integer("outer_channel_block_size");
+    require(group>0 && integer("outer_k_rank",1)%group==0,"invalid outer channel block size");
   }
   const auto readout=text("readout_mode","shared"); require(readout=="shared" || readout=="species","invalid readout_mode");
   count("moment_coeffs",static_cast<size_t>(scalar_count)*(readout=="species" ? species_count : 1));
@@ -308,7 +367,7 @@ void Model::validate() const {
   }
   if(boolean("outer_k_rank1_enabled")) {
     const int ro=integer("outer_k_rank",1), begin=integer("outer_k_rank1_basic_begin"), n=integer("outer_k_rank1_basic_count"), p=integer("outer_k_rank1_product_begin");
-    require(ro>0 && (outer!="legacy-plus-mixer" || channel=="grouped-cross" || ro<=kmax),"invalid outer rank");
+    require(ro>0 && (outer!="legacy-plus-mixer" || ro<=kmax),"invalid outer rank");
     require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
     const size_t nw=numbers("outer_k_rank1_weights").size();
     require(nw==0 || nw==static_cast<size_t>(lmax+1)*ro*kmax,"invalid outer contraction weights");
@@ -329,8 +388,8 @@ void Model::validate() const {
   }
   if(integer("two_layer_gate_k_rank")>0) {
     const int rg=integer("two_layer_gate_k_rank"), begin=integer("two_layer_gate_k_rank_basic_begin"), n=integer("two_layer_gate_k_rank_basic_count"), p=integer("two_layer_gate_k_rank_product_begin"), end=integer("two_layer_gate_k_rank_product_end");
-    require(rg<=kmax && n==static_cast<long long>(rg)*(lmax+1)*(lmax+1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && end>=p && end<=static_cast<int>(products.size()),"invalid gate rank graph segment");
-    count("two_layer_gate_k_rank_weights",static_cast<size_t>(lmax+1)*rg*kmax);
+    require((mix || rg<=kmax) && n==static_cast<long long>(rg)*(lmax+1)*(lmax+1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && end>=p && end<=static_cast<int>(products.size()),"invalid gate rank graph segment");
+    count("two_layer_gate_k_rank_weights",mix ? 0 : static_cast<size_t>(lmax+1)*rg*kmax);
   }
   // Validate every persisted count/list pair, including optional inference blocks.
   const char *pairs[][2]={{"outer_k_rank1_weight_count","outer_k_rank1_weights"},{"two_layer_gate_k_rank_weight_count","two_layer_gate_k_rank_weights"},{"two_layer_gate_radial_coeff_count","two_layer_gate_radial_coeffs"},{"two_layer_gate_type_coeff_count","two_layer_gate_type_coeffs"},{"two_layer_gate_weight_count","two_layer_gate_weights"},{"two_layer_gate_additive_coeff_count","two_layer_gate_additive_coeffs"},{"two_layer_gate_body_mix_weight_count","two_layer_gate_body_mix_weights"},{"two_layer_gate_scaling_coeff_count","two_layer_gate_scaling_coeffs"},{"two_layer_gate_radial_mixing_coeff_count","two_layer_gate_radial_mixing_coeffs"},{"two_layer_gate_readout_coeff_count","two_layer_gate_readout_coeffs"},{"adaptive_radial_amplitude_count","adaptive_radial_amplitudes"},{"adaptive_radial_weight_count","adaptive_radial_weights"},{"tensor_message_coeff_count","tensor_message_coeffs"},{"joint_readout_coeff_count","joint_readout_coeffs"}};
@@ -345,26 +404,25 @@ void Model::validate() const {
     require(site=="neighbor" && (prune=="q-total" || prune=="same-k"),"unsupported gate site/pruning mode");
     const auto gs=text("two_layer_gate_scaling_mode","shared-scaling"); require(gs=="shared-scaling" || gs=="legacy" || gs=="decoupled","invalid gate scaling mode");
     if(gs=="decoupled") count("two_layer_gate_scaling_coeffs",numbers("scal_coeffs").size());
-    if(radial_mode=="shared-radial") count("two_layer_gate_radial_coeffs",static_cast<size_t>(radial_funcs)*radial_size);
+    if(radial_mode=="shared-radial" && !mix) count("two_layer_gate_radial_coeffs",static_cast<size_t>(radial_funcs)*radial_size);
     else if(has("two_layer_gate_radial_mode")) count("two_layer_gate_radial_coeffs",0);
   }
-  if(outer=="adaptive-coefficients") {
+  if(adaptive_mix || outer=="adaptive-coefficients") {
     require(boolean("two_layer_gate_enabled") && boolean("outer_k_rank1_enabled"),"adaptive model requires gate and outer rank");
     const std::string proj=text("adaptive_radial_projection","full"), amp=text("adaptive_radial_amplitude_mode","shared"), act=text("adaptive_radial_activation","none");
-    require(proj=="full" || proj=="shared-n" || proj=="shared-o","invalid adaptive projection"); require(amp=="shared" || amp=="species","invalid adaptive amplitude mode"); require(act=="none" || act=="tanh","invalid adaptive activation");
+    require(proj=="full" || proj=="shared-n" || (adaptive_mix && proj=="shared-o"),"invalid adaptive projection"); require(amp=="shared" || amp=="species","invalid adaptive amplitude mode"); require(act=="none" || act=="tanh","invalid adaptive activation");
     const int rank=integer("adaptive_radial_shared_n_rank",1), ro=integer("outer_k_rank",1);
-    if(channel=="grouped-cross") require(ro<=kmax,"Adaptive grouped outer rank exceeds the raw radial channel layout");
-    require(rank>0 && (proj=="shared-n" || rank==1) && ro>0,"invalid adaptive rank");
+    require(rank>0 && rank<=radial_size && (proj=="shared-n" || rank==1) && ro>0,"invalid adaptive rank");
     const size_t rows=static_cast<size_t>(lmax+1)*ro*radial_size, latent=proj=="shared-n" ? rank : 1;
-    count("adaptive_radial_amplitudes",rows*latent*(amp=="species" ? species_count : 1));
+    count("adaptive_radial_amplitudes",rows*(adaptive_mix?kmax:1)*latent*(amp=="species" ? species_count : 1));
     count("adaptive_radial_weights",(proj=="shared-n" ? rows/radial_size*rank : proj=="shared-o" ? rows/ro : rows)*integer("two_layer_gate_scalar_count"));
     if(has("adaptive_radial_amplitude_optimizer_scales")) count("adaptive_radial_amplitude_optimizer_scales",numbers("adaptive_radial_amplitudes").size());
     if(has("adaptive_radial_weight_optimizer_scales")) count("adaptive_radial_weight_optimizer_scales",integer("two_layer_gate_scalar_count"));
   }
   const int tl=integer("tensor_message_lmax"); require(tl>=0 && tl<=2 && tl<=lmax,"invalid tensor message lmax");
-  if(tl) { require(outer=="adaptive-coefficients","tensor requires adaptive coefficients"); count("tensor_message_coeffs",static_cast<size_t>(tl)*integer("outer_k_rank",1)*integer("two_layer_gate_k_rank")); }
+  if(tl) { require(adaptive_mix || outer=="adaptive-coefficients","tensor requires adaptive coefficients"); count("tensor_message_coeffs",static_cast<size_t>(tl)*integer("outer_k_rank",1)*integer("two_layer_gate_k_rank")); }
   if(boolean("joint_readout_enabled")) {
-    require(outer=="adaptive-coefficients","joint readout requires adaptive coefficients");
+    require(adaptive_mix || outer=="adaptive-coefficients","joint readout requires adaptive coefficients");
     const int jm=integer("joint_readout_alpha_moments_count"), jb=integer("joint_readout_alpha_index_basic_count"), jq=integer("joint_readout_scalar_count");
     require(jm>=jb && jb>=0 && jq>=0,"invalid joint graph dimensions");
     const auto b=rows("joint_readout_alpha_index_basic",3), p=rows("joint_readout_sh_products",4);
@@ -380,8 +438,23 @@ void Model::validate() const {
     for(int n:z) require(n>0 && n<=94,"invalid ZBL atomic number");
     require(real("zbl_inner")>=0 && real("zbl_outer")>real("zbl_inner") && real("zbl_typewise_cutoff_factor",.7)>0,"invalid ZBL cutoff");
   }
+  // The initialization provenance is a list of chemical symbols, not coefficients.
+  if(has("scaling_elements")) {
+    const auto list=text("scaling_elements");
+    require(list.size()>2 && list.front()=='{' && list.back()=='}',"invalid scaling_elements list");
+    std::istringstream stream(list.substr(1,list.size()-2));
+    std::set<std::string> seen;
+    std::string token;
+    while(std::getline(stream,token,',')) {
+      token=trim(token);
+      require(!token.empty() && token.size()<=2 && token[0]>='A' && token[0]<='Z' &&
+              (token.size()==1 || (token[1]>='a' && token[1]<='z')) && seen.insert(token).second,
+              "invalid or duplicate scaling element");
+    }
+    require(seen.size()==static_cast<size_t>(species_count),"scaling_elements size differs from species_count");
+  }
   // Parse all numeric lists once for finite-value and syntax validation.
-  for(const auto &f:fields) if(!f.second.empty() && f.second[0]=='{') {
+  for(const auto &f:fields) if(f.first!="scaling_elements" && !f.second.empty() && f.second[0]=='{') {
     const auto v=numbers(f.first);
     if(f.first.find("optimizer_scales")!=std::string::npos) for(double x:v) require(x>0,"nonpositive optimizer scale "+f.first);
   }

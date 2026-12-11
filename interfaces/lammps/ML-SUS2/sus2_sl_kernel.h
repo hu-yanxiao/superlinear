@@ -2,6 +2,7 @@
 #define LMP_SUS2_SL_KERNEL_H
 #include "sus2_sl_model.h"
 #include "sus2_sl_radial.h"
+#include "sus2_sl_mix_radial.h"
 #include "sus2_sl_joint.h"
 #include "sus2_sl_adaptive.h"
 #include "sus2_sl_zbl.h"
@@ -24,9 +25,8 @@ class Kernel {
   int species_count() const { return model_.species_count; }
   const Model& model() const { return model_; }
   int communication_width() const;
-  int grouped_graph_groups() const { return grouped_groups_; }
   double cutoff() const { return model_.cutoff(); }
-  RadialTableStats radial_stats() const { return radial_.stats(); }
+  RadialTableStats radial_stats() const { return mix_ ? mix_->stats() : radial_.stats(); }
   double memory_usage() const;
   void configure_profile(bool enabled) { profile_enabled_=enabled; outer_profile_.fill(0); }
   // Per-call seconds: forward+contract, mixer/Adaptive forward, readout+graph
@@ -47,19 +47,33 @@ class Kernel {
   std::vector<double> weights_,linear_,mult_,gate_type_,gate_add_,gate_radial_;
   std::vector<double> scal_,gate_scal_,gate_rank_weights_,outer_rank_weights_,species_,bias_,body_mix_;
   std::vector<double> mixer_;
+  std::unique_ptr<MixRadial> mix_;
+  bool mix_tanh_=false;
+  // A bounded prefix of the directed edges shares Y, dY and radial curves
+  // across gate/outer forward and reverse in a single MD force call.
+  std::vector<double> mix_edge_cache_;
+  std::size_t mix_cache_stride_=0;
+  bool mix_cache_enabled_=false;
+  std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
+  template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges();
+  template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;
   bool zbl_=false;
   std::vector<SUS2SLZBLPairConstants> zbl_constants_;
   std::vector<double> zbl_inner_,zbl_outer_;
   std::unique_ptr<JointReadout> joint_;
   std::unique_ptr<Adaptive> adaptive_;
-  std::vector<double> local_gate_adj_,extra_energy_,adaptive_compact_adj_;
+  std::vector<double> local_gate_adj_,extra_energy_;
   Result partial_;
   std::vector<int> gate_nodes_,body_;
   int gate_rank_=0,outer_rank_=0,gate_begin_=0,outer_begin_=0,outer_product_=0;
   bool gated_=false;
   bool pure_=false,mixing_=false;
   bool adaptive_mode_=false;
+  // Scratch capacities survive timesteps; contents are rebuilt after ghost forward.
+  bool adaptive_projected_comm_=false;
+  std::vector<double> adaptive_projected_,adaptive_projected_adj_;
+  std::vector<unsigned char> adaptive_active_;
   int feature_width_=0;
   std::vector<int> feature_nodes_;
   int scaling_mode_=3,gate_product_begin_=0,gate_product_end_=0,body_count_=0;
@@ -67,17 +81,15 @@ class Kernel {
   std::vector<double> y_scratch_,dy_scratch_,rb_scratch_,dr_scratch_,rv_scratch_,rd_scratch_;
   std::vector<double> v_scratch_,d_scratch_,s_scratch_,gate_moment_adj_;
   std::vector<std::array<double,4>> edge_coeff_scratch_;
+  bool effect_source_cache_=false,effect_forward_stream_=false;
+  // Immutable type rows plus current-step source modulation. Ghost gates must
+  // be received before source rows are populated in outer().
+  std::vector<double> effect_outer_type_,effect_gate_type_,effect_gate_add_,effect_source_signal_;
+  std::vector<unsigned char> effect_source_ready_;
   std::vector<int> basic_mu_,basic_sh_,basic_all_,basic_l0_,basic_none_;
   const std::vector<int>* active_basic_=nullptr;
   struct Contraction { int src,dst; double coefficient; };
   std::vector<Contraction> gate_contraction_,outer_contraction_;
-  // One block's topology, with groups contiguous in a reusable scratch tile.
-  // No inter-block reduction is reordered; each block follows its native rows.
-  int grouped_groups_=0;
-  std::vector<Product> grouped_products_;
-  std::vector<int> grouped_nodes_;
-  mutable std::vector<double> grouped_values_,grouped_adj_;
-  void prepare_grouped_graph();
   // Geometry/interpolation metadata only. Rebuilt for the current directed
   // edge list on every begin(); no atom identity or periodic image survives.
   struct EdgeMetadata { double distance=0; int pair=0; RadialInterpolation interpolation; };
@@ -88,6 +100,12 @@ class Kernel {
   std::vector<int> active_species_;
   RadialTableMode radial_mode_=RadialTableMode::Direct;
   bool reverse_stream_=true;
+  // These values belong to one force evaluation. begin() invalidates all slots.
+  bool step_radial_cache_enabled_=false,step_radial_cache_auto_=true;
+  std::size_t step_radial_budget_=0;
+  std::vector<double> step_fixed_radial_,step_adaptive_radial_;
+  std::vector<unsigned char> step_fixed_ready_;
+  int step_adaptive_width_=0;
   bool profile_enabled_=false;
   std::array<double,5> outer_profile_{};
   EdgeMetadata* edge_metadata(const Edge&);
@@ -99,6 +117,7 @@ class Kernel {
   template<bool Frozen> void outer_impl();
   template<bool Frozen> const Result& finish_impl();
   template<bool Gate> void prepare_edge_coefficients(const Edge&);
+  template<bool Frozen,bool Gate,bool Stream> void forward_moments(std::vector<double>&);
   template<bool Frozen,bool Stream,bool Gate>
   void coordinate_reverse(const std::vector<double>&,Result&);
   void contract(double*,bool,bool reverse=false) const;

@@ -82,6 +82,40 @@ This is a separate superlinear entry: the historical
 GPUMD executables are not replaced by this workflow. Interface/docs synchronization
 does not imply updating unrelated training sources in an older server checkout.
 
+## Exact CPU caches
+
+The CPU engine caches edge radial values and derivatives within one force
+evaluation for gated models and direct radial evaluation. Static frozen tables
+already hold contracted radial values, so their extra edge cache is disabled
+by default. The cache is invalidated at every `begin()`, including `run 0`,
+neighbor rebuilds and atom migration. Its default storage budget is 128 MiB
+per MPI rank; uncached edges use the ordinary evaluation path. Set
+`SUS2_SL_STEP_RADIAL_CACHE_MB=0` or `SUS2_SL_STEP_RADIAL_CACHE=0` to disable it.
+`SUS2_SL_STEP_RADIAL_CACHE=1` explicitly enables it even for Static tables.
+
+For Adaptive full, linear, scalar projections, the source owner computes
+`U s` once, forwards the projected values, and applies `U^T` after reverse
+adjoint communication. Effective source radial coefficients reuse that same
+buffer. These paths are enabled by default where applicable. Shared-n, tanh,
+tensor and incompatible mixing modes retain the existing communication path.
+`SUS2_SL_ADAPTIVE_PROJECTED_COMM=0` and
+`SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE=0` independently disable the two Adaptive
+optimizations for comparison. The model, cutoff and precision are unchanged;
+MPI adjoint regrouping can change the last floating-point bits.
+
+Effect additionally packs immutable element factors and caches the current
+source modulation after ghost gates arrive. Its forward moment passes consume
+`radial * harmonic` directly, retaining the basic-term order and multiplication
+parentheses. The reverse accumulation and MPI payload are unchanged. These
+paths apply only to gated, non-Adaptive, non-pure-matrix models. For independent
+comparisons set `SUS2_SL_EFFECT_SOURCE_CACHE=0` or
+`SUS2_SL_EFFECT_FORWARD_STREAM=0`; both default to enabled for eligible models.
+
+`tests/embedded_cache_check.py` compares the default, disabled and zero-budget
+routes with an independently built reference engine using the bundled native/PT
+fixtures. Actual MPI and application throughput must also be qualified before
+publication. Performance depends on model shape and the owned/ghost ratio.
+
 ## Static carbon example
 
 For a native-exported one-species carbon Static model named `model.sus2`
@@ -169,6 +203,14 @@ run 1000                          # 0.5 ps; a short check, not equilibration
 
 ## Direct and table evaluation
 
+The CPU pair style reads both cutoffs from the model. For Chebyshev SSS and
+log1p Laguerre models with a shorter `angular_max_dist`, the inner and outer
+moments use `max_dist` for `l=0` and `angular_max_dist` for `l>=1`. The
+two shells share the underlying radial basis and apply their respective smooth
+envelopes. Both direct and tabulated evaluation use these cutoffs for energy,
+force and virial. Omitting `angular_max_dist` selects the single-cutoff model.
+Effect mix-basis also supports distinct cutoffs in the Kokkos pair style.
+
 `radial_mode` accepts `direct`, `table`, or `auto`; the default is `direct`.
 For an explicit analytical reference use:
 
@@ -176,6 +218,36 @@ For an explicit analytical reference use:
 pair_style sus2/embedded model.sus2 radial_mode direct
 pair_coeff * *
 ```
+
+For an Effect `effect-mix-basis` checkpoint (native version 1.12.0), both
+linear and tanh gates use the model's K or LK warps. For each ordered element
+pair and angular shell, the inner table stores the sum over radial basis and
+input channels, including the fixed element coefficients. The outer table
+stores one contracted curve per input channel and outer rank. Each MD step
+multiplies these curves by the current source atom's gate after ghost exchange.
+The position derivative and the derivative through the source gate both
+contribute to the forces and virial. Below `min_dist`, the engine evaluates
+the analytical curves. The table budget applies to all inner and outer shells.
+The bundled two-species fixtures cover a K/tanh model and a decoupled LK/linear
+model. Run `tests/mix_basis_check.py --native /path/to/mlp-sus2 --embedded /path/to/embedded_efs`
+to check their energy, forces and virial with one and two simulated domains.
+
+Adaptive mix-basis checkpoints (version 1.13.0) work with the same pair
+style and radial options. The inner table stores one curve per output
+channel at each angular order. The outer table stores one base curve and one
+response curve per independent gate component for each ordered species pair,
+angular order and output channel. A full gate has one component per basis
+index; `shared-o` reuses these components across output channels. A
+`shared-n` gate uses its configured latent width. Contracting the input
+channels into these curves leaves the source environment and its force
+derivative dynamic at every MD step.
+
+For scalar Adaptive mix, the CPU pair style exchanges the shorter of the
+raw feature vector and the projected gate by default. Set
+`SUS2_SL_ADAPTIVE_PROJECTED_COMM=0` to exchange raw features, or `1`
+to exchange projected features. Tensor messages use raw features. The
+owner accumulates the contributions from its ghost copies before applying
+the remaining source derivatives.
 
 Tables use cubic Hermite values and the derivative of the **same interpolant**.
 Fixed inner/outer radial coefficient contractions are tabulated together with
@@ -209,16 +281,6 @@ and all-rank table counters; leave it at its default zero for fair speed tests.
 
 - Native-exported Static, Legacy/Effect, Pure-W and Adaptive models, including
   supported inner/outer cross or diagonal graphs and species energy readout.
-  Version 1.9 `outer_channel_mode = grouped-cross` additionally admits equal
-  outer-channel blocks (`outer_channel_block_size` must divide O). The model
-  selects this automatically; LAMMPS input lines do not need another option.
-  Blocks retain independent readout weights and the full K-to-O projection.
-  The embedded CPU graph executor reuses one block topology across contiguous
-  block lanes, for both forward and force reverse passes. Direct and table
-  radial modes use the same grouped graph. `SUS2_SL_GROUPED_GRAPH=0` selects
-  the expanded graph for diagnostics; it does not change the model. Widths
-  are not limited to powers of two. Adaptive retains its existing O<=K radial
-  layout constraint. The constant and elemental scale are applied once.
   Persisted native legality rules still apply, especially for Pure-W.
 - `L`, `K`, `LK`, `pair` radial-coordinate sharing; supported separate inner
   coefficients/warps, Adaptive projections, joint/tensor paths and ZBL.
