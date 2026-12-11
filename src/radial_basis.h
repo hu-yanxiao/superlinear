@@ -171,6 +171,21 @@ public:
         void RB_CalcRDerOnly(double r,double scal=0.1, double s=0.1,int k=0) override;
 };
 
+class RadialBasis_Chebyshev_sss_asym : public AnyRadialBasis
+{
+public:
+    using AnyRadialBasis::AnyRadialBasis;
+    void SetChannelCount(int count);
+    int ChannelCount() const { return static_cast<int>(eta_by_channel_.size()); }
+    void RB_CalcValsOnly(double r, double scal, double s, int k) override;
+    void RB_CalcRDerOnly(double r, double scal, double s, int k) override;
+    std::string GetRBTypeString() override { return "RBChebyshev_sss_asym"; }
+    void RB_Calc(double r, double scal, double s, int k) override;
+private:
+    std::vector<double> eta_by_channel_{0.0};
+    template<int Mode> void Evaluate(double r, double scal, double s, int k);
+};
+
 class RadialBasis_Chebyshev_sss_rational : public AnyRadialBasis
 {
 public:

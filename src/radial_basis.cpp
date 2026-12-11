@@ -1400,6 +1400,120 @@ rb_vals[1] = scaling * (ksi * cutoff_f);
 
 
 
+static void ChebyshevWarpDerivatives(AnyRadialBasis& basis, double r, double scal, double s,
+                                     double ksi, double der, double dder)
+{
+    const int rb_size = basis.rb_size;
+    const double scaling = basis.scaling;
+    auto& rb_vals = basis.rb_vals;
+    auto& rb_ders = basis.rb_ders;
+double mult = der*scal/2;
+double mult_s_r=-dder*scal*scal/4;
+double mult_scal_r = der/2+dder*(r-s)*scal/4;
+double mult_scal = der *(r-s)/2;
+double mult_s=-mult;
+double cutoff_f = 0.0;
+double cutoff_der = 0.0;
+basis.CalcRadialCutoff(r, cutoff_f, cutoff_der);
+
+if (rb_size == 0) return;
+rb_vals[0] = scaling * cutoff_f;
+rb_ders[0] = cutoff_der*scaling;
+rb_ders[0 + rb_size * 1] = 0;
+rb_ders[0 + rb_size * 2] = 0;
+rb_ders[0 + rb_size * 3] = 0;
+rb_ders[0 + rb_size * 4] = 0;
+if (rb_size == 1) return;
+rb_vals[1] = scaling * (ksi * cutoff_f);
+rb_ders[1] = scaling * (mult * cutoff_f + ksi * cutoff_der);
+rb_ders[1 + rb_size * 1] = scaling * mult_scal * cutoff_f;
+rb_ders[1 + rb_size * 2] = scaling * (mult_scal_r * cutoff_f + mult_scal * cutoff_der);
+rb_ders[1 + rb_size * 3] = scaling * mult_s * cutoff_f;
+rb_ders[1 + rb_size * 4] = scaling * (mult_s_r * cutoff_f + mult_s * cutoff_der);
+
+         for (int i = 2; i < rb_size; i++) {
+                rb_vals[i] = 2 * ksi*rb_vals[i - 1] - rb_vals[i - 2];
+                rb_ders[i] = 2 * (mult * rb_vals[i - 1] + ksi * rb_ders[i - 1]) - rb_ders[i - 2];
+				rb_ders[i + rb_size] = 2 * (mult_scal * rb_vals[i - 1] + ksi * rb_ders[i - 1+ rb_size]) - rb_ders[i - 2+ rb_size];
+				rb_ders[i + 2 * rb_size] = 2 * (mult_scal_r * rb_vals[i - 1] + mult * rb_ders[i - 1 + rb_size] + ksi * rb_ders[i - 1 + rb_size * 2] + mult_scal * rb_ders[i - 1]) - rb_ders[i - 2 + rb_size * 2];
+				rb_ders[i + 3 * rb_size] = 2 * (mult_s * rb_vals[i - 1] + ksi * rb_ders[i + 3 * rb_size-1])- rb_ders[i + 3 * rb_size-2];
+				rb_ders[i + 4 * rb_size] = 2 * (mult_s_r * rb_vals[i - 1] +mult* rb_ders[i + 3 * rb_size - 1] +ksi * rb_ders[i + 4 * rb_size - 1] + mult_s* rb_ders[i - 1]) - rb_ders[i + 4 * rb_size - 2];
+        }
+
+}
+
+void RadialBasis_Chebyshev_sss_asym::SetChannelCount(int count)
+{
+    if (count < 1) ERROR("Asymmetric warp requires positive channel count");
+    if (count == ChannelCount()) return;
+    eta_by_channel_.resize(count);
+    for (int k = 0; k < count; ++k)
+        eta_by_channel_[k] = count == 1 ? 0.0 : -0.75 + 1.5*k/(count-1);
+    SetRadialCutoff(radial_cutoff_type, radial_cutoff_p); // invalidate cached raw jet
+}
+
+template<int Mode>
+void RadialBasis_Chebyshev_sss_asym::Evaluate(double r, double scal, double s, int k)
+{
+    if (k < 0 || k >= ChannelCount()) ERROR("Asymmetric warp channel out of range");
+    const double eta = eta_by_channel_[k];
+    const double z = scal*(r-s)/2;
+    double u = z, slope = 1.0, curvature = 0.0;
+    if (eta != 0.0) {
+        const double abs_z = std::abs(z);
+        double logcosh;
+        if (abs_z < 0.5) {
+            const double half_sinh = std::sinh(z/2);
+            logcosh = std::log1p(2*half_sinh*half_sinh);
+        } else {
+            logcosh = abs_z + std::log1p(std::exp(-2*abs_z)) - std::log(2.0);
+        }
+        u += eta*logcosh;
+        if (Mode > 0) {
+            const double t = std::tanh(z);
+            slope += eta*t;
+            if (Mode == 2) curvature = eta*(1-t*t);
+        }
+    }
+    const double x = std::tanh(u);
+    const double sech2 = 1-x*x;
+    const double dx = sech2*slope;
+    if (Mode == 2) {
+        ChebyshevWarpDerivatives(*this, r, scal, s, x, dx,
+                                 sech2*(curvature-2*x*slope*slope));
+        return;
+    }
+    if (rb_size == 0) return;
+    double cutoff, cutoff_der;
+    CalcRadialCutoff(r, cutoff, cutoff_der);
+    rb_vals[0] = scaling*cutoff;
+    if (Mode == 1) rb_ders[0] = scaling*cutoff_der;
+    if (rb_size == 1) return;
+    rb_vals[1] = scaling*(x*cutoff);
+    const double mult = dx*scal/2;
+    if (Mode == 1) rb_ders[1] = scaling*(mult*cutoff+x*cutoff_der);
+    for (int n = 2; n < rb_size; ++n) {
+        rb_vals[n] = 2*x*rb_vals[n-1]-rb_vals[n-2];
+        if (Mode == 1)
+            rb_ders[n] = 2*(mult*rb_vals[n-1]+x*rb_ders[n-1])-rb_ders[n-2];
+    }
+}
+
+void RadialBasis_Chebyshev_sss_asym::RB_Calc(double r, double scal, double s, int k)
+{
+    Evaluate<2>(r, scal, s, k);
+}
+
+void RadialBasis_Chebyshev_sss_asym::RB_CalcRDerOnly(double r, double scal, double s, int k)
+{
+    Evaluate<1>(r, scal, s, k);
+}
+
+void RadialBasis_Chebyshev_sss_asym::RB_CalcValsOnly(double r, double scal, double s, int k)
+{
+    Evaluate<0>(r, scal, s, k);
+}
+
 void RadialBasis_Chebyshev_sss_rational::RB_Calc(double r, double scal, double s, int k)
 {
 #ifdef MLIP_DEBUG
@@ -1418,37 +1532,7 @@ double inv = 1.0 / sqrt(1.0 + x*x);
 double ksi = x * inv;
 double der = inv * inv * inv;
 double dder = -3.0 * x * der * inv * inv;
-double mult = der*scal/2;
-double mult_s_r=-dder*scal*scal/4;
-double mult_scal_r = der/2+dder*(r-s)*scal/4;
-double mult_scal = der *(r-s)/2;
-double mult_s=-mult;
-double cutoff_f = 0.0;
-double cutoff_der = 0.0;
-CalcRadialCutoff(r, cutoff_f, cutoff_der);
-
-rb_vals[0] = scaling * cutoff_f;
-rb_ders[0] = cutoff_der*scaling;
-rb_ders[0 + rb_size * 1] = 0;
-rb_ders[0 + rb_size * 2] = 0;
-rb_ders[0 + rb_size * 3] = 0;
-rb_ders[0 + rb_size * 4] = 0;
-rb_vals[1] = scaling * (ksi * cutoff_f);
-rb_ders[1] = scaling * (mult * cutoff_f + ksi * cutoff_der);
-rb_ders[1 + rb_size * 1] = scaling * mult_scal * cutoff_f;
-rb_ders[1 + rb_size * 2] = scaling * (mult_scal_r * cutoff_f + mult_scal * cutoff_der);
-rb_ders[1 + rb_size * 3] = scaling * mult_s * cutoff_f;
-rb_ders[1 + rb_size * 4] = scaling * (mult_s_r * cutoff_f + mult_s * cutoff_der);
-
-         for (int i = 2; i < rb_size; i++) {
-                rb_vals[i] = 2 * ksi*rb_vals[i - 1] - rb_vals[i - 2];
-                rb_ders[i] = 2 * (mult * rb_vals[i - 1] + ksi * rb_ders[i - 1]) - rb_ders[i - 2];
-				rb_ders[i + rb_size] = 2 * (mult_scal * rb_vals[i - 1] + ksi * rb_ders[i - 1+ rb_size]) - rb_ders[i - 2+ rb_size];
-				rb_ders[i + 2 * rb_size] = 2 * (mult_scal_r * rb_vals[i - 1] + mult * rb_ders[i - 1 + rb_size] + ksi * rb_ders[i - 1 + rb_size * 2] + mult_scal * rb_ders[i - 1]) - rb_ders[i - 2 + rb_size * 2];
-				rb_ders[i + 3 * rb_size] = 2 * (mult_s * rb_vals[i - 1] + ksi * rb_ders[i + 3 * rb_size-1])- rb_ders[i + 3 * rb_size-2];
-				rb_ders[i + 4 * rb_size] = 2 * (mult_s_r * rb_vals[i - 1] +mult* rb_ders[i + 3 * rb_size - 1] +ksi * rb_ders[i + 4 * rb_size - 1] + mult_s* rb_ders[i - 1]) - rb_ders[i + 4 * rb_size - 2];
-        }
-
+ChebyshevWarpDerivatives(*this, r, scal, s, ksi, der, dder);
 }
 
 void RadialBasis_Chebyshev_sss_rational::RB_CalcValsOnly(double r, double scal, double s, int k)

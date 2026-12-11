@@ -47,7 +47,7 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 | `model.neighbor_cutoff` | `cutoff` | 邻域截断，单位 Å；默认 7.5 |
 | `model.angular_cutoff` | `angular-cutoff` | l>0 截断；省略等于 neighbor_cutoff，须满足 0 < angular_cutoff <= neighbor_cutoff |
 | `model.radial.layout` | `effect-radial-layout` | Effect 和 Adaptive 可选 `legacy`（默认）或 `mix-basis`，同时选择内层和外层的径向参数布局 |
-| `model.radial.basis` | `radial-basis-type` | `chebyshev-sss`（默认）、`laguerre-log1p` |
+| `model.radial.basis` | `radial-basis-type` | `chebyshev-sss`（默认）、`chebyshev-sss-asym`、`laguerre-log1p` |
 | `model.radial.basis_size` | `radial-basis-size` | 径向基函数数 N；默认 10 |
 | `model.radial.basis_scale` | `scaling` | 全局径向基缩放；默认 0.01 |
 | `model.radial.reference_min_distance` | `min-dist` | 径向基参考下界，单位 Å；默认 1.5；不是强制排斥或数据过滤阈值 |
@@ -70,6 +70,12 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 | `model.response.element_mode` | `adaptive-radial-amplitude-mode` | `shared`（默认）、`source-element`→species；响应幅度按来源邻居元素区分 |
 | `model.readout.element_mode` | `readout-mode` | `shared`（默认）、`per-element`→species；能量读出按中心原子元素区分 |
 | `model.readout.joint` | `joint-readout` | false（默认）或 true；联合读出遵守现有 L/张量约束 |
+
+选择 `model.radial.basis: chebyshev-sss-asym` 会按物理通道从小到大取固定的
+`eta[k] = 0.75 * (2*k/(K-1) - 1)`（k 从 0 开始，K=1 时取 0）。
+以原有距离变量 z 为输入，Chebyshev 的自变量变为
+`tanh(z + eta[k]*log(cosh(z)))`。同一 k 的所有元素对、角阶和多项式阶共享 eta。
+模型文件通过 `radial_basis_type = RBChebyshev_sss_asym` 记录此选择，续训沿用模型中的定义。
 
 距离 scaling 直接写 `L` / `K` / `LK`（区分大小写）：
 

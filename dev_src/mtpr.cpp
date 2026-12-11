@@ -865,6 +865,7 @@ bool SupportsSelectableRadialCutoff(const std::string& basis_type)
 {
 	return basis_type == "RBChebyshev_sss"
 	    || basis_type == "RBChebyshev_sss_lmp"
+	    || basis_type == "RBChebyshev_sss_asym"
 	    || basis_type == "RBChebyshev_sss_rational"
 	    || basis_type == "RBChebyshev_sss_rational_lmp"
 	    || IsLaguerreLog1pBasisType(basis_type)
@@ -5232,6 +5233,12 @@ void MLMTPR::Load(const string& filename)
                 p_RadialBasis = new RadialBasis_Chebyshev_ssw(ifs);
         else if (rbasis_type == "RBChebyshev_sss")
                 p_RadialBasis = new RadialBasis_Chebyshev_sss(ifs);
+        else if (rbasis_type == "RBChebyshev_sss_asym")
+                {
+                    auto* asymmetric = new RadialBasis_Chebyshev_sss_asym(ifs);
+                    asymmetric->SetChannelCount(sh_k_max_);
+                    p_RadialBasis = asymmetric;
+                }
         else if (rbasis_type == "RBChebyshev_sss_rational")
                 p_RadialBasis = new RadialBasis_Chebyshev_sss_rational(ifs);
         else if (rbasis_type == "RBChebyshev_sssw")
@@ -5296,8 +5303,8 @@ void MLMTPR::Load(const string& filename)
 			ERROR("Wrong radial basis type");
 
     if(p_RadialBasis->angular_max_dist != p_RadialBasis->max_dist) {
-        if(!is_sh_potential_ || (rbasis_type!="RBChebyshev_sss" && rbasis_type!="RBLaguerre_log1p"))
-            ERROR("angular_max_dist currently supports SUS2-SH RBChebyshev_sss and RBLaguerre_log1p only");
+        if(!is_sh_potential_ || (rbasis_type!="RBChebyshev_sss" && rbasis_type!="RBChebyshev_sss_asym" && rbasis_type!="RBLaguerre_log1p"))
+            ERROR("angular_max_dist currently supports SUS2-SH RBChebyshev_sss, RBChebyshev_sss_asym and RBLaguerre_log1p only");
     }
 	if (p_RadialBasis->radial_cutoff_type != "legacy") {
 		if (!is_sh_potential_)
@@ -12400,8 +12407,9 @@ int MLMTPR::RadialBasisKForMu(int mu) const
 {
 	if (mu < 0 || mu >= radial_func_count)
 		ERROR("Radial-basis mu index is out of range");
-    // Both admitted split-cutoff bases are independent of k. Their raw
-    // polynomial recurrence shares an owner whenever sigma/shift share one.
+    if (dynamic_cast<const RadialBasis_Chebyshev_sss_asym*>(p_RadialBasis))
+        return mu_to_sigma.at(mu);
+    // The other split-cutoff bases share their raw recurrence across k.
     if (p_RadialBasis->angular_max_dist != p_RadialBasis->max_dist)
         return 0;
 	if (UsesJacobiIndexedBasis())

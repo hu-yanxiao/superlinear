@@ -30,7 +30,7 @@ const Rule rules[] = {
     {"model.neighbor_cutoff", "cutoff", "positive-real"},
     {"model.angular_cutoff", "angular-cutoff", "positive-real"},
     {"model.radial.layout", "effect-radial-layout", "legacy=legacy|mix-basis=mix-basis"},
-    {"model.radial.basis", "radial-basis-type", "chebyshev-sss=RBChebyshev_sss|laguerre-log1p=RBLaguerre_log1p"},
+    {"model.radial.basis", "radial-basis-type", "chebyshev-sss=RBChebyshev_sss|chebyshev-sss-asym=RBChebyshev_sss_asym|laguerre-log1p=RBLaguerre_log1p"},
     {"model.radial.basis_size", "radial-basis-size", "positive-int"},
     {"model.radial.basis_scale", "scaling", "positive-real"},
     {"model.radial.reference_min_distance", "min-dist", "nonnegative-real"},

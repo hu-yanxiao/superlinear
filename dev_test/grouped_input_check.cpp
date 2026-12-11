@@ -91,6 +91,11 @@ int main() {
         const auto alias = Run({"train", "data.cfg", "--radial-channels", "8", "--coord-channels=4",
             "--interaction-channels=4", "--iterations=2000", "--output.directory", root + "/cli", "--check-config"});
         Require(alias.opts.at("two-layer-gate-k-rank") == "4" && alias.opts.at("init-params") == "same", "short alias and defaults");
+        for (const auto& basis : {std::make_pair("chebyshev-sss", "RBChebyshev_sss"),
+                                  std::make_pair("chebyshev-sss-asym", "RBChebyshev_sss_asym")}) {
+            const auto selected = Run({"train", Fixture(model + "  radial:\n    basis: " + basis.first + "\n" + training), "--check-config"});
+            Require(selected.opts.at("radial-basis-type") == basis.second, "radial basis selection");
+        }
         const std::pair<const char*, const char*> warp_choices[] = {
             {"L", "L"}, {"K", "K"}, {"LK", "LK"},
             {"angular", "L"}, {"channel", "K"}, {"channel-angular", "LK"}

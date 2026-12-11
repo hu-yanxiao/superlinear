@@ -148,6 +148,7 @@ std::string CanonicalRadialBasisType(const std::string& value)
 bool IsSupportedSHRadialBasis(const std::string& value)
 {
 	return value == "RBChebyshev_sss"
+	    || value == "RBChebyshev_sss_asym"
 	    || value == "RBChebyshev_sss_rational"
 	    || value == "RBLaguerre_log1p"
 	    || value == "RBJacobi_sss";
@@ -1527,7 +1528,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	        || multi_layer_gate))
 		ERROR("--two-layer-gate-k-rank is not compatible with readout, residual, or multi-layer gate.");
 	if (!IsSupportedSHRadialBasis(rbasis))
-		ERROR("init-sh currently writes RBChebyshev_sss, RBChebyshev_sss_rational, RBLaguerre_log1p, or RBJacobi_sss models.");
+		ERROR("init-sh currently writes RBChebyshev_sss, RBChebyshev_sss_asym, RBChebyshev_sss_rational, RBLaguerre_log1p, or RBJacobi_sss models.");
 	if (radial_cutoff_p < 1 || radial_cutoff_p > 64)
 		ERROR("--radial-cutoff-p should be in [1, 64].");
 	if (radial_cutoff_type == "legacy" && explicit_radial_cutoff_p)
