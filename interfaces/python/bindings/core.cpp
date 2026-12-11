@@ -4,13 +4,17 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <cmath>
+#include <chrono>
 #include <climits>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include "dev_src/mtpr.h"
+#include "ase_neighbor_cache.h"
+#include "sus2_sl_kernel.h"
 
 namespace py = pybind11;
+namespace sl = LAMMPS_NS::SUS2SL;
 template<class T> using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;
 
 static void check_finite(double x) {
@@ -22,8 +26,53 @@ class SuperlinearModel {
     std::vector<int> species_;
     std::unordered_map<int, int> types_;
     std::unique_ptr<MLMTPR> model_;
+    std::unique_ptr<sl::Kernel> kernel_;
+    ase_geometry::NeighborCache neighbor_cache_;
+    std::vector<sl::Edge> edges_;
+    std::vector<int> atom_types_;
+    std::string fallback_reason_;
+    bool use_table_ = false;
+
+    using Clock = std::chrono::steady_clock;
+    bool profiling_ = false;
+    std::size_t calls_ = 0, rebuilds_ = 0, reuses_ = 0;
+    double neighbor_seconds_ = 0, kernel_seconds_ = 0, total_seconds_ = 0;
+    Clock::time_point stamp() const {
+        return profiling_ ? Clock::now() : Clock::time_point{};
+    }
+    static double elapsed(Clock::time_point start) {
+        return std::chrono::duration<double>(Clock::now()-start).count();
+    }
+
+    void evaluate_embedded(Configuration& cfg) {
+        const auto geometry_start = stamp();
+        edges_.clear();
+        const bool reused = neighbor_cache_.for_each(cfg, kernel_->cutoff(), [&](int i, int j, const Vector3& d, double) {
+            edges_.push_back({i, j, {d[0], d[1], d[2]}});
+        });
+        const int count = cfg.size();
+        atom_types_.resize(count);
+        for (int i = 0; i < count; ++i) atom_types_[i] = cfg.type(i);
+        if (profiling_) {
+            neighbor_seconds_ += elapsed(geometry_start);
+            if (reused) ++reuses_; else ++rebuilds_;
+        }
+        const auto kernel_start = stamp();
+        kernel_->begin(count, count, atom_types_, edges_);
+        kernel_->outer();
+        const auto& result = kernel_->finish();
+        if (profiling_) kernel_seconds_ += elapsed(kernel_start);
+        cfg.energy = result.energy;
+        cfg.has_forces(true);
+        for (int i = 0; i < count; ++i)
+            for (int a = 0; a < 3; ++a) cfg.force(i,a) = result.force[i][a];
+        // Kernel virial order: xx yy zz xy xz yz. ASE expects xx yy zz yz xz xy.
+        constexpr int row[] = {0,1,2,0,0,1}, col[] = {0,1,2,1,2,2};
+        for (int k = 0; k < 6; ++k)
+            cfg.stresses[row[k]][col[k]] = cfg.stresses[col[k]][row[k]] = result.virial[k];
+    }
 public:
-    SuperlinearModel(const std::string& path, const std::vector<int>& species)
+    SuperlinearModel(const std::string& path, const std::vector<int>& species, const std::string& backend)
         : path_(path), species_(species) {
         if (species.empty()) throw std::invalid_argument("explicit species mapping is required");
         for (size_t i=0; i<species.size(); ++i) {
@@ -33,10 +82,35 @@ public:
         model_.reset(new MLMTPR(path));
         if (model_->species_count != static_cast<int>(species.size()))
             throw std::invalid_argument("species mapping length differs from model species_count");
+        if (backend != "auto" && backend != "native" && backend != "embedded" && backend != "embedded-table")
+            throw std::invalid_argument("backend must be auto, native, embedded or embedded-table");
+        const bool effect_mix = model_->EffectUsesMixBasis() && !model_->AdaptiveUsesMixBasis();
+        if (backend == "native" || (backend == "auto" && !effect_mix)) return;
+        if ((backend == "embedded-table") && !effect_mix)
+            throw std::invalid_argument("embedded-table currently requires an Effect mix-basis model");
+        // The native reader has already validated this model. Keep its evaluator for
+        // features that the inference-only kernel cannot parse (e.g. a newer warp).
+        try {
+            sl::Model model;
+            model.load(path_);
+            auto kernel = std::make_unique<sl::Kernel>(model);
+            use_table_ = backend == "embedded-table";
+            kernel->configure_radial(use_table_ ? sl::RadialTableMode::Auto : sl::RadialTableMode::Direct,
+                                     0.001, 256u * 1024u * 1024u);
+            if (use_table_) kernel->enable_radial_blocks();
+            kernel_ = std::move(kernel);
+        } catch (const std::runtime_error& e) {
+            if (backend != "auto") throw;
+            fallback_reason_ = e.what();
+        } catch (const std::invalid_argument& e) {
+            if (backend != "auto") throw;
+            fallback_reason_ = e.what();
+        }
     }
 
     py::dict calculate(Array<int> numbers, Array<double> positions,
                        Array<double> cell, Array<bool> pbc) {
+        const auto calculation_start = stamp();
         // Validate shapes before unchecked access, including empty inputs.
         if (numbers.ndim()!=1 || positions.ndim()!=2 || positions.shape(1)!=3 ||
             numbers.shape(0)!=positions.shape(0) || numbers.shape(0)==0 || numbers.shape(0)>INT_MAX)
@@ -76,12 +150,17 @@ public:
             auto it=types_.find(num(i));
             if(it==types_.end()) throw std::invalid_argument("element is outside the model species mapping");
             cfg.type(i)=it->second;
-            cfg.unique_elems.insert(it->second); cfg.type_num[it->second]++;
+            if (!kernel_) { cfg.unique_elems.insert(it->second); cfg.type_num[it->second]++; }
             for(int a=0;a<3;++a) {check_finite(pos(i,a)); cfg.pos(i,a)=pos(i,a);}
         }
         // Keep the GIL: the engine has mutable caches and process-global
         // diagnostics. Parallel throughput uses independent CPU processes.
-        model_->CalcEFS(cfg);
+        if (kernel_) evaluate_embedded(cfg);
+        else {
+            const auto start = stamp();
+            model_->CalcEFS(cfg);
+            if (profiling_) kernel_seconds_ += elapsed(start);
+        }
         check_finite(cfg.energy);
         py::array_t<double> forces({n, py::ssize_t(3)});
         auto f=forces.mutable_unchecked<2>();
@@ -100,14 +179,39 @@ public:
             for(int k=0;k<6;++k) {s(k)=-v(aa[k],bb[k])/volume; check_finite(s(k));}
             out["stress"]=stress;
         }
+        if (profiling_) {
+            ++calls_;
+            total_seconds_ += elapsed(calculation_start);
+        }
         return out;
+    }
+
+    void set_profiling(bool enabled) {
+        profiling_ = enabled;
+        calls_ = rebuilds_ = reuses_ = 0;
+        neighbor_seconds_ = kernel_seconds_ = total_seconds_ = 0;
+    }
+
+    py::dict profile() const {
+        py::dict p;
+        p["enabled"] = profiling_;
+        p["calls"] = calls_;
+        p["neighbor_rebuilds"] = rebuilds_;
+        p["neighbor_reuses"] = reuses_;
+        p["neighbor_seconds"] = neighbor_seconds_;
+        p["kernel_seconds"] = kernel_seconds_;
+        p["total_seconds"] = total_seconds_;
+        return p;
     }
 
     py::dict metadata() const {
         py::dict d;
         d["model_path"]=path_; d["atomic_numbers"]=species_;
         d["source_revision"]=SUPERLINEAR_SOURCE_REVISION;
-        d["precision"]="float64"; d["backend"]="superlinear-cpp-in-process";
+        d["precision"]="float64"; d["backend"]=kernel_ ? "superlinear-embedded-in-process" : "superlinear-cpp-in-process";
+        d["batch_blas_active"]=kernel_ && kernel_->batch_blas_active();
+        d["radial_evaluation"]=use_table_ ? "table" : "direct";
+        if (!fallback_reason_.empty()) d["backend_fallback_reason"]=fallback_reason_;
         d["is_sh_potential"]=model_->IsSHPotential();
         d["species_count"]=model_->species_count; d["cutoff"]=model_->CutOff();
         d["radial_cutoff"]=model_->p_RadialBasis->max_dist;
@@ -130,6 +234,18 @@ public:
         d["tensor_message_lmax"]=model_->TensorMessageLMax();
         d["outer_coupling"]=model_->OuterUsesSameChannelGraph() ? "diagonal" : "cross";
         d["coordination_enabled"]=model_->TwoLayerGateEnabled();
+        if (use_table_) {
+            const auto stats = kernel_->radial_stats();
+            py::dict table;
+            table["blocks"] = stats.tables;
+            table["bytes"] = stats.bytes;
+            table["hits"] = stats.hits;
+            table["direct_fallbacks"] = stats.direct_fallbacks;
+            table["memory_fallbacks"] = stats.memory_fallbacks;
+            table["validation_fallbacks"] = stats.invalid_fallbacks;
+            d["radial_table_stats"] = table;
+        }
+        d["mix_basis"]=model_->EffectUsesMixBasis();
         d["kind"]=model_->OuterUsesAdaptiveRadialCoefficients() ? "coordination-adaptive"
             : (model_->OuterUsesPureRadialMatrix() ? "pure-matrix"
                : (model_->TwoLayerGateEnabled() ? "coordination-effect" : "static-radial"));
@@ -144,7 +260,9 @@ PYBIND11_MODULE(_core, m) {
         catch(const MlipException& e) { PyErr_SetString(PyExc_RuntimeError,e.What()); }
     });
     py::class_<SuperlinearModel>(m,"SuperlinearModel")
-        .def(py::init<const std::string&,const std::vector<int>&>(),py::arg("model"),py::arg("atomic_numbers"))
+        .def(py::init<const std::string&,const std::vector<int>&,const std::string&>(),py::arg("model"),py::arg("atomic_numbers"),py::arg("backend")="auto")
         .def("calculate",&SuperlinearModel::calculate,py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"))
+        .def("set_profiling",&SuperlinearModel::set_profiling, py::arg("enabled"))
+        .def_property_readonly("profile",&SuperlinearModel::profile)
         .def_property_readonly("metadata",&SuperlinearModel::metadata);
 }

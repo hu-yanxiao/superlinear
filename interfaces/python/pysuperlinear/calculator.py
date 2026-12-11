@@ -17,7 +17,7 @@ class SuperlinearCalculator(Calculator):
 
     implemented_properties = ["energy", "free_energy", "forces", "stress"]
 
-    def __init__(self, model, species, **kwargs):
+    def __init__(self, model, species, *, backend="auto", **kwargs):
         super().__init__(**kwargs)
         self.model_path = str(Path(model).expanduser().resolve(strict=True))
         if isinstance(species, str):
@@ -31,7 +31,7 @@ class SuperlinearCalculator(Calculator):
             numbers = [atomic_numbers[s] for s in self.species]
         except KeyError as exc:
             raise ValueError(f"unknown chemical symbol: {exc.args[0]}") from exc
-        self.model = SuperlinearModel(self.model_path, numbers)
+        self.model = SuperlinearModel(self.model_path, numbers, backend)
         self.calls = 0
 
     @property

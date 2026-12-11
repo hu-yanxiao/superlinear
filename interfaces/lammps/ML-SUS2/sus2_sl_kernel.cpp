@@ -1,4 +1,11 @@
 #include "sus2_sl_kernel.h"
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+#ifdef MLIP_INTEL_MKL
+#include <mkl_cblas.h>
+#else
+#include <cblas.h>
+#endif
+#endif
 #include "sus2_sl_zbl.h"
 #include <algorithm>
 #include <cmath>
@@ -40,6 +47,118 @@ void harmonics(const std::array<double,3>& x,int L,std::vector<double>& v,std::v
    d[3*i+a]=f*z.real(); if(m) d[3*h(l,-m)+a]=f*z.imag(); }
  }
 }
+template<bool Derivatives>
+void low_harmonics(const std::array<double,3>& edge,double r,int L,std::vector<double>& v,std::vector<double>& d) {
+ const int count=(L+1)*(L+1); v.resize(count); if(Derivatives)d.resize(3*count);
+ const double ir=1.0/r,x=edge[0]*ir,y=edge[1]*ir,z=edge[2]*ir;
+ {
+  v[0]=0.28209479177387814;
+  if(Derivatives){
+   d[0]=(0 - 0*v[0]*x)*ir;
+   d[1]=(0 - 0*v[0]*y)*ir;
+   d[2]=(0 - 0*v[0]*z)*ir;
+  }
+ }
+ if(L==0)return;
+ {
+  v[1]=0.48860251190291992*y;
+  if(Derivatives){
+   d[3]=(0 - 1*v[1]*x)*ir;
+   d[4]=(0.48860251190291992 - 1*v[1]*y)*ir;
+   d[5]=(0 - 1*v[1]*z)*ir;
+  }
+  v[2]=0.48860251190291992*z;
+  if(Derivatives){
+   d[6]=(0 - 1*v[2]*x)*ir;
+   d[7]=(0 - 1*v[2]*y)*ir;
+   d[8]=(0.48860251190291992 - 1*v[2]*z)*ir;
+  }
+  v[3]=0.48860251190291992*x;
+  if(Derivatives){
+   d[9]=(0.48860251190291992 - 1*v[3]*x)*ir;
+   d[10]=(0 - 1*v[3]*y)*ir;
+   d[11]=(0 - 1*v[3]*z)*ir;
+  }
+ }
+ if(L==1)return;
+ {
+  v[4]=1.0925484305920792*x*y;
+  if(Derivatives){
+   d[12]=(1.0925484305920792*y - 2*v[4]*x)*ir;
+   d[13]=(1.0925484305920792*x - 2*v[4]*y)*ir;
+   d[14]=(0 - 2*v[4]*z)*ir;
+  }
+  v[5]=1.0925484305920792*y*z;
+  if(Derivatives){
+   d[15]=(0 - 2*v[5]*x)*ir;
+   d[16]=(1.0925484305920792*z - 2*v[5]*y)*ir;
+   d[17]=(1.0925484305920792*y - 2*v[5]*z)*ir;
+  }
+  v[6]=-0.31539156525251999*(x*x) - 0.31539156525251999*(y*y) + 0.63078313050503998*(z*z);
+  if(Derivatives){
+   d[18]=(-0.63078313050503998*x - 2*v[6]*x)*ir;
+   d[19]=(-0.63078313050503998*y - 2*v[6]*y)*ir;
+   d[20]=(1.26156626101008*z - 2*v[6]*z)*ir;
+  }
+  v[7]=1.0925484305920792*x*z;
+  if(Derivatives){
+   d[21]=(1.0925484305920792*z - 2*v[7]*x)*ir;
+   d[22]=(0 - 2*v[7]*y)*ir;
+   d[23]=(1.0925484305920792*x - 2*v[7]*z)*ir;
+  }
+  v[8]=0.54627421529603959*(x*x) - 0.54627421529603959*(y*y);
+  if(Derivatives){
+   d[24]=(1.0925484305920792*x - 2*v[8]*x)*ir;
+   d[25]=(-1.0925484305920792*y - 2*v[8]*y)*ir;
+   d[26]=(0 - 2*v[8]*z)*ir;
+  }
+ }
+ if(L==2)return;
+ {
+  v[9]=1.7701307697799304*(x*x)*y - 0.59004358992664352*(y*y*y);
+  if(Derivatives){
+   d[27]=(3.5402615395598609*x*y - 3*v[9]*x)*ir;
+   d[28]=(1.7701307697799304*(x*x) - 1.7701307697799304*(y*y) - 3*v[9]*y)*ir;
+   d[29]=(0 - 3*v[9]*z)*ir;
+  }
+  v[10]=2.8906114426405543*x*y*z;
+  if(Derivatives){
+   d[30]=(2.8906114426405543*y*z - 3*v[10]*x)*ir;
+   d[31]=(2.8906114426405543*x*z - 3*v[10]*y)*ir;
+   d[32]=(2.8906114426405543*x*y - 3*v[10]*z)*ir;
+  }
+  v[11]=-0.45704579946446572*(x*x)*y + y*(-0.45704579946446572*(y*y) + 1.8281831978578629*(z*z));
+  if(Derivatives){
+   d[33]=(-0.91409159892893144*x*y - 3*v[11]*x)*ir;
+   d[34]=(-0.45704579946446572*(x*x) - 1.3711373983933972*(y*y) + 1.8281831978578629*(z*z) - 3*v[11]*y)*ir;
+   d[35]=(3.6563663957157257*y*z - 3*v[11]*z)*ir;
+  }
+  v[12]=-1.1195289977703462*(x*x)*z - 1.1195289977703462*(y*y)*z + 0.7463526651802308*(z*z*z);
+  if(Derivatives){
+   d[36]=(-2.2390579955406924*x*z - 3*v[12]*x)*ir;
+   d[37]=(-2.2390579955406924*y*z - 3*v[12]*y)*ir;
+   d[38]=(-1.1195289977703462*(x*x) - 1.1195289977703462*(y*y) + 2.2390579955406924*(z*z) - 3*v[12]*z)*ir;
+  }
+  v[13]=x*(-0.45704579946446572*(x*x) - 0.45704579946446572*(y*y) + 1.8281831978578629*(z*z));
+  if(Derivatives){
+   d[39]=(-1.3711373983933972*(x*x) - 0.45704579946446572*(y*y) + 1.8281831978578629*(z*z) - 3*v[13]*x)*ir;
+   d[40]=(-0.91409159892893144*x*y - 3*v[13]*y)*ir;
+   d[41]=(3.6563663957157257*x*z - 3*v[13]*z)*ir;
+  }
+  v[14]=1.4453057213202771*(x*x)*z - 1.4453057213202771*(y*y)*z;
+  if(Derivatives){
+   d[42]=(2.8906114426405543*x*z - 3*v[14]*x)*ir;
+   d[43]=(-2.8906114426405543*y*z - 3*v[14]*y)*ir;
+   d[44]=(1.4453057213202771*(x*x) - 1.4453057213202771*(y*y) - 3*v[14]*z)*ir;
+  }
+  v[15]=x*(0.59004358992664352*(x*x) - 1.7701307697799304*(y*y));
+  if(Derivatives){
+   d[45]=(1.7701307697799304*(x*x) - 1.7701307697799304*(y*y) - 3*v[15]*x)*ir;
+   d[46]=(-3.5402615395598609*x*y - 3*v[15]*y)*ir;
+   d[47]=(0 - 3*v[15]*z)*ir;
+  }
+ }
+}
 double at(const std::vector<double>& v,int i,double fallback=0) { return i>=0&&i<int(v.size())?v[i]:fallback; }
 }
 Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,m.scaling,m.text("radial_cutoff_type","legacy"),m.integer("radial_cutoff_p",5),m.angular_max_dist) {
@@ -65,6 +184,9 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
   return !value || std::string(value)=="1";
  };
  const bool effect=gated_ && !adaptive_mode_ && (!pure_ || mix_);
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+ batch_requested_=effect && mix_ && effect_option("SUS2_SL_EFFECT_BATCH_BLAS");
+#endif
  effect_source_cache_=effect_option("SUS2_SL_EFFECT_SOURCE_CACHE") && effect;
  effect_forward_stream_=effect_option("SUS2_SL_EFFECT_FORWARD_STREAM") && effect;
  if(effect_source_cache_){
@@ -134,7 +256,7 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
  std::vector<EdgeMetadata>().swap(edge_metadata_);
  radial_mode_=m;edge_metadata_requested_=enabled;
  radial_.configure(m,s,n);
- if(mix_){mix_->configure(m,s,n);mix_cache_enabled_=adaptive_mode_ && step_radial_cache_enabled_;step_radial_cache_enabled_=false;frozen_enabled_=false;return;}
+ if(mix_){mix_->configure(m,s,n);mix_cache_enabled_=step_radial_cache_enabled_ && (adaptive_mode_ || (gated_ && m==RadialTableMode::Direct));step_radial_cache_enabled_=false;frozen_enabled_=false;return;}
  if(m!=RadialTableMode::Direct){
   if(species_configured_)radial_.freeze(model_,active_species_);
   else radial_.freeze(model_);
@@ -262,8 +384,14 @@ void Kernel::project_mix_tanh(int atom,double* moments){
  }
 }
 
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+#include "sus2_sl_effect_batch.inc"
+#endif
 template<bool Gate,bool Reverse,bool AdaptiveMix>
 void Kernel::mix_edges(){
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+ if(!AdaptiveMix && batch_active_){batch_mix_edges<Gate,Reverse>();return;}
+#endif
  const auto&m=model_;
  const int L=m.lmax+1,H=L*L,F=m.radial_funcs,M=m.moments;
  const int rank=Gate?gate_rank_:outer_rank_,begin=Gate?gate_begin_:outer_begin_;
@@ -279,10 +407,14 @@ void Kernel::mix_edges(){
   double *cache=mix_cache_stride_ && ei<mix_edge_cache_.size()/mix_cache_stride_
       ? mix_edge_cache_.data()+ei*mix_cache_stride_ : nullptr;
   if(cache && Gate && !Reverse){
-   harmonics<true>(e.d,active-1,y_scratch_,dy_scratch_);
+   if(!adaptive_mode_ && active<=4)low_harmonics<true>(e.d,r,active-1,y_scratch_,dy_scratch_);
+   else harmonics<true>(e.d,active-1,y_scratch_,dy_scratch_);
    std::copy_n(y_scratch_.data(),active*active,cache);
    std::copy_n(dy_scratch_.data(),3*active*active,cache+H);
-  }else if(!cache)harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
+  }else if(!cache){
+   if(!adaptive_mode_ && active<=4)low_harmonics<Reverse>(e.d,r,active-1,y_scratch_,dy_scratch_);
+   else harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
+  }
   const double *y=cache?cache:y_scratch_.data(),*dy=cache?cache+H:dy_scratch_.data();
   double* curves=cache?cache+4*H:nullptr;
   if(curves && !Gate)curves+=2*L*gate_rank_;
@@ -299,6 +431,35 @@ void Kernel::mix_edges(){
    if(!Reverse || !curves)mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse || curves,values,slopes);
    if(curves)curves+=2*width;
    const int first=shell?1:0,last=shell?active:1;
+   if(!Gate && !AdaptiveMix && rank>=4){
+    for(int l=first;l<last;++l)for(int start=0;start<rank;start+=4){
+     const int count=std::min(4,rank-start);
+     double val[4]{},slope[4]{},seed[4]{};
+     const int nm=2*l+1;
+     const int base=rank*(H-(l+1)*(l+1))+(rank-1-start)*nm;
+     if(Reverse)for(int a=0;a<count;++a)for(int j=0;j<nm;++j)
+      seed[a]+=row[base-a*nm+j]*y[l*l+j];
+     for(int k=0;k<stride;++k){
+      int mu=k*L+l,idx=((l-first)*stride+k)*rank+start;
+      const auto& c=edge_coeff_scratch_[mu];
+      double signal=c[0]*c[3],coupling=c[0]*c[2],adj=0;
+      for(int a=0;a<count;++a){
+       double curve=values[idx+a];
+       val[a]+=signal*curve;
+       if(Reverse){slope[a]+=signal*slopes[idx+a];adj+=seed[a]*coupling*curve;}
+      }
+      if(Reverse)gate_adj_[e.j*F+mu]+=adj;
+     }
+     for(int a=0;a<count;++a){
+      if(Reverse){
+       for(int q=0;q<3;++q)gradient[q]+=seed[a]*slope[a]*e.d[q]/r;
+       for(int j=0;j<nm;++j)for(int q=0;q<3;++q)
+        gradient[q]+=row[base-a*nm+j]*val[a]*dy[3*(l*l+j)+q];
+      }else for(int j=0;j<nm;++j)row[base-a*nm+j]+=val[a]*y[l*l+j];
+     }
+    }
+    continue;
+   }
    for(int l=first;l<last;++l) for(int a=0;a<rank;++a){
     double v=0,d=0;
     const int offset=rank*(H-(l+1)*(l+1))+(rank-1-a)*(2*l+1);
@@ -441,6 +602,23 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || (adaptive_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
   throw std::runtime_error("SUS2 embedded: atom graph/communication layout exceeds int index capacity; use more MPI ranks");
  owned_=n;all_=all;types_=t;edges_=e;
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+ batch_active_=false;
+ if(batch_requested_ && mix_cache_enabled_ && n>0 && e.size()/n>=4 && radial_mode_==RadialTableMode::Direct){
+  const std::size_t L=model_.lmax+1;
+  const auto shells=scaling_mode_==2?(L>1 && model_.max_dist!=model_.angular_max_dist?2u:1u):L;
+  const auto stride=4*L*L+2*std::size_t(model_.radial_size)*model_.kmax*shells*(mix_->shared_scale()?1:2)+L*(std::size_t(gate_rank_)+outer_rank_);
+  if(std::size_t(model_.radial_size)*model_.kmax<=limit && e.size()<=step_radial_budget_/sizeof(double)/stride){
+   try{
+    const auto size=e.size()*stride;
+    if(size>mix_edge_cache_.capacity())std::vector<double>(size).swap(mix_edge_cache_);
+    else mix_edge_cache_.resize(size);
+    mix_cache_stride_=stride;batch_active_=true;
+   }catch(const std::bad_alloc&){}
+  }
+ }
+ if(!batch_active_){
+#endif
  if(mix_cache_enabled_){
   const std::size_t L=model_.lmax+1;
   mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
@@ -451,6 +629,9 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
    else mix_edge_cache_.resize(size);
   }catch(const std::bad_alloc&){std::vector<double>().swap(mix_edge_cache_);}
  }else mix_cache_stride_=0;
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+ }
+#endif
  if(effect_source_cache_){
   effect_source_signal_.resize(std::size_t(all)*F);
   effect_source_ready_.assign(all,0);
@@ -627,6 +808,10 @@ double Kernel::memory_usage() const {
  const std::vector<double>* arrays[]={&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
  std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes;
  bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity()+mix_edge_cache_.capacity());
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+ bytes+=sizeof(double)*(batch_weights_[0].capacity()+batch_weights_[1].capacity()+batch_raw_.capacity()+
+                        batch_out_.capacity()+batch_factor_.capacity()+batch_coupling_.capacity());
+#endif
  if(joint_)bytes+=joint_->memory_usage();
  bytes+=sizeof(EdgeMetadata)*edge_metadata_.capacity();
  bytes+=sizeof(double)*(step_fixed_radial_.capacity()+step_adaptive_radial_.capacity());

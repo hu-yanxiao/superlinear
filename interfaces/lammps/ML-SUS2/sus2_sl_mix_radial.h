@@ -35,16 +35,39 @@ class MixRadial {
       for(int t=0;t<C;++t) for(int mu=0;mu<F;++mu)
         type_[t*F+mu]=old.empty()?m.radial_coeffs[mu*(m.radial_size+C)+m.radial_size+t]:old.at(t);
     }
+    if(!adaptive_) {
+      transpose(inner_,G_);
+      transpose(outer_,O_);
+    }
+    shared_scale_=separate_.empty() || separate_==scales_;
     basis_.configure(RadialTableMode::Direct);
   }
 
   void configure(RadialTableMode mode,double spacing,std::size_t budget) {
     if(!std::isfinite(spacing)||spacing<=0) throw std::invalid_argument("Invalid radial table spacing");
-    mode_=mode; spacing_=spacing; budget_=budget; tables_.clear(); stats_=RadialTableStats();
+    block_intervals_=0; mode_=mode; spacing_=spacing; budget_=budget; tables_.clear(); stats_=RadialTableStats();
+  }
+
+  void enable_blocks() {
+    block_intervals_=32; tables_.clear(); stats_=RadialTableStats();
   }
 
   // Each shell is independent so interpolation never crosses a cutoff.
   // Within a shell inner rows are [l,g] and outer rows are [l,lane,o].
+  bool shared_scale() const {return shared_scale_;}
+  void raw_basis(double r,int ti,int tj,bool gate,int k,int l,bool deriv,std::vector<double>& rb,std::vector<double>& dr) {
+    const int C=model_.species_count;
+    const auto& scale=gate&&!separate_.empty()?separate_:scales_;
+    const auto sc=2*static_cast<std::size_t>(by_k_?k:k*L_+l)*C*C+ti*C+tj;
+    basis_.eval(r,scale[sc],scale[sc+static_cast<std::size_t>(C)*C],k,rb,dr,deriv,l>0);
+  }
+  double gate_factor(int ti,int tj,int mu) const {
+    return type_[ti*model_.radial_funcs+mu]*type_[tj*model_.radial_funcs+mu];
+  }
+  double packed_weight(bool gate,int l,int k,int n,int a) const {
+    const int rank=gate?G_:O_, blocks=(rank+3)/4;
+    return (gate?inner_:outer_)[(((static_cast<std::size_t>(l)*K_+k)*blocks+a/4)*model_.radial_size+n)*4+a%4];
+  }
   int outer_stride() const {return adaptive_?1+lanes_:K_;}
   int rows(bool gate,int shell) const {return (shell?L_-1:1)*(gate?G_:outer_stride()*O_);}
   double cutoff(int shell) const {return shell?model_.angular_max_dist:model_.max_dist;}
@@ -66,12 +89,24 @@ class MixRadial {
     }
     const auto pair=static_cast<std::size_t>(ti)*model_.species_count+tj;
     if(mode_!=RadialTableMode::Direct && r>=model_.min_dist) {
-      auto &t=tables_[4*pair+2*static_cast<int>(gate)+shell];
-      if(!t.state) build(t,ti,tj,gate,shell);
+      const double span=cutoff(shell)-model_.min_dist;
+      const double count=std::ceil(span/spacing_);
+      // Validate before converting to size_t. A global grid may exceed the
+      // knot budget when an individual on-demand block still fits.
+      if(!(count>=1 && count<static_cast<double>(std::numeric_limits<std::size_t>::max()))) {
+        ++stats_.memory_fallbacks; ++stats_.direct_fallbacks;
+        direct(r,ti,tj,gate,shell,deriv,v,d);
+        return;
+      }
+      const auto intervals=static_cast<std::size_t>(count);
+      const double step=span/count, x=(r-model_.min_dist)/step;
+      const auto global_i=std::min(intervals-1,static_cast<std::size_t>(x));
+      const auto first=block_intervals_ ? global_i/block_intervals_*block_intervals_ : 0;
+      auto &t=tables_[{4*pair+2*static_cast<int>(gate)+shell,first}];
+      if(!t.state) build(t,ti,tj,gate,shell,first,block_intervals_);
       if(t.state==1) {
-        const double x=(r-model_.min_dist)/t.step;
-        const auto i=std::min(t.intervals-1,static_cast<std::size_t>(x));
-        const double u=x-static_cast<double>(i), w=1-u;
+        const auto i=global_i-first;
+        const double u=x-static_cast<double>(global_i), w=1-u;
         const auto stride=2*static_cast<std::size_t>(width);
         const double *a=t.knots.data()+i*stride, *b=a+stride;
         const double av=(1+2*u)*w*w, ad=t.step*u*w*w, bv=u*u*(3-2*u), bd=-t.step*u*u*w;
@@ -93,14 +128,45 @@ class MixRadial {
   Radial basis_;
   const int L_,K_,G_,O_;
   std::vector<double> inner_,outer_,scales_,separate_,type_,rb_,dr_;
+  bool shared_scale_=false;
   bool by_k_, adaptive_=false, shared_n_=false, source_species_=false;
   int lanes_=0;
   std::vector<double> amplitude_;
   RadialTableMode mode_=RadialTableMode::Direct;
   double spacing_=0.001;
   std::size_t budget_=0;
-  std::map<std::size_t,Table> tables_;
+  std::size_t block_intervals_=0;
+  std::map<std::pair<std::size_t,std::size_t>,Table> tables_;
   RadialTableStats stats_;
+
+  // Pack output channels in tiles of four so each radial coefficient
+  // contributes to independent lanes in the original radial summation order.
+  void transpose(std::vector<double>& weights,int channels) {
+    const int blocks=(channels+3)/4, B=model_.radial_size;
+    std::vector<double> packed(static_cast<std::size_t>(L_)*K_*blocks*B*4);
+    for(int l=0;l<L_;++l)for(int k=0;k<K_;++k)for(int c=0;c<channels;++c)
+      for(int n=0;n<B;++n)
+        packed[(((static_cast<std::size_t>(l)*K_+k)*blocks+c/4)*B+n)*4+c%4]=
+            weights[((static_cast<std::size_t>(l)*channels+c)*K_+k)*B+n];
+    packed.swap(weights);
+  }
+
+  template<bool Deriv>
+  void contract_effect(const double* weights,int channels,double factor,bool gate,double* v,double* d) const {
+    for(int c=0;c<channels;c+=4){
+      double values[4]={},slopes[4]={};
+      for(int n=0;n<model_.radial_size;++n,weights+=4){
+        for(int i=0;i<4;++i){
+          values[i]+=rb_[n]*weights[i];
+          if(Deriv)slopes[i]+=dr_[n]*weights[i];
+        }
+      }
+      for(int i=0;i<std::min(4,channels-c);++i){
+        if(gate){v[c+i]+=factor*values[i];if(Deriv)d[c+i]+=factor*slopes[i];}
+        else {v[c+i]=values[i];if(Deriv)d[c+i]=slopes[i];}
+      }
+    }
+  }
 
   void direct(double r,int ti,int tj,bool gate,int shell,bool deriv,double* v,double* d) {
     const auto &m=model_;
@@ -116,6 +182,13 @@ class MixRadial {
         basis_.eval(r,scale[ix],scale[ix+C*C],k,rb_,dr_,deriv,shell!=0);
       }
       const double factor=gate?type_[ti*F+mu]*type_[tj*F+mu]:1.;
+      if(!adaptive_){
+        const auto *w=weights.data()+(static_cast<std::size_t>(l)*K_+k)*((channels+3)/4)*B*4;
+        const int offset=gate?(l-first)*G_:((l-first)*K_+k)*O_;
+        if(deriv)contract_effect<true>(w,channels,factor,gate,v+offset,d+offset);
+        else contract_effect<false>(w,channels,factor,gate,v+offset,nullptr);
+        continue;
+      }
       for(int c=0;c<channels;++c){
         const std::size_t row=(static_cast<std::size_t>(l)*channels+c)*K_+k;
         const double *w=weights.data()+row*B;
@@ -147,16 +220,19 @@ class MixRadial {
     }
   }
 
-  void build(Table& t,int ti,int tj,bool gate,int shell) {
+  void build(Table& t,int ti,int tj,bool gate,int shell,std::size_t first=0,std::size_t limit=0) {
     const int width=rows(gate,shell);
     const double lo=model_.min_dist, hi=cutoff(shell), span=hi-lo;
     if(!(span>0.)){t.state=3;return;}
     const double intervals=std::ceil(span/spacing_);
     const auto rowbytes=2*sizeof(double)*static_cast<std::size_t>(width);
-    if(!std::isfinite(intervals)||intervals<1||intervals>=static_cast<double>((budget_-stats_.bytes)/rowbytes)){
+    if(!(intervals>=1 && intervals<static_cast<double>(std::numeric_limits<std::size_t>::max()))){
       t.state=2;return;
     }
-    t.intervals=static_cast<std::size_t>(intervals); t.step=span/t.intervals;
+    const auto total=static_cast<std::size_t>(intervals);
+    t.intervals=limit ? std::min(limit,total-first) : total;
+    if(t.intervals>=(budget_-stats_.bytes)/rowbytes){t.state=2;return;}
+    t.step=span/total;
     const auto stride=2*static_cast<std::size_t>(width);
     std::vector<double> knots, mid;
     if(t.intervals+1>knots.max_size()/stride){t.state=2;return;}
@@ -166,10 +242,11 @@ class MixRadial {
     } catch(const std::bad_alloc&) { t.state=2; return; }
     for(std::size_t i=0;i<=t.intervals;++i){
       auto *b=knots.data()+i*stride;
-      direct(i==t.intervals?hi:lo+i*t.step,ti,tj,gate,shell,true,b,b+width);
+      const auto global_i=first+i;
+      direct(global_i==total?hi:lo+global_i*t.step,ti,tj,gate,shell,true,b,b+width);
       if(!i)continue;
       const auto *a=b-stride;
-      direct(lo+(i-0.5)*t.step,ti,tj,gate,shell,true,mid.data(),mid.data()+width);
+      direct(lo+(global_i-0.5)*t.step,ti,tj,gate,shell,true,mid.data(),mid.data()+width);
       for(int j=0;j<width;++j){
         const double v=.5*(a[j]+b[j])+t.step*.125*(a[static_cast<std::size_t>(width)+j]-b[static_cast<std::size_t>(width)+j]);
         const double d=1.5*(b[j]-a[j])/t.step-.25*(a[static_cast<std::size_t>(width)+j]+b[static_cast<std::size_t>(width)+j]);

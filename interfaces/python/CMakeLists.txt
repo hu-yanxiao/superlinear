@@ -9,6 +9,7 @@ get_filename_component(DEFAULT_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLU
 set(SUPERLINEAR_SOURCE_DIR "${DEFAULT_SOURCE}" CACHE PATH "Matching superlinear C++ source checkout")
 set(SUPERLINEAR_SOURCE_REVISION "unknown" CACHE STRING "Audited source revision")
 set(S "${SUPERLINEAR_SOURCE_DIR}")
+set(EMBEDDED "${S}/interfaces/lammps/ML-SUS2")
 if(SUPERLINEAR_SOURCE_REVISION STREQUAL "unknown")
   find_package(Git QUIET)
   if(GIT_FOUND)
@@ -25,6 +26,9 @@ if(NOT EXISTS "${S}/dev_src/mtpr_adaptive_radial.cpp")
 endif()
 pybind11_add_module(_core MODULE NO_EXTRAS
   bindings/core.cpp
+  "${EMBEDDED}/sus2_sl_model.cpp" "${EMBEDDED}/sus2_sl_kernel.cpp"
+  "${EMBEDDED}/sus2_sl_adaptive.cpp" "${EMBEDDED}/sus2_sl_joint.cpp"
+  "${EMBEDDED}/sus2_sl_radial.cpp" "${EMBEDDED}/sus2_sl_radial_math.cpp"
   "${S}/src/common/utils.cpp" "${S}/src/common/stdafx.cpp"
   "${S}/src/basic_potentials.cpp" "${S}/src/basic_mlip.cpp"
   "${S}/src/configuration.cpp" "${S}/src/neighborhoods.cpp"
@@ -35,7 +39,8 @@ pybind11_add_module(_core MODULE NO_EXTRAS
   "${S}/dev_src/mtpr_adaptive_radial.cpp"
   "${S}/dev_src/mtpr_adaptive_initialization.cpp"
   "${S}/dev_src/sh_model_init.cpp")
-target_include_directories(_core PRIVATE "${S}" "${S}/src" "${S}/src/common" "${S}/dev_src" "${S}/cblas")
+target_include_directories(_core PRIVATE "${S}" "${S}/src" "${S}/src/common" "${S}/dev_src" "${S}/cblas" "${EMBEDDED}")
+target_compile_definitions(_core PRIVATE SUS2_SL_ENABLE_BATCH_BLAS)
 target_link_libraries(_core PRIVATE ${BLAS_LIBRARIES})
 target_compile_definitions(_core PRIVATE MLIP_DEV _MLP_NOLOG
   SUPERLINEAR_SOURCE_REVISION="${SUPERLINEAR_SOURCE_REVISION}")

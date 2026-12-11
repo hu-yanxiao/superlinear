@@ -18,6 +18,11 @@ class Kernel {
   explicit Kernel(const Model&);
   void configure_radial(RadialTableMode,double spacing=0.001,
                         std::size_t max_bytes=std::numeric_limits<std::size_t>::max());
+  // Opt-in after configure_radial(), before evaluating the first frame.
+  void enable_radial_blocks() {
+    if(!mix_) throw std::invalid_argument("radial blocks require a mix-basis model");
+    mix_->enable_blocks();
+  }
   // Model species IDs, not compact LAMMPS type numbers. An explicitly empty
   // selection admits no frozen tables; an unset selection preserves standalone
   // callers' historical all-model-species behavior.
@@ -27,6 +32,13 @@ class Kernel {
   int communication_width() const;
   double cutoff() const { return model_.cutoff(); }
   RadialTableStats radial_stats() const { return mix_ ? mix_->stats() : radial_.stats(); }
+  bool batch_blas_active() const {
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+    return batch_active_;
+#else
+    return false;
+#endif
+  }
   double memory_usage() const;
   void configure_profile(bool enabled) { profile_enabled_=enabled; outer_profile_.fill(0); }
   // Per-call seconds: forward+contract, mixer/Adaptive forward, readout+graph
@@ -55,6 +67,11 @@ class Kernel {
   std::size_t mix_cache_stride_=0;
   bool mix_cache_enabled_=false;
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
+#ifdef SUS2_SL_ENABLE_BATCH_BLAS
+  bool batch_requested_=false,batch_active_=false;
+  std::vector<double> batch_weights_[2],batch_raw_,batch_out_,batch_factor_,batch_coupling_;
+  template<bool Gate,bool Reverse> void batch_mix_edges();
+#endif
   template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges();
   template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;

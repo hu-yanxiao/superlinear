@@ -9,6 +9,33 @@ Adaptive `shared-o` is selected in the saved model, with no additional ASE
 flag. Rebuild this extension from the updated source; `calculator.metadata["projection"]`
 reports `"shared-o"`. See [the model configuration](../../docs/ADAPTIVE_SHARED_O.md).
 
+## CPU execution backends
+
+The default `SuperlinearCalculator(model, species)` uses double-precision analytic
+radial functions. For supported Effect mix-basis models, ASE calls the embedded
+inference kernel in process. It groups directed neighbor edges into matrices
+and uses BLAS for the radial projection and its force derivative. The same
+calculator can follow changes of box shape, positions and composition. Unsupported
+model layouts use the native C++ evaluator. Set `backend="native"` to request
+that evaluator explicitly.
+
+For long trajectories, `backend="embedded-table"` opts into cubic Hermite
+interpolation for Effect mix-basis. Each calculator builds blocks of 32
+intervals, at 0.001 Å spacing, for the actual species pairs and distances
+visited. The node budget is 256 MiB. Intervals outside the radial domain,
+blocks that fail their interpolation check, and requests over budget use
+the analytic functions. Benchmark the cold first call separately from
+steady-state MD when comparing these modes.
+
+After evaluating a geometry, `calc.metadata` reports the backend, radial mode
+and whether the last step used batched BLAS. In table mode,
+`calc.metadata["radial_table_stats"]` includes knot storage, hits and analytic
+fallbacks. For optional timings, call `calc.model.set_profiling(True)`, evaluate
+the trajectory, and read `calc.model.profile`. Times are cumulative seconds.
+For the embedded backend the neighbor timer includes preparing edges and
+atom types. For the native backend the kernel timer includes its internal
+neighbor search. Calling `set_profiling` resets all counters.
+
 ## Install
 
 **Python ≥3.9; Python 3.12 recommended.** Requires a C++17 compiler, BLAS and
