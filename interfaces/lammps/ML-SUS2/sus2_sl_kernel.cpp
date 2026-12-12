@@ -405,154 +405,25 @@ void Kernel::project_mix_tanh(int atom,double* moments){
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
 #include "sus2_sl_effect_batch.inc"
 #endif
-// Resolve the transverse block without choosing a local frame. Reverse
-// replays the short power sequence and returns the aggregate (p=0) seed.
-// This uses no persistent per-edge storage or additional communication.
-template<bool Reverse>
-static double azimuth_powers(int J,int stride,double c,const double* zi,const double* zj,
-                             const double* y,double* features,double aggregate,
-                             double* adj_i=nullptr,double* adj_j=nullptr,
-                             const double* dy=nullptr,std::array<double,3>* gradient=nullptr){
- const auto& table=sus2_azimuth::table(J);
- const int n=2*J+1, coord[3]={3,1,2};
- const double norm=std::sqrt(4.*std::acos(-1.)/3.);
- const double axis[3]={norm*y[3],norm*y[1],norm*y[2]};
- double u[4][9]={},v[4][9]={};
- std::copy_n(zi,n,u[0]);
- std::copy_n(zj,n,v[0]);
- for(int p=1;p<J;++p){
-  for(int t=0;t<table.count;++t){
-   const auto& r=table.terms[t];
-   const double a=axis[r.axis]*r.weight;
-   u[p][r.to]+=a*u[p-1][r.from];
-   v[p][r.to]+=a*v[p-1][r.from];
-  }
- }
- if(!Reverse){
-  double powers[4]={aggregate};
-  for(int p=1;p<J;++p){
-   double dot=0;
-   for(int m=0;m<n;++m)dot+=u[p][m]*v[p][m];
-   powers[p]=c*dot;
-  }
-  for(int m=0;m<J;++m){
-   double value=0;
-   for(int p=0;p<J;++p)value+=powers[p]*table.inverse[p][m];
-   features[m*stride]=value;
-  }
-  return 0;
- }
- double seeds[4]={},du[4][9]={},dv[4][9]={},daxis[3]={};
- for(int p=0;p<J;++p)
-  for(int m=0;m<J;++m)seeds[p]+=features[m*stride]*table.inverse[p][m];
- for(int p=J-1;p>=1;--p){
-  for(int m=0;m<n;++m){
-   du[p][m]+=c*seeds[p]*v[p][m];
-   dv[p][m]+=c*seeds[p]*u[p][m];
-  }
-  for(int t=0;t<table.count;++t){
-   const auto& r=table.terms[t];
-   const double a=r.weight*du[p][r.to],b=r.weight*dv[p][r.to];
-   du[p-1][r.from]+=axis[r.axis]*a;
-   dv[p-1][r.from]+=axis[r.axis]*b;
-   daxis[r.axis]+=a*u[p-1][r.from]+b*v[p-1][r.from];
-  }
- }
- for(int m=0;m<n;++m){adj_i[m]+=du[0][m];adj_j[m]+=dv[0][m];}
- for(int d=0;d<3;++d)for(int q=0;q<3;++q)
-  (*gradient)[q]+=norm*daxis[d]*dy[3*coord[d]+q];
- return seeds[0];
-}
-
 // Project the source moment onto the ray j -> i. Parity converts the
 // available i -> j harmonics (and their derivatives) to the opposite ray.
 // The self term uses the ordered reverse pair, even for periodic self images.
 void Kernel::directional_forward(const Edge&e,double r,const double* y,bool derivatives){
  mix_->evaluate(r,types_[e.j],types_[e.i],true,1,derivatives,dir_self_.data(),dir_self_dr_.data());
- const double* z=dir_z_.data()+std::size_t(e.j)*dir_width_;
- const int A=dir_lmax_+1;
- for(int J=1;J<=dir_lmax_;++J){
-  const int n=2*J+1;
-  const double scale=(J%2?-1.:1.)*(4.*std::acos(-1.)/n);
-  for(int g=0;g<gate_rank_;++g){
-   const int off=gate_rank_*(A*A-(J+1)*(J+1))+(gate_rank_-1-g)*n;
-   double dot=0;
-   for(int m=0;m<n;++m)dot+=z[off+m]*y[J*J+m];
-   const int f=(J-1)*gate_rank_+g;
-   dir_features_[f]=scale*dot-dir_self_[f];
-   if(dir_transverse_){
-    const double* zi=dir_z_.data()+std::size_t(e.i)*dir_width_+off;
-    const double c=4.*std::acos(-1.)/n;
-    double local=0,pair=0;
-    for(int m=0;m<n;++m){
-     local+=zi[m]*y[J*J+m];
-     pair+=zi[m]*z[off+m];
-    }
-    const double aggregate=c*pair-c*c*local*dot;
-    if(dir_azimuth_ && J>1){
-     const int first=sus2_azimuth::first(dir_lmax_,J)*gate_rank_+g;
-     azimuth_powers<false>(J,gate_rank_,c,zi,z+off,y,dir_features_.data()+first,aggregate);
-    }else dir_features_[dir_lmax_*gate_rank_+f]=aggregate;
-   }
-  }
- }
- const auto F=dir_features_.size();
- for(std::size_t a=0;a<dir_signal_.size();++a){
-  double v=0;
-  for(std::size_t f=0;f<F;++f)v+=dir_weights_[a*F+f]*dir_features_[f];
-  dir_signal_[a]=v;
- }
+ const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,
+        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
+ const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
+ response.forward(dir_z_.data()+i,dir_z_.data()+j,dir_self_.data(),y,
+                  dir_features_.data(),dir_signal_.data());
 }
 
 void Kernel::directional_reverse(const Edge&e,double r,const double* y,const double* dy,
                                  std::array<double,3>& gradient){
- const auto F=dir_features_.size();
- std::fill(dir_features_.begin(),dir_features_.end(),0.);
- for(std::size_t a=0;a<dir_seed_.size();++a)
-  for(std::size_t f=0;f<F;++f)dir_features_[f]+=dir_seed_[a]*dir_weights_[a*F+f];
- const double* z=dir_z_.data()+std::size_t(e.j)*dir_width_;
- double* adj=dir_z_adj_.data()+std::size_t(e.j)*dir_width_;
- const int A=dir_lmax_+1;
- double dr=0;
- for(int J=1;J<=dir_lmax_;++J){
-  const int n=2*J+1;
-  const double scale=(J%2?-1.:1.)*(4.*std::acos(-1.)/n);
-  for(int g=0;g<gate_rank_;++g){
-   const int off=gate_rank_*(A*A-(J+1)*(J+1))+(gate_rank_-1-g)*n;
-   const int f=(J-1)*gate_rank_+g;
-   const double seed=scale*dir_features_[f];
-   dr-=dir_features_[f]*dir_self_dr_[f];
-   for(int m=0;m<n;++m){
-    adj[off+m]+=seed*y[J*J+m];
-    for(int q=0;q<3;++q)gradient[q]+=seed*z[off+m]*dy[3*(J*J+m)+q];
-   }
-   if(dir_transverse_){
-    // Both endpoints can be images of one atom. Accumulate each seed,
-    // including the local one, before the existing reverse halo exchange.
-    const double* zi=dir_z_.data()+std::size_t(e.i)*dir_width_+off;
-    double* local_adj=dir_z_adj_.data()+std::size_t(e.i)*dir_width_+off;
-    const double c=4.*std::acos(-1.)/n;
-    double seed0;
-    if(dir_azimuth_ && J>1){
-     const int first=sus2_azimuth::first(dir_lmax_,J)*gate_rank_+g;
-     seed0=azimuth_powers<true>(J,gate_rank_,c,zi,z+off,y,dir_features_.data()+first,
-                                0.,local_adj,adj+off,dy,&gradient);
-    }else seed0=dir_features_[dir_lmax_*gate_rank_+f];
-    const double t=c*seed0;
-    double local=0,remote=0;
-    for(int m=0;m<n;++m){
-     local+=zi[m]*y[J*J+m];
-     remote+=z[off+m]*y[J*J+m];
-    }
-    for(int m=0;m<n;++m){
-     local_adj[m]+=t*(z[off+m]-c*y[J*J+m]*remote);
-     adj[off+m]+=t*(zi[m]-c*y[J*J+m]*local);
-     const double angular=-t*c*(zi[m]*remote+z[off+m]*local);
-     for(int q=0;q<3;++q)gradient[q]+=angular*dy[3*(J*J+m)+q];
-    }
-   }
-  }
- }
+ const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,
+        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
+ const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
+ const double dr=response.reverse(dir_z_.data()+i,dir_z_.data()+j,dir_self_dr_.data(),
+         y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient);
  for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
 }
 

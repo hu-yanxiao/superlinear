@@ -3,6 +3,7 @@
 // responses survive across sites. The gate is replayed for its pullback, so
 // storage for the local differentiation program scales with one neighborhood.
 #include "rd_m0_angular.h"
+#include "mtpr_directional_fast.inc"
 
 namespace directional_gate {
 struct Dual {
@@ -161,6 +162,12 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         cfg.has_site_energies(true);
         cfg.cal_se.resize(atoms); cfg.cal_se0.resize(atoms);
         cfg.type_mean.assign(cfg.unique_elems.size(),0.0);
+        // Keep the tape available as a numerical oracle for prediction.
+        const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
+        if (!reference || std::strcmp(reference,"1")!=0) {
+            PredictDirectionalGate(cfg,neighborhoods,forces,stress);
+            return;
+        }
     }
     Program p;
     std::vector<State> state(size_t(atoms)*width);

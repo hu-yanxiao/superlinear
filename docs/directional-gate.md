@@ -168,7 +168,31 @@ supports directional models. Kokkos rejects them. The corresponding GPUMD
 overlay requires single-device FP64 and supports the scalar mix-basis
 layouts. Existing executables may predate the new file versions.
 
-## Native verification
+## Native prediction and verification
+
+For 1.14–1.19, ordinary configuration-level predictions use
+`dev_src/mtpr_directional_fast.inc`. The native predictor reads current
+coefficients at each call, including unsaved updates. It shares the analytical
+edge projection and its reverse pass with the embedded CPU kernel through
+`dev_src/sus2_sl_azimuth.h`. Energy-only calls skip the reverse pass.
+Force and virial calls accumulate the seeds of both endpoints before
+differentiating the inner gate. Per-edge outer derivatives are retained for
+one neighborhood. A call-local cache stores up to 64 MiB of inner radial
+values, derivatives and sorted edge indices. Reverse-pair reuse requires
+identical ordered types and an exact distance match. Missing entries are
+evaluated directly, including on asymmetric and periodic neighborhoods.
+
+Set `SUS2_SL_STEP_RADIAL_CACHE=0` to disable this cache or
+`SUS2_SL_STEP_RADIAL_CACHE_MB` to a smaller nonnegative integer budget.
+Set `SUS2_SL_DIRECTIONAL_REFERENCE=1` to compare native predictions to
+the training reference. The latter switch does not affect the embedded CPU
+solver. Descriptors, component matrices, penalty evaluation and parameter
+derivatives use the reference irrespective of either setting.
+
+Build `native_tests/directional_prediction.cpp` against the native objects
+on POSIX and run `directional_prediction MODEL.sus2 DATA.cfg` to compare
+all four combinations of force and virial flags on the first frame, including
+site values and an in-memory coefficient perturbation.
 
 The native training reference in `dev_src/mtpr_directional.inc` applies an
 analytic force/virial tangent followed by a reverse parameter derivative.
