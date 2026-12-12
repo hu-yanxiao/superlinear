@@ -16,6 +16,9 @@ if [[ -f "$lammps_root/src/pair_sus2_superlinear.cpp" ]]; then
   echo "Native wrapper already installed; use a separate source tree for the standalone target" >&2
   exit 2
 fi
+[[ -f "$pkg_root/../../dev_src/sus2_sl_azimuth.h" ]] || {
+  echo "Missing shared dev_src/sus2_sl_azimuth.h in the source snapshot" >&2; exit 2;
+}
 sources=(pair_sus2_embedded)
 for source in "$pkg_root"/ML-SUS2/sus2_sl_*.cpp; do
   sources+=("$(basename "$source" .cpp)")
@@ -32,8 +35,8 @@ for source in "${sources[@]}"; do
   cp "$pkg_root/ML-SUS2/$source.cpp" "$pkg_root/ML-SUS2/$source.h" "$lammps_root/src/ML-SUS2/"
   cp "$pkg_root/ML-SUS2/$source.cpp" "$pkg_root/ML-SUS2/$source.h" "$lammps_root/src/"
 done
-cp "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/ML-SUS2/"
-cp "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/"
+cp "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/ML-SUS2/"
+cp "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/"
 cp "$pkg_root/MAKE/OPTIONS/Makefile.ml_sus2_embedded_base_avx2" \
    "$pkg_root/MAKE/OPTIONS/Makefile.ml_sus2_embedded_avx2" "$lammps_root/src/MAKE/OPTIONS/"
 echo "Installed self-contained sus2/embedded sources in $lammps_root"

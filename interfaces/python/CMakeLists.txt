@@ -33,6 +33,7 @@ pybind11_add_module(_core MODULE NO_EXTRAS
   "${S}/src/basic_potentials.cpp" "${S}/src/basic_mlip.cpp"
   "${S}/src/configuration.cpp" "${S}/src/neighborhoods.cpp"
   "${S}/src/radial_basis.cpp" "${S}/src/zbl.cpp" "${S}/src/zbl_pair.cpp"
+  "${S}/dev_src/sus2_sl_azimuth.h"
   "${S}/dev_src/matvec_oper.cpp" "${S}/dev_src/mtpr.cpp"
   "${S}/dev_src/mtpr_sh.cpp" "${S}/dev_src/mtpr_pure_w.cpp"
   "${S}/dev_src/pure_w_execution.cpp" "${S}/dev_src/pure_w_basis_kernels.cpp"

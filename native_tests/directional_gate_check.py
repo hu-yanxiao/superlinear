@@ -33,7 +33,7 @@ def predict(path, cfg):
     return [row["energy"]] + sum(row["forces"]+row["plus_stress"], [])
 
 
-def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=None):
+def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=None, azimuth=False):
     jmax = order if jmax is None else jmax
     base = tmp / f"{name}.sus2"
     model = tmp / f"{name}-seed.sus2"
@@ -48,15 +48,18 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     direction = [f"--directional-gate-l-max={jmax}"]
     if transverse:
         direction.append("--directional-gate-transverse")
+    if azimuth:
+        direction.append("--directional-gate-azimuth")
     invoke(args.binary, "init-sh", base, *cmd, *direction)
     invoke(args.binary, "init-sh", off, *cmd, "--directional-gate-l-max=0")
     invoke(args.binary, "init-sh", baseline, *cmd)
     assert off.read_bytes() == baseline.read_bytes()
     header = dict(row.split(" = ", 1) for row in base.read_text().splitlines() if " = " in row)
     adaptive_mode = "--superlinear-mode=radial-coefficient-gate" in cmd
-    version = "1." + str(14 + int(adaptive_mode) + 2*int(transverse)) + ".0"
+    version = "1." + str(14 + int(adaptive_mode) + (4 if azimuth else 2*int(transverse))) + ".0"
     assert header["version"] == version
-    expected = (order+1)*projection_width*jmax*3*(2 if transverse else 1)
+    row_width = 3*(jmax+jmax*(jmax+1)//2) if azimuth else 3*jmax*(2 if transverse else 1)
+    expected = (order+1)*projection_width*row_width
     assert int(header["directional_gate_weight_count"]) == expected
     assert series(header["directional_gate_weights"]) == [0.0]*expected
     invoke(args.seed, base, model)
@@ -79,7 +82,7 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     assert compare(active, predict(restored, tmp / "cluster.cfg")) < 1e-10
     diff = compare(active, ref)
     assert diff > 1e-11, (name, diff)
-    if transverse:
+    if transverse or azimuth:
         width = jmax*3
         def write_block(path, content, coeffs):
             content = re.sub(r"(?m)^directional_gate_weight_count = .*",
@@ -89,13 +92,38 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
         axial = tmp / "axial.sus2"
         single = "1.15.0" if adaptive_mode else "1.14.0"
         write_block(axial, text.replace("version = "+version, "version = "+single),
-                    [v for k,v in enumerate(weights) if k//width % 2 == 0])
-        write_block(off, text, [v if k//width % 2 == 0 else 0. for k,v in enumerate(weights)])
+                    [v for k,v in enumerate(weights) if k % row_width < width])
+        write_block(off, text, [v if k % row_width < width else 0. for k,v in enumerate(weights)])
         axial_ref = predict(axial, tmp / "cluster.cfg")
         assert compare(axial_ref, predict(off, tmp / "cluster.cfg")) < 1e-10
         difference = compare(active, axial_ref)
         assert difference > 1e-12, (name, difference)
         print(name, "transverse change", difference)
+        if azimuth:
+            # Every 1.16/17 model embeds exactly by tying the m weights
+            # within each J of each response row. J=1 has identical width.
+            aggregate = tmp / "aggregate.sus2"
+            tied = tmp / "tied.sus2"
+            previous = "1.17.0" if adaptive_mode else "1.16.0"
+            collapsed, expanded = [], []
+            for first in range(0,expected,row_width):
+                row = weights[first:first+2*width]
+                collapsed.extend(row)
+                expanded.extend(row[:width])
+                for j in range(jmax):
+                    expanded.extend(row[width+j*3:width+(j+1)*3]*(j+1))
+            write_block(aggregate, text.replace("version = "+version, "version = "+previous), collapsed)
+            write_block(tied, text, expanded)
+            assert ("version = "+version+"\n") in restored.read_text()
+            for cfg in ("cluster.cfg", "periodic.cfg"):
+                reference = predict(aggregate, tmp / cfg)
+                assert compare(reference, predict(tied, tmp / cfg)) < 1e-10
+            if jmax > 1:
+                assert compare(active, predict(tied, tmp / "cluster.cfg")) > 1e-12
+                off.write_text(text.replace("version = "+version,"version = "+previous))
+                invoke(args.binary, "roundtrip-model-dev", off, restored, reject=True)
+                if args.embedded:
+                    invoke(args.embedded, off, tmp / "cluster.cfg", reject=True)
         for bad in [text.replace("version = "+version,"version = "+single),
                     text + "\nversion = " + version + "\n",
                     text + "\ndirectional_gate_transverse = true\n",
@@ -144,6 +172,10 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
             invoke(args.binary, "roundtrip-model-dev", model, restored, reject=True)
         model.write_text(text)
     if name == "effect":
+        for invalid in ("--directional-gate-azimuth", "--directional-gate-azimuth=bad"):
+            invoke(args.binary, "init-sh", restored, *cmd, invalid, reject=True)
+        invoke(args.binary, "init-sh", restored, *cmd, "--directional-gate-azimuth",
+               "--directional-gate-l-max=5", reject=True)
         for invalid in ["true", "bad"]:
             invoke(args.binary, "init-sh", restored, *cmd, f"--directional-gate-transverse={invalid}", reject=True)
         for bad in [text.replace("1.14.0", "1.12.0"),
@@ -194,3 +226,14 @@ with TemporaryDirectory() as temp:
           "--inner-readout"], 2, transverse=True)
     check(tmp, "transverse-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
           "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, transverse=True)
+    check(tmp, "azimuth-j1", [], 2, jmax=1, azimuth=True)
+    check(tmp, "azimuth-linear", [], 2, 4, azimuth=True)
+    check(tmp, "azimuth-tanh", ["--effect-gate-projection=tanh-gate", "--readout-mode=species"],
+          2, 4, transverse=True, jmax=3, azimuth=True)
+    check(tmp, "azimuth-full", adaptive+["--two-layer-gate-decoupled-scaling"], 6, azimuth=True)
+    check(tmp, "azimuth-shared-o", adaptive+["--adaptive-radial-projection=shared-o",
+          "--adaptive-radial-activation=tanh", "--adaptive-radial-amplitude-mode=species"], 3, 3, azimuth=True)
+    check(tmp, "azimuth-rank-one", adaptive+["--adaptive-radial-projection=shared-n",
+          "--inner-readout"], 2, azimuth=True)
+    check(tmp, "azimuth-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
+          "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, azimuth=True)

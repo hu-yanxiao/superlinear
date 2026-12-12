@@ -90,6 +90,36 @@ struct Program {
             for (const auto& p:parameters) (*gradient)[p.second]+=nodes[p.first].adj.value;
     }
 };
+
+// The common axis is the l=1 harmonic in Cartesian order. All products
+// live on the native tape so the force/virial loss differentiates through
+// every power of the generator and both endpoint moments.
+void resolve(Program& p, int order, const int axis[3], int aggregate,
+             std::array<int,9> zi, std::array<int,9> zj,
+             double c, int stride, int* output)
+{
+    const auto& table=sus2_azimuth::table(order);
+    int powers[4]={aggregate};
+    for (int k=1;k<order;++k) {
+        std::array<int,9> a={}, b={};
+        for (int t=0;t<table.count;++t) {
+            const auto& r=table.terms[t];
+            a[r.to]=p.add(a[r.to],p.product(zi[r.from],axis[r.axis],r.weight));
+            b[r.to]=p.add(b[r.to],p.product(zj[r.from],axis[r.axis],r.weight));
+        }
+        zi=a; zj=b;
+        int dot=0;
+        for (int m=0;m<2*order+1;++m)
+            dot=p.add(dot,p.product(zi[m],zj[m]));
+        powers[k]=p.scale(dot,c);
+    }
+    for (int m=0;m<order;++m) {
+        int value=0;
+        for (int k=0;k<order;++k)
+            value=p.add(value,p.scale(powers[k],table.inverse[k][m]));
+        output[m*stride]=value;
+    }
+}
 } // namespace directional_gate
 
 void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
@@ -140,7 +170,9 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         return id;
     };
     std::vector<int> moment(alpha_moments_count), raw, y(H), radial(L*G);
-    const int axial_width=J*G, response_width=axial_width*(DirectionalGateTransverse() ? 2 : 1);
+    const int axial_width=J*G;
+    const int response_width=DirectionalGateAzimuth() ? sus2_azimuth::blocks(J)*G
+        : axial_width*(DirectionalGateTransverse() ? 2 : 1);
     std::vector<int> signal(P), direction(response_width), hidden(K), joint(joint_readout_graph_.moments_count);
     std::vector<std::array<int,3> > coords;
     auto accumulate = [&](int& sum,int a,int b,double scale) {
@@ -293,16 +325,28 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         // also remove other images of the same atom in periodic cells.
         basis(second,first,true,r,radius);
         inner_radial(second,first,1,J+1);
+        int axis[3]={};
+        if (DirectionalGateAzimuth() && J>1) {
+            const double scale=1.0/RDM0Angular::PoleValue(1);
+            axis[0]=p.scale(y[3],scale);
+            axis[1]=p.scale(y[1],scale);
+            axis[2]=p.scale(y[2],scale);
+        }
         for (int l=1;l<=J;++l) {
             const double pole=RDM0Angular::PoleValue(l);
             const double norm=(l%2 ? -1.0 : 1.0)/(pole*pole);
             for (int g=0;g<G;++g) {
                 int response=0, local_dot=0, pair_dot=0;
+                std::array<int,9> local_z={}, source_z={};
                 for (int h=l*l;h<(l+1)*(l+1);++h) {
                     const int zj=p.bind(source[g*H+h]);
                     accumulate(response,zj,y[h],1);
                     if (DirectionalGateTransverse()) {
                         const int zi=p.bind(state[size_t(i)*width+g*H+h]);
+                        if (DirectionalGateAzimuth() && l>1) {
+                            local_z[h-l*l]=zi;
+                            source_z[h-l*l]=zj;
+                        }
                         accumulate(local_dot,zi,y[h],1);
                         accumulate(pair_dot,zi,zj,1);
                     }
@@ -314,8 +358,11 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                     // off the bond once, with no parity or self subtraction.
                     // Distinct bindings also sum both seeds for self images.
                     const double c=1.0/(pole*pole);
-                    direction[axial_width+f]=p.add(p.scale(pair_dot,c),
-                                                  p.product(local_dot,response,-c*c));
+                    const int aggregate=p.add(p.scale(pair_dot,c),p.product(local_dot,response,-c*c));
+                    if (DirectionalGateAzimuth() && l>1)
+                        resolve(p,l,axis,aggregate,local_z,source_z,c,G,
+                                direction.data()+sus2_azimuth::first(J,l)*G+g);
+                    else direction[axial_width+f]=aggregate;
                 }
             }
         }

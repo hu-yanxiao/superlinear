@@ -31,6 +31,9 @@ if (( ${#legacy[@]} )); then
   echo "Existing old-make objects/binaries or historical SUS2 package detected; use a clean isolated source tree" >&2
   exit 2
 fi
+[[ -f "$pkg_root/../../dev_src/sus2_sl_azimuth.h" ]] || {
+  echo "Missing shared dev_src/sus2_sl_azimuth.h in the source snapshot" >&2; exit 2;
+}
 sources=(pair_sus2_embedded)
 for source in "$pkg_root"/ML-SUS2/sus2_sl_*.cpp; do
   sources+=("$(basename "$source" .cpp)")
@@ -65,7 +68,8 @@ for source in "${sources[@]}"; do
 done
 copy_if_changed "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/sus2_sl_zbl.h"
 copy_if_changed "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$lammps_root/src/sus2_sl_mix_radial.h"
-installed+=(src/sus2_sl_zbl.h src/sus2_sl_mix_radial.h)
+copy_if_changed "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$lammps_root/src/sus2_sl_azimuth.h"
+installed+=(src/sus2_sl_zbl.h src/sus2_sl_mix_radial.h src/sus2_sl_azimuth.h)
 for suffix in cpp h; do
   copy_if_changed "$pkg_root/ML-SUS2-KK/pair_sus2_embedded_kokkos.$suffix" "$lammps_root/src/KOKKOS/pair_sus2_embedded_kokkos.$suffix"
   installed+=("src/KOKKOS/pair_sus2_embedded_kokkos.$suffix")

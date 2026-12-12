@@ -84,8 +84,8 @@ does not imply updating unrelated training sources in an older server checkout.
 
 ## Directional coordination
 
-Rebuild the CPU pair style before loading a directional Effect (1.14.0, 1.16.0) or
-Adaptive (1.15.0, 1.17.0) mix-basis file. The model chooses the directional order
+Rebuild the CPU pair style before loading a directional Effect (1.14.0, 1.16.0, 1.18.0) or
+Adaptive (1.15.0, 1.17.0, 1.19.0) mix-basis file. The model chooses the directional order
 `J = directional_gate_l_max` in the range `1..sh_l_max` (up to 4). No additional
 pair-style setting is required. The Kokkos pair style rejects these versions.
 
@@ -100,6 +100,14 @@ Versions 1.16.0 and 1.17.0 also correlate the two endpoint moments projected
 perpendicular to the bond harmonic. The kernel uses the existing halo width,
 adds adjoints to both atoms and differentiates the projection with respect to
 the bond direction. Only the axial term needs a reverse-pair radial slope.
+
+Versions 1.18.0 and 1.19.0 resolve the transverse term by |m| for J up to 4.
+The same endpoint buffers supply every sector. The CPU kernel replays at
+most three generator powers in reverse to differentiate both endpoints and
+the bond axis. The step cache retains the same dimensions. Include
+`dev_src/sus2_sl_azimuth.h` when distributing source snapshots. Both CPU
+and Kokkos installation scripts copy it into the standalone build tree.
+The Kokkos kernel continues to reject directional files.
 
 These versions also support `RBChebyshev_sss_asym` with either one or two
 cutoffs. For both `K` and `LK` scaling, the fixed asymmetry parameters span

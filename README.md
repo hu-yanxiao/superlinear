@@ -51,7 +51,9 @@ Effect and Adaptive mix-basis models accept
 `model.coordination.directional_l_max`. Set it between 1 and `model.l_max`
 to add a [bond-direction response](docs/directional-gate.md) to the source
 gate. With a positive order, set `model.coordination.directional_transverse: true`
-to include the transverse correlation of both endpoints. All new coefficients
+to include the transverse correlation of both endpoints. For independent
+|m| correlations set `model.coordination.directional_azimuth: true`. This
+enables the transverse term and resolves it for orders 1 to 4. All new coefficients
 start at zero. Omitting both options on a fresh fit keeps the
 existing model format and execution path.
 

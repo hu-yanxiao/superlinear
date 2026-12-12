@@ -1,6 +1,12 @@
 // Standalone native SUS2-SH model reader; no training-library dependency.
 #ifndef LMP_SUS2_SL_MODEL_H
 #define LMP_SUS2_SL_MODEL_H
+// Standalone installs copy this header next to the CPU kernel.
+#if __has_include("sus2_sl_azimuth.h")
+#include "sus2_sl_azimuth.h"
+#else
+#include "../../../dev_src/sus2_sl_azimuth.h"
+#endif
 #include <array>
 #include <map>
 #include <string>
@@ -21,9 +27,13 @@ struct Model {
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;
+  bool directional_azimuth() const {
+    const auto version=text("version");
+    return version=="1.18.0" || version=="1.19.0";
+  }
   bool directional_transverse() const {
     const auto version=text("version");
-    return version=="1.16.0" || version=="1.17.0";
+    return directional_azimuth() || version=="1.16.0" || version=="1.17.0";
   }
   std::string text(const std::string &key,const std::string &fallback="") const;
   int integer(const std::string &key,int fallback=0) const;

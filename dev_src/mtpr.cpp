@@ -4,6 +4,7 @@
  *   See the LICENSE file for details.
  */
 
+#include "sus2_sl_azimuth.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1890,7 +1891,9 @@ int MLMTPR::DirectionalGateWeightCount() const
 {
 	if (!directional_gate_l_max_) return 0;
 	const int rows = AdaptiveUsesMixBasis() ? AdaptiveRadialProjectionRowCount() : radial_func_count;
-	return CheckedIntProduct(rows, size_t(directional_gate_l_max_)*two_layer_gate_k_rank_*(DirectionalGateTransverse() ? 2 : 1),
+	const int blocks = DirectionalGateAzimuth() ? sus2_azimuth::blocks(directional_gate_l_max_)
+		: directional_gate_l_max_*(DirectionalGateTransverse() ? 2 : 1);
+	return CheckedIntProduct(rows, size_t(blocks)*two_layer_gate_k_rank_,
 	                         "Directional gate weights");
 }
 
@@ -4810,10 +4813,11 @@ void MLMTPR::Load(const string& filename)
 	const bool effect_v111 = model_file_version == "1.11.0";
 	directional_gate_l_max_ = 0;
 	directional_gate_weights_.clear();
-	directional_gate_transverse_ = model_file_version == "1.16.0" || model_file_version == "1.17.0";
+	directional_gate_azimuth_ = model_file_version == "1.18.0" || model_file_version == "1.19.0";
+	directional_gate_transverse_ = directional_gate_azimuth_ || model_file_version == "1.16.0" || model_file_version == "1.17.0";
 	const bool directional_version = directional_gate_transverse_ || model_file_version == "1.14.0" || model_file_version == "1.15.0";
-	const bool adaptive_mix_v113 = model_file_version == "1.13.0" || model_file_version == "1.15.0" || model_file_version == "1.17.0";
-	const bool effect_mix_v112 = model_file_version == "1.12.0" || model_file_version == "1.14.0" || model_file_version == "1.16.0";
+	const bool adaptive_mix_v113 = model_file_version == "1.19.0" || model_file_version == "1.13.0" || model_file_version == "1.15.0" || model_file_version == "1.17.0";
+	const bool effect_mix_v112 = model_file_version == "1.18.0" || model_file_version == "1.12.0" || model_file_version == "1.14.0" || model_file_version == "1.16.0";
 	effect_tanh_gate_ = false;
 	effect_gate_hidden_values_cache_.clear();
 	bool effect_projection_seen = false;
@@ -6359,6 +6363,8 @@ void MLMTPR::Load(const string& filename)
 							return value;
 						};
 						directional_gate_l_max_ = read_positive("directional_gate_l_max");
+						if (DirectionalGateAzimuth() && directional_gate_l_max_ > 4)
+							ERROR("Azimuth-resolved directional gate requires J <= 4");
 						if (directional_gate_l_max_ > sh_l_max_)
 							ERROR("directional_gate_l_max exceeds sh_l_max");
 						const int count = read_positive("directional_gate_weight_count");
@@ -7415,7 +7421,7 @@ void MLMTPR::Save(const string& filename)
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
 	ofs << "version = "
-	    << (DirectionalGateTransverse() ? (AdaptiveUsesMixBasis() ? "1.17.0" : "1.16.0") : DirectionalGateLMax() ? (AdaptiveUsesMixBasis() ? "1.15.0" : "1.14.0") : AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
+	    << (DirectionalGateAzimuth() ? (AdaptiveUsesMixBasis() ? "1.19.0" : "1.18.0") : DirectionalGateTransverse() ? (AdaptiveUsesMixBasis() ? "1.17.0" : "1.16.0") : DirectionalGateLMax() ? (AdaptiveUsesMixBasis() ? "1.15.0" : "1.14.0") : AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
 	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
 	        (AdaptiveRadialV17() ? "1.7.0" : (JointReadoutEnabled() ? "1.6.0" : (AdaptiveRadialExtendedLayout() ? "1.5.0" : (TensorMessageEnabled() ? "1.4.0" : (UsesSpeciesReadout() ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << '\n';

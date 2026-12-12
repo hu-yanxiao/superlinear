@@ -79,7 +79,7 @@ def main():
                      'interfaces/lammps/ML-SUS2/sus2_sl_model.cpp', 'interfaces/lammps/ML-SUS2/sus2_sl_model.h',
                      'interfaces/lammps/ML-SUS2/sus2_sl_radial.cpp', 'interfaces/lammps/ML-SUS2/sus2_sl_radial.h',
                      'interfaces/lammps/ML-SUS2/sus2_sl_radial_math.cpp', 'interfaces/lammps/ML-SUS2/sus2_sl_radial_math.h',
-                     'interfaces/lammps/ML-SUS2/sus2_sl_zbl.h'):
+                     'interfaces/lammps/ML-SUS2/sus2_sl_zbl.h', 'dev_src/sus2_sl_azimuth.h'):
         sources[relative] = sha(a.source / relative)
     evidence = {str(f): sha(f) for f in (a.log, a.evidence / 'environment.txt', a.evidence / 'binary.sha256',
                                        a.evidence / 'build/compile_commands.json') if f.is_file()}

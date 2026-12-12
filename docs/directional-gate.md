@@ -33,6 +33,24 @@ Set `model.coordination.directional_transverse: true` next to a positive
 orders 1 and 2. The default is false. A saved model determines its own
 response layout, including during continuation.
 
+Use `model.coordination.directional_azimuth: true` or the
+`--directional-gate-azimuth` initialization flag for the |m| expansion.
+This setting automatically enables the transverse response. It requires
+`1 <= directional_l_max <= min(4,l_max)`. For example, the following
+fragment selects 32 axial and 80 transverse columns per response row
+when `model.l_max` is at least 4.
+
+```yaml
+model:
+  radial:
+    layout: mix-basis
+    warp_sharing: LK
+  coordination:
+    channels: 8
+    directional_l_max: 4
+    directional_azimuth: true
+```
+
 ## Definition
 
 For a directed edge with displacement x_j − x_i (including its image shift),
@@ -80,6 +98,34 @@ the gradients of u, v and y are `c(v − c y(vᵀy))`, `c(u − c y(uᵀy))` and
 `−c²(u(vᵀy) + v(uᵀy))`. Both endpoint gradients accumulate even when
 periodic images map to one atom.
 
+## Resolving the transverse response
+
+For each order J, decompose the transverse correlation into the J real
+|m| sectors about the bond. Sector m = 1,…,J combines the sine and cosine
+components of that order. It is invariant to rotation of either choice
+of transverse coordinate axes when applied to both endpoints together.
+The bond unit vector is `n = (Y₁₁, Y₁₋₁, Y₁₀) sqrt(4π/3)`.
+Let G(n) be the real skew generator about n divided by J. With endpoint
+moments written as rows, compute
+
+```
+u₀ = u,  v₀ = v,  t₀ = T[ij,J,g]
+uₚ = uₚ₋₁ G(n),  vₚ = vₚ₋₁ G(n),  tₚ = c (uₚ · vₚ)   for 1 ≤ p < J
+V[m,p] = (m/J)^(2p)                                    for 0 ≤ p < J
+T[ij,J,m,g] = sum_p tₚ (V⁻¹)[p,m]                      for 1 ≤ m ≤ J
+```
+
+On each sector the generator acts as a planar skew rotation scaled by
+m/J. Applying the same power to both endpoints weights that sector by
+(m/J)^(2p). The constant inverse recovers the sector correlations, whose
+sum equals the original T. Only the zeroth power requires an explicit
+axial subtraction. All higher powers annihilate the axial component.
+This calculation uses fixed tables in `dev_src/sus2_sl_azimuth.h` and
+requires no bond-frame construction. Forces include both endpoint
+derivatives and the derivative of G through n.
+
+## Serialization
+
 | Format | Model | B dimensions, last axis contiguous |
 | --- | --- | --- |
 | 1.14.0 | Effect | (l_max+1, K, J_max, Rg) |
@@ -93,6 +139,16 @@ by all T entries in the same (J,g) order. The file adds no extra keys.
 To preserve a trained axial model, pad **each row** with J_max × Rg zeros
 and update the version and count. With K = Rg = 8 and L = J_max = 4,
 Effect has 40 response rows of length 64 and 2,560 directional weights.
+
+For 1.18.0 (Effect) and 1.19.0 (Adaptive), the width per response row is
+`(J_max + J_max*(J_max+1)/2)*Rg`. D remains first. The zero-based column
+for sector m of J and channel g is
+`(J_max + J*(J-1)/2 + m - 1)*Rg + g`, with `0 <= g < Rg`. To reproduce
+a 1.16.0 or 1.17.0 model, copy its transverse weight for each J and g into
+every sector m for that pair, separately for each row. For J_max = 1 the
+two layouts coincide and the declared version is retained. For
+K = Rg = 8 and L = J_max = 4, Effect has 40 rows of length 112 and
+4,480 weights in this block.
 
 The three required fields `directional_gate_l_max`,
 `directional_gate_weight_count` and `directional_gate_weights` follow
@@ -135,6 +191,8 @@ python3 native_tests/directional_gate_check.py bin/mlp-sus2 bin/two_cutoff_seed_
 The script checks opt-in behavior, zero-weight equivalence, the dimer limit,
 nonzero sensitivity, malformed metadata, round trips, mixed derivatives and
 individual B gradients for both families and all Adaptive projection layouts.
+The resolved cases include tied-sector equivalence, J_max = 1 through 4,
+and J_max below the outer angular cutoff order.
 Append `--embedded /path/to/embedded-efs` to compare the transverse cases
 with the standalone CPU solver using one and two domains, including periodic
 self images. The build command is in `interfaces/lammps/tests/embedded_efs.cpp`.

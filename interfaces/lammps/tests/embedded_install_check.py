@@ -21,6 +21,9 @@ with tempfile.TemporaryDirectory(prefix="sus2-embedded-install-") as temporary:
             assert (root/path).read_text()==text,path
     assert (root/"src/pair_sus2_embedded.cpp").exists()
     assert (root/"src/sus2_sl_zbl.h").exists()
+    azimuth = installer.parents[3]/"dev_src/sus2_sl_azimuth.h"
+    for directory in (root/"src", root/"src/ML-SUS2"):
+        assert (directory/"sus2_sl_azimuth.h").read_bytes() == azimuth.read_bytes()
     assert not (root/"lib").exists(),"Unexpected external library installation"
     (root/"src/pair_sus2_superlinear.cpp").write_text("native wrapper sentinel\n")
     rejected=subprocess.run(["bash",str(installer),str(root)],capture_output=True,text=True)

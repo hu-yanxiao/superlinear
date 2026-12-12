@@ -54,6 +54,7 @@ class MLMTPR : public AnyLocalMLIP
 protected:
 	int directional_gate_l_max_ = 0;
 	bool directional_gate_transverse_ = false;
+	bool directional_gate_azimuth_ = false;
 	std::vector<double> directional_gate_weights_;
 	struct DirectionalRequest {
 		bool forces = false, stress = false, components = false, fixed_center = false;
@@ -1070,6 +1071,7 @@ public:
 						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis" || AdaptiveUsesMixBasis(); }
 						int EffectInnerMixCoeffCount() const;
 	int DirectionalGateLMax() const { return directional_gate_l_max_; }
+	bool DirectionalGateAzimuth() const { return directional_gate_azimuth_; }
 	bool DirectionalGateTransverse() const { return directional_gate_transverse_; }
 	int DirectionalGateWeightCount() const;
 	int DirectionalGateWeightOffset() const {

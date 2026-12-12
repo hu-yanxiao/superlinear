@@ -217,12 +217,12 @@ def verify_radial(path, source, installed_receipt, candidate_sha):
         cpu.require(sha(source / relative) == digest, 'Standalone radial source changed: ' + relative)
         if relative.startswith('interfaces/lammps/ML-SUS2-KK/'):
             target = 'src/KOKKOS/' + Path(relative).name
-        elif relative.startswith('interfaces/lammps/ML-SUS2/'):
+        elif relative == 'dev_src/sus2_sl_azimuth.h' or relative.startswith('interfaces/lammps/ML-SUS2/'):
             target = 'src/' + Path(relative).name
         else:
             continue
         cpu.require(installed.get(target) == digest, 'Standalone radial source differs from the successful candidate install: ' + target)
-    required = {'interfaces/lammps/ML-SUS2-KK/sus2_sl_kokkos_radial.h'} | {
+    required = {'interfaces/lammps/ML-SUS2-KK/sus2_sl_kokkos_radial.h', 'dev_src/sus2_sl_azimuth.h'} | {
         'interfaces/lammps/ML-SUS2/' + name for name in ('sus2_sl_model.cpp', 'sus2_sl_model.h',
         'sus2_sl_radial.cpp', 'sus2_sl_radial.h', 'sus2_sl_radial_math.cpp', 'sus2_sl_radial_math.h', 'sus2_sl_zbl.h')}
     cpu.require(required <= set(report['sources_sha256']), 'Missing mathematical source provenance')

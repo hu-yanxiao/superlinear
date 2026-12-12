@@ -44,7 +44,7 @@ bool HasSphericalHarmonicInitOptions(const map<string, string>& opts)
 		"body5-l-max",
 		"body6-l-max",
 		"sh-factor-pruning",
-		"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse",
+		"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth",
 		"write-sh-scalar-info",
 		"cutoff",
 		"max-dist",

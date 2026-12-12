@@ -6,6 +6,7 @@
 #include "../src/common/utils.h"
 #include "../src/zbl.h"
 
+#include "sus2_sl_azimuth.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1260,7 +1261,10 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		ERROR("--effect-radial-layout must be legacy or mix-basis.");
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
 	const int directional = StrictNonnegativeIntOpt(opts, "directional-gate-l-max", 0);
-	const bool transverse = BoolOpt(opts, "directional-gate-transverse", false);
+	const bool azimuth = BoolOpt(opts, "directional-gate-azimuth", false);
+	const bool transverse = BoolOpt(opts, "directional-gate-transverse", false) || azimuth;
+	if (azimuth && (!directional || directional > 4))
+		ERROR("--directional-gate-azimuth requires 1 <= --directional-gate-l-max <= 4");
 	if (transverse && !directional)
 		ERROR("--directional-gate-transverse requires positive --directional-gate-l-max");
 	if (directional > lmax || (directional && !effect_mix_basis))
@@ -1656,7 +1660,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
 	ofs << "version = "
-	    << (transverse ? (adaptive_mix_basis ? "1.17.0" : "1.16.0") : directional ? (adaptive_mix_basis ? "1.15.0" : "1.14.0") : adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
+	    << (azimuth ? (adaptive_mix_basis ? "1.19.0" : "1.18.0") : transverse ? (adaptive_mix_basis ? "1.17.0" : "1.16.0") : directional ? (adaptive_mix_basis ? "1.15.0" : "1.14.0") : adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << "\n";
 	ofs << "potential_name = " << name << "\n";
 	ofs << "scaling = " << scaling << "\n";
@@ -2103,9 +2107,10 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		if (directional) {
 			const int lanes = adaptive_projection == "shared-n" ? adaptive_shared_n_rank : rb_size;
 			const int outputs = adaptive_projection == "shared-o" ? 1 : outer_k_rank;
-			const int count = CheckedGraphCount({size_t(lmax+1), size_t(directional),
+			const int count = CheckedGraphCount({size_t(lmax+1),
+				size_t(azimuth ? sus2_azimuth::blocks(directional) : directional*(transverse ? 2 : 1)),
 				size_t(two_layer_gate_k_rank), size_t(adaptive_mix_basis ? outputs : kmax),
-				size_t(adaptive_mix_basis ? lanes : 1), size_t(transverse ? 2 : 1)}, "Directional gate weight count");
+				size_t(adaptive_mix_basis ? lanes : 1)}, "Directional gate weight count");
 			ofs << "directional_gate_l_max = " << directional << "\n"
 			    << "directional_gate_weight_count = " << count << "\n"
 			    << "directional_gate_weights = {";
