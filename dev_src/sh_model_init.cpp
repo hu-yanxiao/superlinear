@@ -1259,6 +1259,9 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	if (effect_radial_layout != "legacy" && effect_radial_layout != "mix-basis")
 		ERROR("--effect-radial-layout must be legacy or mix-basis.");
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
+	const int directional = StrictNonnegativeIntOpt(opts, "directional-gate-l-max", 0);
+	if (directional > lmax || (directional && !effect_mix_basis))
+		ERROR("--directional-gate-l-max requires mix-basis and 1 <= J <= l-max, or zero");
 	const bool adaptive_mix_basis = effect_mix_basis && superlinear_mode == "radial-coefficient-gate";
 	if (HasOpt(opts, "effect-radial-layout") && superlinear_mode == "pure-w-channelwise")
 		ERROR("--effect-radial-layout requires coordination-effect or coordination-adaptive.");
@@ -1650,7 +1653,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
 	ofs << "version = "
-	    << (adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
+	    << (directional ? (adaptive_mix_basis ? "1.15.0" : "1.14.0") : adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << "\n";
 	ofs << "potential_name = " << name << "\n";
 	ofs << "scaling = " << scaling << "\n";
@@ -2092,6 +2095,18 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 					  / std::sqrt(static_cast<double>(kmax))
 					: 0.0);
 			}
+			ofs << "}\n";
+		}
+		if (directional) {
+			const int lanes = adaptive_projection == "shared-n" ? adaptive_shared_n_rank : rb_size;
+			const int outputs = adaptive_projection == "shared-o" ? 1 : outer_k_rank;
+			const int count = CheckedGraphCount({size_t(lmax+1), size_t(directional),
+				size_t(two_layer_gate_k_rank), size_t(adaptive_mix_basis ? outputs : kmax),
+				size_t(adaptive_mix_basis ? lanes : 1)}, "Directional gate weight count");
+			ofs << "directional_gate_l_max = " << directional << "\n"
+			    << "directional_gate_weight_count = " << count << "\n"
+			    << "directional_gate_weights = {";
+			for (int i=0; i<count; ++i) ofs << (i ? ", 0" : "0");
 			ofs << "}\n";
 		}
 		if (radial_coefficient_gate) {

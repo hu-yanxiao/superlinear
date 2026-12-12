@@ -179,7 +179,7 @@ std::vector<std::vector<double> > Model::rows(const std::string &key,int width) 
 }
 void Model::load(const std::string &path) {
   *this=Model(); std::ifstream in(path.c_str()); require(bool(in),"cannot open "+path);
-  std::string line,radial_text; bool radial=false,header=false; int depth=0;
+  std::string line,radial_text,previous; bool radial=false,header=false; int depth=0;
   while (std::getline(in,line)) {
     line=trim(line); if (line.empty() || line[0]=='#') continue;
     if (!header) { require(line=="MTP","missing MTP header"); header=true; continue; }
@@ -196,6 +196,13 @@ void Model::load(const std::string &path) {
     const std::string key=trim(line.substr(0,eq)); std::string value=trim(line.substr(eq+1));
     require(!key.empty() && !has(key),"duplicate or empty field "+key);
     depth=0; for(char c:value) depth+=(c=='{')-(c=='}');
+    if(key.compare(0,17,"directional_gate_")==0) {
+      require(depth==0,"directional gate field must fit one line");
+      if(key=="directional_gate_l_max") require(previous=="two_layer_gate_radial_mixing_coeffs","misplaced "+key);
+      if(key=="directional_gate_weight_count") require(previous=="directional_gate_l_max","misplaced "+key);
+      if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
+    }
+    previous=key;
     while(depth>0 && std::getline(in,line)) {
       value+=" "+trim(line); for(char c:line) depth+=(c=='{')-(c=='}');
     }
@@ -264,7 +271,21 @@ void Model::load(const std::string &path) {
 void Model::validate() const {
   validate_index_capacity(*this);
   const auto ver=text("version");
-  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || ver=="1.12.0" || ver=="1.13.0","unsupported version "+ver);
+  const bool directional=ver=="1.14.0" || ver=="1.15.0";
+  const std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
+  for(const auto &f:fields)
+    if(f.first.compare(0,17,"directional_gate_")==0)
+      require(directional && direction_keys.count(f.first),"unexpected directional gate metadata "+f.first);
+  if(directional) {
+    for(const auto &key:direction_keys) require(has(key),"missing required field "+key);
+    for(const char* key:{"directional_gate_l_max","directional_gate_weight_count"})
+      require(text(key).find_first_not_of("0123456789")==std::string::npos,"invalid unsigned integer "+std::string(key));
+    const int j=integer("directional_gate_l_max");
+    require(j>=1 && j<=lmax,"invalid directional_gate_l_max");
+    const auto weights=text("directional_gate_weights");
+    require(weights.find('{',1)==std::string::npos,"directional_gate_weights requires a flat list");
+  }
+  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || ver=="1.12.0" || ver=="1.13.0" || directional,"unsupported version "+ver);
   const std::set<std::string> adaptive_keys={"adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_shared_n_rank","adaptive_radial_activation","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights","adaptive_radial_amplitude_optimizer_scales","adaptive_radial_weight_optimizer_scales"};
   const std::set<std::string> tensor_keys={"tensor_message_lmax","tensor_message_coeff_count","tensor_message_coeffs","tensor_message_optimizer_scales"};
   const std::set<std::string> joint_keys={"joint_readout_enabled","joint_readout_l_max","joint_readout_body_order","joint_readout_body_l_max","joint_readout_alpha_moments_count","joint_readout_alpha_index_basic_count","joint_readout_alpha_index_basic","joint_readout_sh_product_count","joint_readout_sh_products","joint_readout_scalar_count","joint_readout_scalar_mapping","joint_readout_scalar_info_count","joint_readout_scalar_info","joint_readout_coeff_count","joint_readout_coeffs","joint_readout_optimizer_scales"};
@@ -274,16 +295,18 @@ void Model::validate() const {
     if(f.first.compare(0,14,"joint_readout_")==0) require(joint_keys.count(f.first),"unknown joint metadata "+f.first);
     if(ver=="1.8.0") require(!adaptive_keys.count(f.first) && !tensor_keys.count(f.first) && !joint_keys.count(f.first),"version 1.8.0 is reserved for Legacy scalar models");
   }
-  if(ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.13.0") {
+  if(ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0") {
     for(const char *key:{"readout_mode","tensor_message_lmax","adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights"}) require(has(key),"missing required field "+std::string(key));
   }
-  if(ver=="1.7.0" || ver=="1.13.0") for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required v1.7 field "+std::string(key));
+  if(ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0") for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required v1.7 field "+std::string(key));
   require(text("potential_tag")=="SUS2-SH","requires a SUS2-SH spherical harmonic model");
   require(lmax>=0 && lmax<=4 && kmax>0 && integer("L")==lmax && static_cast<long long>(kmax)*(lmax+1)==radial_funcs,"inconsistent L/K dimensions");
   require(integer("sh_body_order")>=2 && integer("sh_body_order")<=6 && text("sh_parity")=="even","unsupported body order or parity");
   require(max_dist>min_dist && min_dist>=0 && scaling>0,"invalid distance or scaling");
   require(std::isfinite(angular_max_dist)&&angular_max_dist>0&&angular_max_dist<=max_dist,"angular_max_dist must be finite and in (0,max_dist]");
-  require(angular_max_dist==max_dist || text("radial_basis_type")=="RBChebyshev_sss" || text("radial_basis_type")=="RBLaguerre_log1p","two-cutoff support requires RBChebyshev_sss or RBLaguerre_log1p");
+  require(angular_max_dist==max_dist || text("radial_basis_type")=="RBChebyshev_sss" ||
+          text("radial_basis_type")=="RBLaguerre_log1p" || (directional && text("radial_basis_type")=="RBChebyshev_sss_asym"),
+          "two-cutoff support requires RBChebyshev_sss, RBLaguerre_log1p or directional RBChebyshev_sss_asym");
   const auto sm=text("scaling_map","LK"); require(sm=="L" || sm=="K" || sm=="LK" || sm=="pair","unknown scaling_map");
   auto count=[&](const std::string &key,size_t n) { require(numbers(key).size()==n,"wrong coefficient count in "+key); };
   count("shift_coeffs",species_count); count("species_coeffs",species_count);
@@ -301,8 +324,8 @@ void Model::validate() const {
   const auto outer=text("outer_radial_mode","legacy-plus-mixer");
   const bool adaptive_mix=outer=="adaptive-mix-basis";
   const bool mix=adaptive_mix || outer=="effect-mix-basis";
-  require(adaptive_mix==(ver=="1.13.0"),"adaptive-mix-basis requires version 1.13.0 and vice versa");
-  require((outer=="effect-mix-basis")==(ver=="1.12.0"),"effect-mix-basis requires version 1.12.0 and vice versa");
+  require(adaptive_mix==(ver=="1.13.0" || ver=="1.15.0"),"adaptive-mix-basis requires version 1.13.0 or 1.15.0 and vice versa");
+  require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0"),"effect-mix-basis requires version 1.12.0 or 1.14.0 and vice versa");
   require(mix || outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
   require(!has("effect_gate_projection") || (!adaptive_mix && mix && text("effect_gate_projection")=="tanh-gate"),
           "unsupported Effect gate projection");
@@ -344,6 +367,14 @@ void Model::validate() const {
     require(integer("effect_inner_mix_coeff_count",-1)==inner,"wrong Effect inner mix coefficient count");
     count("effect_inner_mix_coeffs",inner);
     count("two_layer_gate_radial_mixing_coeffs",index_product("Effect outer mix matrix",{lmax+1,O,kmax,radial_size}));
+    if(directional) {
+      const auto projection=text("adaptive_radial_projection","full");
+      const int channels=adaptive_mix ? (projection=="shared-o"?1:O) : kmax;
+      const int lanes=adaptive_mix ? (projection=="shared-n"?integer("adaptive_radial_shared_n_rank",1):radial_size) : 1;
+      const int n=index_product("directional gate weights",{lmax+1,channels,lanes,integer("directional_gate_l_max"),G});
+      require(integer("directional_gate_weight_count")==n,"wrong directional_gate_weight_count");
+      count("directional_gate_weights",n);
+    }
     const int weights=adaptive_mix ? 0 : has("effect_gate_projection")
         ? index_product("Effect tanh projection",{kmax,static_cast<long long>(Q)+radial_funcs})
         : index_product("Effect linear projection",{Q,radial_funcs});

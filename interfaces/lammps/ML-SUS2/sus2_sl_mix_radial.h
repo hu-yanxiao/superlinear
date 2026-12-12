@@ -15,7 +15,7 @@ class MixRadial {
   explicit MixRadial(const Model &m)
       : model_(m), basis_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,
                           m.scaling,m.text("radial_cutoff_type","legacy"),
-                          m.integer("radial_cutoff_p",5),m.angular_max_dist),
+                          m.integer("radial_cutoff_p",5),m.angular_max_dist,m.has("directional_gate_l_max")?m.kmax:0),
         L_(m.lmax+1), K_(m.kmax), G_(m.integer("two_layer_gate_k_rank")), O_(m.integer("outer_k_rank",1)),
         inner_(m.numbers("effect_inner_mix_coeffs")), outer_(m.numbers("two_layer_gate_radial_mixing_coeffs")),
         scales_(m.numbers("scal_coeffs")), separate_(m.numbers("two_layer_gate_scaling_coeffs")),

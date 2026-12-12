@@ -52,6 +52,21 @@ struct SHScalarInfo {
 class MLMTPR : public AnyLocalMLIP
 {
 protected:
+	int directional_gate_l_max_ = 0;
+	std::vector<double> directional_gate_weights_;
+	struct DirectionalRequest {
+		bool forces = false, stress = false, components = false, fixed_center = false;
+		Array1D* gradient = nullptr;
+		const std::vector<double>* energy_weights = nullptr;
+		const std::vector<Vector3>* force_weights = nullptr;
+		const Matrix3* stress_weights = nullptr;
+		std::vector<double>* site_features = nullptr;
+		std::vector<double>* descriptors = nullptr;
+		double* penalty = nullptr;
+		const std::vector<double>* penalty_weights = nullptr;
+	};
+	void EvaluateDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
+	                             const DirectionalRequest& request);
 	void MemAlloc();
 	void ResizeLinearComponentStorage();
 
@@ -1053,6 +1068,11 @@ public:
 						int AdaptiveInputWidth() const { return AdaptiveUsesMixBasis() ? sh_k_max_ : 1; }
 						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis" || AdaptiveUsesMixBasis(); }
 						int EffectInnerMixCoeffCount() const;
+	int DirectionalGateLMax() const { return directional_gate_l_max_; }
+	int DirectionalGateWeightCount() const;
+	int DirectionalGateWeightOffset() const {
+		return TwoLayerGateRadialMixingCoeffOffset() + TwoLayerGateRadialMixingCoeffCount();
+	}
 						int EffectInnerMixCoeffOffset() const { return TwoLayerGateRadialCoeffOffset(); }
 						int EffectInnerMixCoeffIndex(int l, int channel, int k, int n) const;
 						bool OuterUsesPureRadialMatrix() const {
@@ -1456,7 +1476,7 @@ public:
 							const int new_gate_body_mix_offset = new_gate_offset + gate_weight_count;
 							const int new_gate_edge_l1_offset =
 									new_gate_body_mix_offset + gate_body_mix_weight_count
-									+ gate_radial_mixing_count;
+									+ gate_radial_mixing_count + DirectionalGateWeightCount();
 								const int new_second_gate_radial_offset =
 									new_gate_edge_l1_offset + adaptive_radial_row_count
 										+ adaptive_radial_weight_count
@@ -1819,7 +1839,7 @@ public:
 								+ gate_scaling_count + gate_additive_count
 								+ gate_type_count + gate_weight_count
 								+ gate_body_mix_weight_count
-								+ gate_radial_mixing_count
+								+ gate_radial_mixing_count + DirectionalGateWeightCount()
 									+ adaptive_radial_row_count
 									+ adaptive_radial_weight_count
 									+ tensor_message_count
@@ -1877,6 +1897,16 @@ public:
 								regression_coeffs[TwoLayerGateBodyMixWeightOffset() + i] =
 									two_layer_gate_body_mix_weights_[i];
 						}
+					if (DirectionalGateLMax()) {
+						const int first = DirectionalGateWeightOffset();
+						const int count = DirectionalGateWeightCount();
+						if (static_cast<int>(old_coeffs.size()) == expected_new_size)
+							directional_gate_weights_.assign(old_coeffs.begin()+first, old_coeffs.begin()+first+count);
+						if (static_cast<int>(directional_gate_weights_.size()) != count)
+							ERROR("Invalid directional gate parameter layout");
+						std::copy(directional_gate_weights_.begin(), directional_gate_weights_.end(),
+						          regression_coeffs.begin()+first);
+					}
 					if (gate_radial_mixing_count > 0) {
 						if (static_cast<int>(two_layer_gate_radial_mixing_coeffs_.size())
 						    != gate_radial_mixing_count)

@@ -153,6 +153,13 @@ void MLMTPR::AccumulateAdaptiveRadialNormalizationSums(
 			neighborhoods_ptr = owned_neighborhoods.get();
 		}
 		const Neighborhoods& neighborhoods = *neighborhoods_ptr;
+		std::vector<double> directional;
+		const int width=alpha_scalar_moments+JointReadoutScalarCount();
+		if (DirectionalGateLMax()) {
+			DirectionalRequest request;
+			request.descriptors=&directional;
+			EvaluateDirectionalGate(training_set[cfg_index], neighborhoods, request);
+		}
 		PrepareAdaptiveRadial(neighborhoods, false, false);
 		// Reuse the post-rank gate cache prepared above. Sum every magnetic
 		// component together; a component-dependent scale would break rotation
@@ -169,16 +176,23 @@ void MLMTPR::AccumulateAdaptiveRadialNormalizationSums(
 			}
 			++sums.gate_samples;
 
-			ForwardAdaptiveRadialSite(neighborhoods[atom], atom, nullptr);
+			if (!DirectionalGateLMax()) ForwardAdaptiveRadialSite(neighborhoods[atom], atom, nullptr);
 			for (int q = 0; q < alpha_scalar_moments; ++q) {
 				const int node = alpha_moment_mapping[q];
-				const double value = adaptive_radial_execution_.values[node];
+				const double value = DirectionalGateLMax() ? directional[size_t(atom)*width+q]
+					: adaptive_radial_execution_.values[node];
 				if (!std::isfinite(value))
 					ERROR("Adaptive radial normalization statistics found non-finite outer scalar");
 				sums.outer_scalar_sq[q] += value * value;
 			}
-			if (JointReadoutEnabled() && collect_joint_statistics)
-				AccumulateJointReadoutScalarSquares(sums.joint_scalar_sq);
+			if (JointReadoutEnabled() && collect_joint_statistics) {
+				if (DirectionalGateLMax()) {
+					for (int q=0;q<JointReadoutScalarCount();++q) {
+						const double value=directional[size_t(atom)*width+alpha_scalar_moments+q];
+						sums.joint_scalar_sq[q]+=value*value;
+					}
+				} else AccumulateJointReadoutScalarSquares(sums.joint_scalar_sq);
+			}
 			++sums.outer_samples;
 		}
 	}

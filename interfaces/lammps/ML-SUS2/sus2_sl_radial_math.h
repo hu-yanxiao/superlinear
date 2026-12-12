@@ -63,6 +63,7 @@ private:
 	bool raw_valid_ = false, raw_derivatives_ = false;
 	std::vector<double> raw_values_, raw_ders_;
 protected:
+	bool channel_dependent_warp_ = false;
 	// Inference only: parameter/mixed derivative blocks are unspecified on hits.
 	bool TryInferenceRadialTable(double r, double scal, double s, int k);
 public:

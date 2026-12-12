@@ -1886,10 +1886,17 @@ int MLMTPR::TwoLayerGateEdgeL1WeightCount() const
 		: 0;
 }
 
+int MLMTPR::DirectionalGateWeightCount() const
+{
+	if (!directional_gate_l_max_) return 0;
+	const int rows = AdaptiveUsesMixBasis() ? AdaptiveRadialProjectionRowCount() : radial_func_count;
+	return CheckedIntProduct(rows, size_t(directional_gate_l_max_)*two_layer_gate_k_rank_,
+	                         "Directional gate weights");
+}
+
 int MLMTPR::TwoLayerGateEdgeL1WeightOffset() const
 {
-	return TwoLayerGateRadialMixingCoeffOffset()
-		+ TwoLayerGateRadialMixingCoeffCount()
+	return DirectionalGateWeightOffset() + DirectionalGateWeightCount()
 		+ AdaptiveRadialAmplitudeCount()
 		+ AdaptiveRadialWeightCount()
 		+ TensorMessageCoeffCount();
@@ -2087,8 +2094,7 @@ void MLMTPR::AccumulateTensorMessageIrrepSquares(std::vector<double>& sums) cons
 
 int MLMTPR::AdaptiveRadialAmplitudeOffset() const
 {
-	return TwoLayerGateRadialMixingCoeffOffset()
-		+ TwoLayerGateRadialMixingCoeffCount();
+	return DirectionalGateWeightOffset() + DirectionalGateWeightCount();
 }
 
 int MLMTPR::AdaptiveRadialWeightOffset() const
@@ -4130,6 +4136,8 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 				begin = AdaptiveRadialAmplitudeOffset();
 				count = AdaptiveRadialAmplitudeCount();
 			} else if (group == "adaptive_weight") {
+				if (DirectionalGateLMax()) selected_ranges.emplace_back(DirectionalGateWeightOffset(),
+				    DirectionalGateWeightOffset()+DirectionalGateWeightCount());
 				begin = AdaptiveRadialWeightOffset();
 				count = AdaptiveRadialWeightCount();
 			} else {
@@ -4800,8 +4808,11 @@ void MLMTPR::Load(const string& filename)
 		ERROR("MTP file must contain a version header");
 	const std::string model_file_version = ReadAssignmentTail(tmpline);
 	const bool effect_v111 = model_file_version == "1.11.0";
-	const bool adaptive_mix_v113 = model_file_version == "1.13.0";
-	const bool effect_mix_v112 = model_file_version == "1.12.0";
+	directional_gate_l_max_ = 0;
+	directional_gate_weights_.clear();
+	const bool directional_version = model_file_version == "1.14.0" || model_file_version == "1.15.0";
+	const bool adaptive_mix_v113 = model_file_version == "1.13.0" || model_file_version == "1.15.0";
+	const bool effect_mix_v112 = model_file_version == "1.12.0" || model_file_version == "1.14.0";
 	effect_tanh_gate_ = false;
 	effect_gate_hidden_values_cache_.clear();
 	bool effect_projection_seen = false;
@@ -4841,7 +4852,17 @@ void MLMTPR::Load(const string& filename)
 	std::string metadata_line;
 	int scaling_init_fields=0, scaling_element_fields=0;
 	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
+	int directional_fields = 0;
 	while (std::getline(ifs, metadata_line)) {
+		const auto directional_key = metadata_line.find("directional_gate_");
+		if (directional_key != std::string::npos &&
+		    (TrimCopy(metadata_line.substr(0,directional_key)).empty() ||
+		     metadata_line.find('}') < directional_key)) {
+			const char* names[] = {"directional_gate_l_max", "directional_gate_weight_count", "directional_gate_weights"};
+			if (!directional_version || directional_fields >= 3 ||
+			    TrimCopy(metadata_line.substr(0,metadata_line.find('='))) != names[directional_fields++])
+				ERROR("Unexpected, duplicate or misplaced directional_gate_ field");
+		}
 		const size_t equals = metadata_line.find('=');
 		if (equals == std::string::npos) continue;
 		const std::string key = TrimCopy(metadata_line.substr(0, equals));
@@ -4917,6 +4938,7 @@ void MLMTPR::Load(const string& filename)
 	if (model_file_version == "1.9.0" && grouped_block_fields!=1) ERROR("Version 1.9.0 requires outer_channel_block_size");
 	if (effect_v111 && (effect_projection_fields != 1 || effect_scalar_count_fields != 1))
 		ERROR("Version 1.11.0 requires explicit effect projection and gate scalar count");
+	if (directional_version && directional_fields != 3) ERROR("Missing directional gate metadata");
 	if ((effect_mix_v112 || adaptive_mix_v113) && (effect_inner_count_fields != 1 || effect_inner_coeff_fields != 1
 	    || effect_outer_mix_fields.size() != 4
 	    || (effect_projection_fields == 1 && effect_scalar_count_fields != 1)))
@@ -6311,6 +6333,41 @@ void MLMTPR::Load(const string& filename)
 					else
 						ReadDoubleList(ifs, two_layer_gate_radial_mixing_coeffs_, mixing_count);
 					ifs.ignore(1000, '\n');
+					if (directional_version) {
+						auto read_line = [&](const char* name) {
+							std::string line;
+							if (!std::getline(ifs,line) || line.find('=') == std::string::npos ||
+							    TrimCopy(line.substr(0,line.find('='))) != name)
+								ERROR(std::string("Missing ordered field ") + name);
+							return TrimCopy(line.substr(line.find('=') + 1));
+						};
+						auto read_positive = [&](const char* name) {
+							const auto text = read_line(name);
+							std::istringstream stream(text);
+							int value;
+							if (text.find_first_not_of("0123456789") != std::string::npos ||
+							    !(stream >> value) || value <= 0)
+								ERROR(std::string("Invalid positive integer ") + name);
+							return value;
+						};
+						directional_gate_l_max_ = read_positive("directional_gate_l_max");
+						if (directional_gate_l_max_ > sh_l_max_)
+							ERROR("directional_gate_l_max exceeds sh_l_max");
+						const int count = read_positive("directional_gate_weight_count");
+						if (count != DirectionalGateWeightCount())
+							ERROR("Invalid directional gate weight count");
+						std::istringstream stream(read_line("directional_gate_weights"));
+						char token;
+						if (!(stream >> token) || token != '{') ERROR("Malformed directional gate weights");
+						for (int i=0; i<count; ++i) {
+							double value;
+							if (!(stream >> value >> token) || !std::isfinite(value) ||
+							    token != (i+1 == count ? '}' : ','))
+								ERROR("Malformed directional gate weight list");
+							directional_gate_weights_.push_back(value);
+						}
+						if (stream >> token) ERROR("Trailing data in directional gate weights");
+					}
 					if (!(ifs >> tmpstr))
 						tmpstr = "";
 				} else {
@@ -6946,6 +7003,8 @@ void MLMTPR::Load(const string& filename)
 			    || tensor_scales_seen != (tensor_scale_fields == 1))
 				ERROR("SUS2-SH version 1.5.0 has misplaced optimizer-scale metadata");
 		}
+		if (directional_version && (!DirectionalGateLMax() || !EffectUsesMixBasis()))
+			ERROR("Missing ordered directional gate coefficients");
 		if (effect_v111 && (!is_sh_potential_ || !effect_projection_seen))
 			ERROR("Version 1.11.0 requires ordered tanh-gate metadata");
 		if (effect_mix_v112 && (!is_sh_potential_ || !EffectUsesMixBasis()
@@ -6969,6 +7028,20 @@ void MLMTPR::CalcDescriptors(Configuration& cfg, ofstream& ofs)
 	ofs.setf(ios::scientific);
 	ofs.precision(15);
 	Neighborhoods neighborhoods(cfg,p_RadialBasis->max_dist);
+	if (DirectionalGateLMax()) {
+		std::vector<double> values;
+		DirectionalRequest request;
+		request.descriptors = &values;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		ofs << "#start  " << cfg.size() << '\n';
+		const int width=alpha_scalar_moments+JointReadoutScalarCount();
+		for (int i=0;i<cfg.size();++i) {
+			ofs << neighborhoods[i].my_type;
+			for (int q=0;q<width;++q) ofs << '\t' << values[size_t(i)*width+q];
+			ofs << '\n';
+		}
+		return;
+	}
 	PrepareEvalCaches();
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		// Use the same configuration-level coefficient preparation and physical
@@ -7049,6 +7122,7 @@ void MLMTPR::CalcDescriptors(Configuration& cfg, ofstream& ofs)
 
 void MLMTPR::CalcpartialE(Configuration& cfg, ofstream& ofs)
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for CalcpartialE");
 	if (UsesSpeciesReadout())
 		ERROR("calc-partialE is not qualified for species readout; use calc-efs for total predictions");
 	ofs.setf(ios::scientific);
@@ -7321,7 +7395,7 @@ void MLMTPR::Save(const string& filename)
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
 	ofs << "version = "
-	    << (AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
+	    << (DirectionalGateLMax() ? (AdaptiveUsesMixBasis() ? "1.15.0" : "1.14.0") : AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
 	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
 	        (AdaptiveRadialV17() ? "1.7.0" : (JointReadoutEnabled() ? "1.6.0" : (AdaptiveRadialExtendedLayout() ? "1.5.0" : (TensorMessageEnabled() ? "1.4.0" : (UsesSpeciesReadout() ? "1.3.0"
 	        : (uses_extended_sh_format ? "1.2.0" : "1.1.0")))))))) << '\n';
@@ -7737,6 +7811,14 @@ void MLMTPR::Save(const string& filename)
 				}
 				ofs << "}\n";
 			}
+				if (DirectionalGateLMax()) {
+					ofs << "directional_gate_l_max = " << DirectionalGateLMax() << '\n'
+					    << "directional_gate_weight_count = " << DirectionalGateWeightCount() << '\n'
+					    << "directional_gate_weights = {";
+					for (int i=0; i<DirectionalGateWeightCount(); ++i)
+						ofs << (i ? ", " : "") << regression_coeffs[DirectionalGateWeightOffset()+i];
+					ofs << "}\n";
+				}
 				if (OuterUsesAdaptiveRadialCoefficients()) {
 					const int row_count = AdaptiveRadialAmplitudeCount();
 					const int weight_count = AdaptiveRadialWeightCount();
@@ -9195,6 +9277,13 @@ void MLMTPR::CalcEFS(Configuration& cfg)
 
 void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 {
+	if (DirectionalGateLMax()) {
+		DirectionalRequest request;
+		request.forces = request.stress = true;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		if (HasZBL() && ZBLEvaluationEnabled()) ZBL().AddTo(cfg);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		CalcAdaptiveRadialEFS(cfg, neighborhoods, true);
 		if (HasZBL() && ZBLEvaluationEnabled()) {
@@ -9506,6 +9595,12 @@ void MLMTPR::CalcEnergyAndSiteEnergiesImpl(
 	const Neighborhoods& neighborhoods,
 	std::vector<double>* out_energy_by_body_order)
 {
+	if (DirectionalGateLMax()) {
+		if (out_energy_by_body_order) ERROR("Directional gates do not support body-order decomposition");
+		EvaluateDirectionalGate(cfg, neighborhoods, DirectionalRequest());
+		if (HasZBL() && ZBLEvaluationEnabled()) cfg.energy+=ZBL().ComputeEnergy(cfg);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		if (out_energy_by_body_order != nullptr)
 			ERROR("SUS2-SH adaptive radial coefficients do not yet support body-order energy decomposition");
@@ -9609,6 +9704,15 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
                                           Array1D& out_grads_accumulator,
                                           const Neighborhoods& neighborhoods)
 {
+	if (DirectionalGateLMax()) {
+		DirectionalRequest request;
+		request.gradient = &out_grads_accumulator;
+		request.energy_weights = &ene_weight;
+		request.force_weights = &frc_weights;
+		request.stress_weights = &str_weights;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		AccumulateAdaptiveRadialCombinationGrad(
 			cfg, neighborhoods, ene_weight, frc_weights, str_weights,
@@ -10752,6 +10856,13 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
                                              Array1D& out_grads_accumulator,
                                              const Neighborhoods& neighborhoods)
 {
+	if (DirectionalGateLMax()) {
+		DirectionalRequest request;
+		request.gradient = &out_grads_accumulator;
+		request.energy_weights = &ene_weight;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		static const std::vector<Vector3> frc_weights;
 		static const Matrix3 str_weights(0.0, 0.0, 0.0,
@@ -11107,7 +11218,7 @@ int MLMTPR::SHBodyOrderMax() const
 
 bool MLMTPR::HasSHBodyOrderBlocks() const
 {
-	return is_sh_potential_ && has_sh_scalar_info_
+	return !DirectionalGateLMax() && is_sh_potential_ && has_sh_scalar_info_
 		&& static_cast<int>(sh_scalar_info_.size()) == alpha_scalar_moments
 		&& sh_body_order_ >= 2
 		&& !UsesSpeciesReadout()
@@ -11120,6 +11231,7 @@ void MLMTPR::CalcSHBodyOrderEnergyContributions(
 	const Neighborhoods& neighborhoods,
 	std::vector<double>& out_energy_by_body_order)
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for CalcSHBodyOrderEnergyContributions");
 	if (UsesSpeciesReadout())
 		ERROR("body-order energy decomposition is not qualified for species readout");
 	if (!HasSHBodyOrderBlocks())
@@ -11634,6 +11746,13 @@ void MLMTPR::CalcScalarHeadSiteComponents(
 	if (cfg.size() == 0 || readout_count == 0)
 		return;
 
+	if (DirectionalGateLMax()) {
+		Configuration copy(cfg);
+		DirectionalRequest request;
+		request.site_features = &out;
+		EvaluateDirectionalGate(copy, neighborhoods, request);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		PrepareEvalCaches();
 		PrepareAdaptiveRadial(neighborhoods, false, false);
@@ -11750,6 +11869,15 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 	                           bool need_stress,
 	                           bool fixed_center_readout_columns)
 {
+	if (DirectionalGateLMax()) {
+		DirectionalRequest request;
+		request.components = true;
+		request.fixed_center = fixed_center_readout_columns;
+		request.forces = need_forces;
+		request.stress = need_stress;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		CalcAdaptiveRadialComponents(cfg, neighborhoods, need_forces, need_stress,
 		                            fixed_center_readout_columns);
@@ -12037,6 +12165,13 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 	                         const Neighborhoods& neighborhoods,
 	                         bool fixed_center_readout_columns)
 {
+	if (DirectionalGateLMax()) {
+		DirectionalRequest request;
+		request.components = true;
+		request.fixed_center = fixed_center_readout_columns;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		return;
+	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		CalcAdaptiveRadialComponents(cfg, neighborhoods, false, false,
 		                            fixed_center_readout_columns);
@@ -12129,6 +12264,7 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 
 void MLMTPR::CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals)
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for CalcBasisFuncs");
 	if (is_sh_potential_) {
 		CalcSHBasisFuncs(Neighborhood, bf_vals);
 		return;
@@ -12222,6 +12358,7 @@ void MLMTPR::CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals)
 
 void MLMTPR::CalcBasisFuncsDers(const Neighborhood& Neighborhood)
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for CalcBasisFuncsDers");
 	if (is_sh_potential_) {
 		CalcSHBasisFuncsDers(Neighborhood);
 		return;
@@ -13227,6 +13364,7 @@ void MLMTPR::RadialCoeffsInit(ifstream& ifs_rad)
 
 void MLMTPR::CalcSiteEnergyDers(const Neighborhood& nbh)
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for CalcSiteEnergyDers");
 	if (UsesSpeciesReadout() && !is_sh_potential_)
 		ERROR("CalcSiteEnergyDers does not support species readout; use CalcEFS for adaptive species-readout models");
 	if (is_sh_potential_) {
@@ -13515,6 +13653,7 @@ void MLMTPR::AccumulateCombinationGrad(	const Neighborhood& nbh,
 										const double se_weight,
 										const Vector3* se_ders_weights) 
 {
+	if (DirectionalGateLMax()) ERROR("Directional gate requires configuration-level E/F/S or descriptors for AccumulateCombinationGrad");
 	if (UsesSpeciesReadout() && !is_sh_potential_)
 		ERROR("AccumulateCombinationGrad does not support species readout; use AccumulateEFSCombinationGrad for adaptive species-readout models");
 	if (is_sh_potential_) {
@@ -14665,3 +14804,5 @@ void MLMTPR::Perform_scaling()
 		max_linear[j] = 1e-10;
 	}
 }
+
+#include "mtpr_directional.inc"

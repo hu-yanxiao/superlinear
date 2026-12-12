@@ -161,7 +161,7 @@ void low_harmonics(const std::array<double,3>& edge,double r,int L,std::vector<d
 }
 double at(const std::vector<double>& v,int i,double fallback=0) { return i>=0&&i<int(v.size())?v[i]:fallback; }
 }
-Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,m.scaling,m.text("radial_cutoff_type","legacy"),m.integer("radial_cutoff_p",5),m.angular_max_dist) {
+Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,m.scaling,m.text("radial_cutoff_type","legacy"),m.integer("radial_cutoff_p",5),m.angular_max_dist,m.has("directional_gate_l_max")?m.kmax:0) {
  m.validate(); gated_=m.boolean("two_layer_gate_enabled");
  gate_rank_=m.integer("two_layer_gate_k_rank"); outer_rank_=m.boolean("outer_k_rank1_enabled")?m.integer("outer_k_rank",1):0;
  gate_begin_=m.integer("two_layer_gate_k_rank_basic_begin"); outer_begin_=m.integer("outer_k_rank1_basic_begin");
@@ -175,6 +175,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  gate_rank_weights_=m.numbers("two_layer_gate_k_rank_weights");outer_rank_weights_=m.numbers("outer_k_rank1_weights");species_=m.numbers("species_coeffs");bias_=m.numbers("shift_coeffs");body_mix_=m.numbers("two_layer_gate_body_mix_weights");
  if(gate_type_.empty()){gate_type_.resize(m.species_count*m.radial_funcs);for(int t=0;t<m.species_count;++t)for(int mu=0;mu<m.radial_funcs;++mu)gate_type_[t*m.radial_funcs+mu]=at(m.radial_coeffs,mu*(m.radial_size+m.species_count)+m.radial_size+t);}
  mix_tanh_=mix_ && m.has("effect_gate_projection");
+ dir_lmax_=m.integer("directional_gate_l_max");
  pure_=mix_ || m.text("outer_radial_mode")=="pure-matrix";mixing_=m.text("two_layer_gate_radial_mixing","none")=="full";
  adaptive_mode_=adaptive_mix || m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
  const auto effect_option=[](const char* name){
@@ -185,7 +186,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  };
  const bool effect=gated_ && !adaptive_mode_ && (!pure_ || mix_);
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
- batch_requested_=effect && mix_ && effect_option("SUS2_SL_EFFECT_BATCH_BLAS");
+ batch_requested_=effect && mix_ && !dir_lmax_ && effect_option("SUS2_SL_EFFECT_BATCH_BLAS");
 #endif
  effect_source_cache_=effect_option("SUS2_SL_EFFECT_SOURCE_CACHE") && effect;
  effect_forward_stream_=effect_option("SUS2_SL_EFFECT_FORWARD_STREAM") && effect;
@@ -213,6 +214,20 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
        : !adaptive_mix || adaptive_->projection_width()<=feature_width_;
  }
 
+ if(dir_lmax_){
+   const int L=m.lmax+1,A=dir_lmax_+1;
+   dir_begin_=gate_begin_+gate_rank_*(L*L-A*A);
+   dir_width_=gate_rank_*(A*A-1);
+   const int prefix=adaptive_projected_comm_?adaptive_->projection_width():feature_width_;
+   if(dir_width_>std::numeric_limits<int>::max()-prefix)
+     throw std::runtime_error("SUS2 embedded: directional communication width exceeds index capacity");
+   dir_weights_=m.numbers("directional_gate_weights");
+   dir_self_.resize(mix_->rows(true,1));
+   dir_self_dr_.resize(dir_self_.size());
+   dir_features_.resize(dir_lmax_*gate_rank_);
+   dir_signal_.resize(adaptive_mix?adaptive_->projection_width():m.radial_funcs);
+   dir_seed_.resize(dir_signal_.size());
+ }
  if(!mix_)mixer_=m.numbers("two_layer_gate_radial_mixing_coeffs");
  std::string sm=m.text("scaling_map","LK");scaling_mode_=sm=="pair"?0:(sm=="L"?1:(sm=="K"?2:3));
  species_readout_=m.text("readout_mode")=="species";body_combo_=m.text("two_layer_gate_mode")=="mu-body-linear-combo";
@@ -282,7 +297,7 @@ void Kernel::configure_species(std::vector<int> species){
  if(step_radial_cache_auto_)step_radial_cache_enabled_=gated_ || !frozen_enabled_;
  metadata_cache_enabled_=edge_metadata_requested_&&frozen_enabled_&&(gated_||(!pure_&&!adaptive_mode_));
 }
-int Kernel::communication_width()const{return adaptive_projected_comm_?adaptive_->projection_width():feature_width_;}
+int Kernel::communication_width()const{return (adaptive_projected_comm_?adaptive_->projection_width():feature_width_)+dir_width_;}
 Kernel::EdgeMetadata* Kernel::edge_metadata(const Edge&e){
  if(edge_metadata_.empty())return nullptr;
  // All callers traverse the owned edges_ copy, including begin's gate pass.
@@ -387,6 +402,59 @@ void Kernel::project_mix_tanh(int atom,double* moments){
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
 #include "sus2_sl_effect_batch.inc"
 #endif
+// Project the source moment onto the ray j -> i. Parity converts the
+// available i -> j harmonics (and their derivatives) to the opposite ray.
+// The self term uses the ordered reverse pair, even for periodic self images.
+void Kernel::directional_forward(const Edge&e,double r,const double* y,bool derivatives){
+ mix_->evaluate(r,types_[e.j],types_[e.i],true,1,derivatives,dir_self_.data(),dir_self_dr_.data());
+ const double* z=dir_z_.data()+std::size_t(e.j)*dir_width_;
+ const int A=dir_lmax_+1;
+ for(int J=1;J<=dir_lmax_;++J){
+  const int n=2*J+1;
+  const double scale=(J%2?-1.:1.)*(4.*std::acos(-1.)/n);
+  for(int g=0;g<gate_rank_;++g){
+   const int off=gate_rank_*(A*A-(J+1)*(J+1))+(gate_rank_-1-g)*n;
+   double dot=0;
+   for(int m=0;m<n;++m)dot+=z[off+m]*y[J*J+m];
+   const int f=(J-1)*gate_rank_+g;
+   dir_features_[f]=scale*dot-dir_self_[f];
+  }
+ }
+ const auto F=dir_features_.size();
+ for(std::size_t a=0;a<dir_signal_.size();++a){
+  double v=0;
+  for(std::size_t f=0;f<F;++f)v+=dir_weights_[a*F+f]*dir_features_[f];
+  dir_signal_[a]=v;
+ }
+}
+
+void Kernel::directional_reverse(const Edge&e,double r,const double* y,const double* dy,
+                                 std::array<double,3>& gradient){
+ const auto F=dir_features_.size();
+ std::fill(dir_features_.begin(),dir_features_.end(),0.);
+ for(std::size_t a=0;a<dir_seed_.size();++a)
+  for(std::size_t f=0;f<F;++f)dir_features_[f]+=dir_seed_[a]*dir_weights_[a*F+f];
+ const double* z=dir_z_.data()+std::size_t(e.j)*dir_width_;
+ double* adj=dir_z_adj_.data()+std::size_t(e.j)*dir_width_;
+ const int A=dir_lmax_+1;
+ double dr=0;
+ for(int J=1;J<=dir_lmax_;++J){
+  const int n=2*J+1;
+  const double scale=(J%2?-1.:1.)*(4.*std::acos(-1.)/n);
+  for(int g=0;g<gate_rank_;++g){
+   const int off=gate_rank_*(A*A-(J+1)*(J+1))+(gate_rank_-1-g)*n;
+   const int f=(J-1)*gate_rank_+g;
+   const double seed=scale*dir_features_[f];
+   dr-=dir_features_[f]*dir_self_dr_[f];
+   for(int m=0;m<n;++m){
+    adj[off+m]+=seed*y[J*J+m];
+    for(int q=0;q<3;++q)gradient[q]+=seed*z[off+m]*dy[3*(J*J+m)+q];
+   }
+  }
+ }
+ for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
+}
+
 template<bool Gate,bool Reverse,bool AdaptiveMix>
 void Kernel::mix_edges(){
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
@@ -406,19 +474,44 @@ void Kernel::mix_edges(){
   const auto ei=static_cast<std::size_t>(&e-edges_.data());
   double *cache=mix_cache_stride_ && ei<mix_edge_cache_.size()/mix_cache_stride_
       ? mix_edge_cache_.data()+ei*mix_cache_stride_ : nullptr;
+  // Long l=0 edges still query all directional orders of the source.
+  const int angular=std::max(active,dir_lmax_+1);
   if(cache && Gate && !Reverse){
-   if(!adaptive_mode_ && active<=4)low_harmonics<true>(e.d,r,active-1,y_scratch_,dy_scratch_);
-   else harmonics<true>(e.d,active-1,y_scratch_,dy_scratch_);
-   std::copy_n(y_scratch_.data(),active*active,cache);
-   std::copy_n(dy_scratch_.data(),3*active*active,cache+H);
+   if(!adaptive_mode_ && angular<=4)low_harmonics<true>(e.d,r,angular-1,y_scratch_,dy_scratch_);
+   else harmonics<true>(e.d,angular-1,y_scratch_,dy_scratch_);
+   std::copy_n(y_scratch_.data(),angular*angular,cache);
+   std::copy_n(dy_scratch_.data(),3*angular*angular,cache+H);
   }else if(!cache){
-   if(!adaptive_mode_ && active<=4)low_harmonics<Reverse>(e.d,r,active-1,y_scratch_,dy_scratch_);
-   else harmonics<Reverse>(e.d,active-1,y_scratch_,dy_scratch_);
+   if(!adaptive_mode_ && angular<=4)low_harmonics<Reverse>(e.d,r,angular-1,y_scratch_,dy_scratch_);
+   else harmonics<Reverse>(e.d,angular-1,y_scratch_,dy_scratch_);
   }
   const double *y=cache?cache:y_scratch_.data(),*dy=cache?cache+H:dy_scratch_.data();
   double* curves=cache?cache+4*H:nullptr;
   if(curves && !Gate)curves+=2*L*gate_rank_;
-  if(!Gate && !AdaptiveMix)prepare_edge_coefficients<false>(e);
+  if(!Gate && dir_lmax_){
+   // Save B*D and the reverse-pair slopes within the bounded edge budget.
+   // Reverse only needs these plus the cached harmonics and source block.
+   const auto ns=dir_signal_.size(),nf=dir_features_.size();
+   double* saved=cache?cache+mix_cache_stride_-ns-nf:nullptr;
+   if(Reverse && saved){
+    std::copy_n(saved,ns,dir_signal_.data());
+    std::copy_n(saved+ns,nf,dir_self_dr_.data());
+   }else{
+    directional_forward(e,r,y,Reverse || saved);
+    if(saved){
+     std::copy_n(dir_signal_.data(),ns,saved);
+     std::copy_n(dir_self_dr_.data(),nf,saved+ns);
+    }
+   }
+   if(Reverse)std::fill(dir_seed_.begin(),dir_seed_.end(),0.);
+  }
+  if(!Gate && !AdaptiveMix){
+   prepare_edge_coefficients<false>(e);
+   if(dir_lmax_)for(int mu=0;mu<F;++mu){
+    auto& c=edge_coeff_scratch_[mu];
+    c[3]+=c[2]*dir_signal_[(mu%L)*m.kmax+mu/L];
+   }
+  }
   auto* row=array.data()+e.i*M+begin;
   std::array<double,3> gradient{{0,0,0}};
   for(int shell=0;shell<(active==1?1:2);++shell){
@@ -448,7 +541,10 @@ void Kernel::mix_edges(){
        val[a]+=signal*curve;
        if(Reverse){slope[a]+=signal*slopes[idx+a];adj+=seed[a]*coupling*curve;}
       }
-      if(Reverse)gate_adj_[e.j*F+mu]+=adj;
+      if(Reverse){
+       gate_adj_[e.j*F+mu]+=adj;
+       if(dir_lmax_)dir_seed_[l*m.kmax+k]+=adj;
+      }
      }
      for(int a=0;a<count;++a){
       if(Reverse){
@@ -482,11 +578,14 @@ void Kernel::mix_edges(){
      for(int lane=1;lane<stride;++lane){
       const int idx=base+lane*rank;
       const auto source=projection+lane-1;
-      const double signal=adaptive_projected_[source];
+      double signal=adaptive_projected_[source];
+      const int lane_row=adaptive_->mix_projection_start(l,a)+lane-1;
+      if(dir_lmax_)signal+=dir_signal_[lane_row];
       v+=signal*values[idx];
       if(Reverse){
        d+=signal*slopes[idx];
        adaptive_projected_adj_[source]+=angular_seed*values[idx];
+       if(dir_lmax_)dir_seed_[lane_row]+=angular_seed*values[idx];
       }
      }
     }else{
@@ -497,7 +596,11 @@ void Kernel::mix_edges(){
        const int mu=k*L+l;
        const auto& c=edge_coeff_scratch_[mu];
        signal=c[0]*c[3];
-       if(Reverse)gate_adj_[e.j*F+mu]+=angular_seed*c[0]*c[2]*values[idx];
+       if(Reverse){
+        const double adj=angular_seed*c[0]*c[2]*values[idx];
+        gate_adj_[e.j*F+mu]+=adj;
+        if(dir_lmax_)dir_seed_[l*m.kmax+k]+=adj;
+       }
       }
       v+=signal*values[idx];
       if(Reverse)d+=signal*slopes[idx];
@@ -512,6 +615,7 @@ void Kernel::mix_edges(){
     }else for(int j=0;j<2*l+1;++j)row[offset+j]+=v*message[j];
    }
   }
+  if(!Gate && Reverse && dir_lmax_)directional_reverse(e,r,y,dy,gradient);
   if(Reverse)add_force(partial_,e,gradient);
  }
 }
@@ -599,7 +703,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  // Check before multiplying or allocating; a huge layout must fail clearly,
  // not wrap into a small allocation. Empty ranks remain legal.
  const auto limit=static_cast<std::size_t>(std::numeric_limits<int>::max());
- if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || (adaptive_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
+ if(static_cast<std::size_t>(n)*M>limit || static_cast<std::size_t>(all)*W>limit || static_cast<std::size_t>(all)*communication_width()>limit || (adaptive_ && static_cast<std::size_t>(all)*adaptive_->projection_width()>limit))
   throw std::runtime_error("SUS2 embedded: atom graph/communication layout exceeds int index capacity; use more MPI ranks");
  owned_=n;all_=all;types_=t;edges_=e;
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
@@ -622,6 +726,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  if(mix_cache_enabled_){
   const std::size_t L=model_.lmax+1;
   mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
+  mix_cache_stride_+=dir_signal_.size()+dir_features_.size();
   const auto count=std::min(e.size(),step_radial_budget_/sizeof(double)/mix_cache_stride_);
   try{
    const auto size=count*mix_cache_stride_;
@@ -685,11 +790,17 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  // finish() assigns every owned site energy before gate-readout/ZBL additions.
  partial_.energy=0;partial_.virial.fill(0);partial_.force.assign(all,std::array<double,3>{{0,0,0}});partial_.site_energy.resize(n);
  if(!gated_)return;gate_moments_.assign(n*M,0);
+ if(dir_lmax_){
+  dir_z_.resize(std::size_t(all)*dir_width_);
+  dir_z_adj_.assign(dir_z_.size(),0.);
+ }
  if(mix_tanh_)mix_hidden_.resize(static_cast<std::size_t>(n)*m.kmax);
  if(mix_)mix_edges<true,false>();
  else if(effect_forward_stream_)forward_moments<Frozen,true,true>(gate_moments_);
  else forward_moments<Frozen,true,false>(gate_moments_);
- for(int i=0;i<n;++i){double*a=gate_moments_.data()+i*M;contract(a,true);graph(a,true);
+ for(int i=0;i<n;++i){double*a=gate_moments_.data()+i*M;contract(a,true);
+  if(dir_lmax_)std::copy_n(a+dir_begin_,dir_width_,dir_z_.data()+std::size_t(i)*dir_width_);
+  graph(a,true);
   if(adaptive_mode_)for(int q=0;q<W;++q)gate_[i*W+q]=a[feature_nodes_[q]];
   else if(mix_tanh_)project_mix_tanh<false>(i,a);
   else for(int mu=0;mu<F;++mu)for(std::size_t q=0;q<gate_nodes_.size();++q)gate_[i*F+mu]+=gate_weight(mu,q)*a[gate_nodes_[q]];}
@@ -704,23 +815,27 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
 }
 void Kernel::pack_forward(int atom,double* output)const {
  const auto& values=adaptive_projected_comm_?adaptive_projected_:gate_;
- const std::size_t width=communication_width();
+ const std::size_t width=communication_width()-dir_width_;
  std::copy(values.begin()+atom*width,values.begin()+(atom+1)*width,output);
+ if(dir_lmax_)std::copy_n(dir_z_.data()+std::size_t(atom)*dir_width_,dir_width_,output+width);
 }
 void Kernel::unpack_forward(int atom,const double* input) {
  auto& values=adaptive_projected_comm_?adaptive_projected_:gate_;
- const std::size_t width=communication_width();
+ const std::size_t width=communication_width()-dir_width_;
  std::copy(input,input+width,values.begin()+atom*width);
+ if(dir_lmax_)std::copy_n(input+width,dir_width_,dir_z_.data()+std::size_t(atom)*dir_width_);
 }
 void Kernel::pack_reverse(int atom,double* output)const {
  const auto& values=adaptive_projected_comm_?adaptive_projected_adj_:gate_adj_;
- const std::size_t width=communication_width();
+ const std::size_t width=communication_width()-dir_width_;
  std::copy(values.begin()+atom*width,values.begin()+(atom+1)*width,output);
+ if(dir_lmax_)std::copy_n(dir_z_adj_.data()+std::size_t(atom)*dir_width_,dir_width_,output+width);
 }
 void Kernel::add_reverse(int atom,const double* input) {
  auto& values=adaptive_projected_comm_?adaptive_projected_adj_:gate_adj_;
- const std::size_t width=communication_width();
+ const std::size_t width=communication_width()-dir_width_;
  for(std::size_t q=0;q<width;++q)values[atom*width+q]+=input[q];
+ if(dir_lmax_)for(int q=0;q<dir_width_;++q)dir_z_adj_[std::size_t(atom)*dir_width_+q]+=input[width+q];
 }
 void Kernel::outer(){if(frozen_enabled_)outer_impl<true>();else outer_impl<false>();}
 template<bool Frozen>
@@ -800,12 +915,14 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
  const int readout_offset=gate_readout_enabled_ && m.boolean("two_layer_gate_readout_include_constant");
  if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=readout_offset?(sp?1:at(species,types_[i]))*gate_readout[0]:0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
  if(gated_){gate_moment_adj_.assign(owned_*M,0);auto&adj=gate_moment_adj_;for(int i=0;i<owned_;++i){double*a=adj.data()+i*M;if(joint_)std::copy(local_gate_adj_.begin()+i*M,local_gate_adj_.begin()+(i+1)*M,a);if(adaptive_mode_)for(int q=0;q<feature_width_;++q)a[feature_nodes_[q]]+=gate_adj_[i*feature_width_+q];else if(mix_tanh_)project_mix_tanh<true>(i,a);else for(int mu=0;mu<F;++mu)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=gate_adj_[i*F+mu]*gate_weight(mu,q);if(gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset);graph(a,true,true,gate_moments_.data()+i*M);contract(a,true,true);}
+  if(dir_lmax_)for(int i=0;i<owned_;++i)
+   for(int q=0;q<dir_width_;++q)adj[i*M+dir_begin_+q]+=dir_z_adj_[std::size_t(i)*dir_width_+q];
   if(mix_)mix_edges<true,true>();else if(reverse_stream_&&!pure_&&!adaptive_mode_)coordinate_reverse<Frozen,true,true>(adj,out);else coordinate_reverse<Frozen,false,true>(adj,out);}
  if(zbl_)for(const auto&e:edges_){double r2=0;for(double x:e.d)r2+=x*x;double r=std::sqrt(r2);int pair=types_[e.i]*m.species_count+types_[e.j];auto p=sus2_sl_zbl::ComputePairHostCached(zbl_constants_[pair],r,zbl_inner_[pair],zbl_outer_[pair]);double E=.5*p.energy;out.site_energy[e.i]+=E;out.energy+=E;std::array<double,3>g;for(int q=0;q<3;++q)g[q]=.5*p.dEdr*e.d[q]/r;add_force(out,e,g);}
  return out;
 }
 double Kernel::memory_usage() const {
- const std::vector<double>* arrays[]={&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
+ const std::vector<double>* arrays[]={&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
  std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes;
  bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity()+mix_edge_cache_.capacity());
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS

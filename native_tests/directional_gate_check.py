@@ -1,0 +1,121 @@
+"""Native mixed-derivative, I/O, source orientation and dimer regression checks."""
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+from subprocess import run, PIPE, STDOUT
+from tempfile import TemporaryDirectory
+
+
+def invoke(*command, reject=False):
+    result = run(command, stdout=PIPE, stderr=STDOUT, text=True)
+    if reject:
+        assert result.returncode > 0, (command, result.stdout)
+    else:
+        assert result.returncode == 0, (command, result.stdout)
+    return result.stdout
+
+
+def series(line):
+    return list(map(float, line.strip("{}").split(",")))
+
+
+def compare(a, b):
+    assert len(a) == len(b) and all(math.isfinite(n) for n in a+b)
+    return max(abs(x-y) for x, y in zip(a, b))
+
+
+def predict(path, cfg):
+    out = path.with_suffix(".json")
+    invoke(args.predict, path, cfg, out)
+    row = json.loads(out.read_text())["records"][0]
+    return [row["energy"]] + sum(row["forces"]+row["plus_stress"], [])
+
+
+def check(tmp, name, options, projection_width, order=2):
+    base = tmp / f"{name}.sus2"
+    model = tmp / f"{name}-seed.sus2"
+    baseline = tmp / "old.sus2"
+    off = tmp / "zero.sus2"
+    restored = tmp / "restored.sus2"
+    cmd = ["--effect-radial-layout=mix-basis", "--species-count=2", "--scaling-map=LK",
+           f"--l-max={order}", "--k-max=2", "--two-layer-gate-k-rank=3", "--outer-k-rank=2",
+           "--radial-basis-size=3", "--two-layer-gate", "--body-order=3",
+           "--two-layer-gate-body-order=3", "--cutoff=4.4", "--angular-cutoff=2.1",
+           "--scaling=0.5", *options]
+    invoke(args.binary, "init-sh", base, *cmd, f"--directional-gate-l-max={order}")
+    invoke(args.binary, "init-sh", off, *cmd, "--directional-gate-l-max=0")
+    invoke(args.binary, "init-sh", baseline, *cmd)
+    assert off.read_bytes() == baseline.read_bytes()
+    header = dict(row.split(" = ", 1) for row in base.read_text().splitlines() if " = " in row)
+    expected = (order+1)*projection_width*order*3
+    assert int(header["directional_gate_weight_count"]) == expected
+    assert series(header["directional_gate_weights"]) == [0.0]*expected
+    invoke(args.seed, base, model)
+    text = model.read_text()
+    # Exercise a sizable directional response and unequal ordered-pair scales.
+    weights = [math.sin(0.17+0.87*i) for i in range(expected)]
+    text = re.sub(r"(?m)^directional_gate_weights = .*",
+                  "directional_gate_weights = {"+", ".join(map(str, weights))+"}", text)
+    model.write_text(text)
+    invoke(args.binary, "roundtrip-model-dev", model, restored)
+    off.write_text(re.sub(r"(?m)^directional_gate_weights = .*",
+                          "directional_gate_weights = "+header["directional_gate_weights"], text))
+    old = re.sub(r"(?m)^directional_gate_.*\n", "", text)
+    old = old.replace("version = 1.14.0", "version = 1.12.0").replace("version = 1.15.0", "version = 1.13.0")
+    baseline.write_text(old)
+    ref = predict(baseline, tmp / "cluster.cfg")
+    assert compare(predict(off, tmp / "cluster.cfg"), ref) < 1e-10
+    assert compare(predict(model, tmp / "dimer.cfg"), predict(baseline, tmp / "dimer.cfg")) < 1e-10
+    active = predict(model, tmp / "cluster.cfg")
+    assert compare(active, predict(restored, tmp / "cluster.cfg")) < 1e-10
+    diff = compare(active, ref)
+    assert diff > 1e-11, (name, diff)
+    flags = ["--energy-weight=1", "--force-weight=0.5", "--stress-weight=0.4",
+             "--gate-x-l2=0" if "1.15.0" in text else "--gate-x-l2=0.5",
+             "--displacement=2e-6", "--abs-tolerance=1e-7", "--rel-tolerance=1e-5"]
+    report = invoke(args.binary, "check-loss-gradient-direction-dev", model, tmp / "cluster.cfg", *flags)
+    start = int(re.search(r"directional_gate_begin=(\d+)", report)[1])
+    end = int(re.search(r"directional_gate_end=(\d+)", report)[1])
+    assert end-start == expected
+    invoke(args.binary, "check-loss-gradient-dev", model, tmp / "cluster.cfg", *flags,
+           f"--coeff-start={start}", f"--coeff-end={end}")
+    print(name, "B count", expected, "EFS change", diff, report.split("abs_err=")[-1].strip())
+    if name == "effect":
+        for bad in [text.replace("1.14.0", "1.12.0"),
+                    text.replace("directional_gate_l_max = 2", "directional_gate_l_max = 3"),
+                    text.replace("directional_gate_l_max = 2", "directional_gate_l_max = 1.2"),
+                    text.replace("directional_gate_weight_count = ", "directional_gate_weight_count = 2"),
+                    text.replace("directional_gate_weights = {", "directional_gate_weights = {nan, "),
+                    text.replace("directional_gate_weights = {", "directional_gate_weights = {1, "),
+                    text+"directional_gate_l_max = 1\n", text+"\ndirectional_gate_l_max = 1\n", text+"\ndirectional_gate_extra = 1\n",
+                    re.sub(r"(?m)^directional_gate_weights = .*\n", "", text)]:
+            model.write_text(bad)
+            invoke(args.binary, "roundtrip-model-dev", model, restored, reject=True)
+        for invalid in ["-1", "1.5", "3"]:
+            invoke(args.binary, "init-sh", restored, *cmd, f"--directional-gate-l-max={invalid}", reject=True)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", type=Path)
+parser.add_argument("seed", type=Path, help="compiled two_cutoff_seed_model.cpp")
+parser.add_argument("predict", type=Path, help="compiled two_cutoff_predict.cpp")
+args = parser.parse_args()
+adaptive = ["--superlinear-mode=radial-coefficient-gate"]
+with TemporaryDirectory() as temp:
+    tmp = Path(temp)
+    cfg = Path(__file__).with_name("pure_w_regularization.cfg").read_text()
+    cfg = cfg.replace("2.47 1.19 3.06", "2.32 1.36 2.01").replace("3.81 2.68 1.97", "2.02 2.89 1.47")
+    cfg = cfg.replace("5.08 3.33 4.44", "3.75 3.41 2.81")
+    (tmp / "cluster.cfg").write_text(cfg)
+    dimer = re.sub(r"(?m)^ [34] [01] .*\n", "", cfg.replace("       4\n", "       2\n"))
+    (tmp / "dimer.cfg").write_text(dimer)
+    check(tmp, "effect", [], 2)
+    check(tmp, "effect-tanh", ["--effect-gate-projection=tanh-gate", "--readout-mode=species"], 2, 4)
+    check(tmp, "full", adaptive+["--two-layer-gate-decoupled-scaling"], 6)
+    check(tmp, "shared-o", adaptive+["--adaptive-radial-projection=shared-o",
+          "--adaptive-radial-activation=tanh", "--adaptive-radial-amplitude-mode=species"], 3)
+    check(tmp, "rank-one", adaptive+["--adaptive-radial-projection=shared-n", "--inner-readout"], 2)
+    check(tmp, "shared-n", adaptive+["--adaptive-radial-projection=shared-n",
+          "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4)

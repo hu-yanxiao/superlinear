@@ -85,9 +85,10 @@ public:
         if (backend != "auto" && backend != "native" && backend != "embedded" && backend != "embedded-table")
             throw std::invalid_argument("backend must be auto, native, embedded or embedded-table");
         const bool effect_mix = model_->EffectUsesMixBasis() && !model_->AdaptiveUsesMixBasis();
-        if (backend == "native" || (backend == "auto" && !effect_mix)) return;
-        if ((backend == "embedded-table") && !effect_mix)
-            throw std::invalid_argument("embedded-table currently requires an Effect mix-basis model");
+        const bool directional = model_->DirectionalGateLMax() > 0;
+        if (backend == "native" || (backend == "auto" && !effect_mix && !directional)) return;
+        if ((backend == "embedded-table") && !effect_mix && !directional)
+            throw std::invalid_argument("embedded-table requires an Effect or directional Adaptive mix-basis model");
         // The native reader has already validated this model. Keep its evaluator for
         // features that the inference-only kernel cannot parse (e.g. a newer warp).
         try {
@@ -231,6 +232,7 @@ public:
         d["shared_n_rank"]=model_->AdaptiveRadialSharedNRank();
         d["activation"]=model_->AdaptiveRadialActivation();
         d["amplitude_mode"]=model_->AdaptiveRadialAmplitudeMode();
+        d["directional_gate_l_max"]=model_->DirectionalGateLMax();
         d["tensor_message_lmax"]=model_->TensorMessageLMax();
         d["outer_coupling"]=model_->OuterUsesSameChannelGraph() ? "diagonal" : "cross";
         d["coordination_enabled"]=model_->TwoLayerGateEnabled();

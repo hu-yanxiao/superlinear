@@ -45,6 +45,14 @@ For nonperiodic molecules, use Cartesian coordinates and omit `Supercell` from
 the CFG frame. No vacuum box is needed; periodic and molecular frames can be
 mixed in the training file. See the [molecular CFG example](docs/boxless-cfg.md).
 
+### Directional coordination
+
+Effect and Adaptive mix-basis models accept
+`model.coordination.directional_l_max`. Set it between 1 and `model.l_max`
+to add a [bond-direction response](docs/directional-gate.md) to the source
+gate. Its coefficients start at zero. Omission on a fresh fit keeps the
+existing model format and execution path.
+
 ### Adaptive shared-o
 
 Adaptive models can share the environment projection across O with

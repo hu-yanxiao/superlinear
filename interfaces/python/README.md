@@ -19,8 +19,17 @@ calculator can follow changes of box shape, positions and composition. Unsupport
 model layouts use the native C++ evaluator. Set `backend="native"` to request
 that evaluator explicitly.
 
+Directional Effect (1.14.0) and Adaptive (1.15.0) mix-basis files select
+the directional kernel automatically. Check `calc.metadata["directional_gate_l_max"]`
+for the saved order. Both use the scalar CPU edge loop with analytic derivatives,
+including the source-moment, direction and reverse-pair contributions. The
+Effect batch BLAS path is disabled for these models. Directional files using
+`RBChebyshev_sss_asym` support both one and two cutoffs in direct and table
+mode. Older asymmetric files retain their native fallback. Set `backend="embedded"`
+to require the embedded kernel without native fallback.
+
 For long trajectories, `backend="embedded-table"` opts into cubic Hermite
-interpolation for Effect mix-basis. Each calculator builds blocks of 32
+interpolation for Effect mix-basis and directional Adaptive mix-basis. Each calculator builds blocks of 32
 intervals, at 0.001 Å spacing, for the actual species pairs and distances
 visited. The node budget is 256 MiB. Intervals outside the radial domain,
 blocks that fail their interpolation check, and requests over budget use

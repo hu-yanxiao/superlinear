@@ -37,6 +37,7 @@ const Rule rules[] = {
     {"model.radial.warp_sharing", "scaling-map", "L=L|K=K|LK=LK|pair=pair|angular=L|channel=K|channel-angular=LK"},
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
     {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
+    {"model.coordination.directional_l_max", "directional-gate-l-max", "int"},
     {"model.coordination.channels", "two-layer-gate-k-rank", "positive-int"},
     {"model.coordination.body_order", "two-layer-gate-body-order", "positive-int"},
     {"model.coordination.channel_coupling", "two-layer-gate-factor-pruning", "cross=q-total|diagonal=same-k"},
@@ -600,6 +601,7 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
             if (!opts.count("two-layer-gate-factor-pruning")) Put(opts, "two-layer-gate-factor-pruning", "q-total");
         }
         if (!coordination_enabled) {
+            if (GetInt(opts, "directional-gate-l-max", 0) == 0) opts.erase("directional-gate-l-max");
             for (const Rule& r : rules)
                 if ((Starts(r.key, "model.coordination.") || Starts(r.key, "model.response.")) &&
                     r.option[0] != '@' && opts.count(r.option))
@@ -618,6 +620,9 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         if (block && (block > o || o % block)) Fail("interaction.channel_block_size must divide interaction.channels");
         const bool effect_mix_basis = opts.count("effect-radial-layout")
             && opts.at("effect-radial-layout") == "mix-basis";
+        const int directional = GetInt(opts, "directional-gate-l-max", 0);
+        if (directional < 0 || directional > l || (directional && !effect_mix_basis))
+            Fail("directional_l_max must be 0 or in [1,l_max] with mix-basis");
         if (effect_mix_basis && l > 4) Fail("Mix-basis runtime requires L=0..4");
         if (l > 6 || !k || !o || !g || body < 2 || body > 6 || gate_body < 2 || gate_body > 6 || !n || tensor > 2 || tensor > l)
             Fail("invalid architecture: require L=0..6, positive K/R/O and basis_size, body orders=2..6, tensor L<=min(2,L)");
@@ -771,6 +776,7 @@ const char* Help() {
            "    --coord-channels R --interaction-channels O --neighbor-cutoff ANGSTROM\n"
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
+           "    --directional-gate-l-max J (default 0; positive requires mix-basis)\n"
            "    --effect-gate-projection linear|tanh-gate (default linear; hidden width K)\n"
            "    --model.radial.layout legacy|mix-basis (coordination-effect or coordination-adaptive; default legacy)\n"
            "    --coord-coupling cross|diagonal --interaction-coupling cross|diagonal\n"

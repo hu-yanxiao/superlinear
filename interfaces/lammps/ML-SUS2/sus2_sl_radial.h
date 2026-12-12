@@ -19,7 +19,8 @@ struct RadialInterpolation { std::array<RadialInterpolationSlot,2> shell; };
 class Radial {
  public:
   Radial(const std::string& type, double min_dist, double max_dist, int size,
-         double scaling = 1.0, const std::string& cutoff = "legacy", int p = 5, double angular_max_dist = 0);
+         double scaling = 1.0, const std::string& cutoff = "legacy", int p = 5, double angular_max_dist = 0,
+         int asymmetric_channels = 0);
   void configure(RadialTableMode mode, double spacing = 0.001,
                  std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
   // With derivatives=false only vals is refreshed; ders remains unchanged.

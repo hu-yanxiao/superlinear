@@ -6,16 +6,63 @@
 #include <cstring>
 #include <cstdlib>
 namespace LAMMPS_NS { namespace SUS2SL {
+namespace {
+// Inference counterpart of RadialBasis_Chebyshev_sss_asym. The k index
+// selects a fixed eta over K input channels, including for LK warp sharing.
+class AsymmetricChebyshev final : public radial_math::AnyRadialBasis {
+  std::vector<double> eta_;
+  template<bool Deriv> void evaluate(double r,double slope,double shift,int k) {
+    if(k<0 || std::size_t(k)>=eta_.size()) throw std::out_of_range("Invalid asymmetric warp channel");
+    if(TryInferenceRadialTable(r,slope,shift,k)) return;
+    const double eta=eta_[k], z=slope*(r-shift)/2;
+    double u=z, du=1.;
+    if(eta!=0.) {
+      const double a=std::abs(z);
+      if(a<.5) {
+        const double t=std::sinh(z/2);
+        u+=eta*std::log1p(2*t*t);
+      } else {
+        u+=eta*(a+std::log1p(std::exp(-2*a))-std::log(2.));
+      }
+      if(Deriv) du+=eta*std::tanh(z);
+    }
+    const double x=std::tanh(u), dx=(1-x*x)*du*slope/2;
+    double f,df;
+    CalcRadialCutoff(r,f,df);
+    rb_vals[0]=scaling*f;
+    if(Deriv)rb_ders[0]=scaling*df;
+    if(rb_size==1)return;
+    rb_vals[1]=scaling*(x*f);
+    if(Deriv)rb_ders[1]=scaling*(dx*f+x*df);
+    for(int n=2;n<rb_size;++n) {
+      rb_vals[n]=2*x*rb_vals[n-1]-rb_vals[n-2];
+      if(Deriv)rb_ders[n]=2*(dx*rb_vals[n-1]+x*rb_ders[n-1])-rb_ders[n-2];
+    }
+  }
+ public:
+  AsymmetricChebyshev(double lo,double hi,int n,int channels)
+      : AnyRadialBasis(lo,hi,n),eta_(channels) {
+    channel_dependent_warp_=true;
+    for(int k=0;k<channels;++k)eta_[k]=channels==1?0.:-.75+1.5*k/(channels-1);
+  }
+  std::string GetRBTypeString() override {return "RBChebyshev_sss_asym";}
+  void RB_Calc(double r,double s,double t,int k) override {evaluate<true>(r,s,t,k);}
+  void RB_CalcRDerOnly(double r,double s,double t,int k) override {evaluate<true>(r,s,t,k);}
+  void RB_CalcValsOnly(double r,double s,double t,int k) override {evaluate<false>(r,s,t,k);}
+};
+}
 Radial::Radial(const std::string& type, double lo, double hi, int n,
-               double scaling, const std::string& cutoff, int p, double angular) {
+               double scaling, const std::string& cutoff, int p, double angular, int asymmetric_channels) {
   angular_cutoff_=angular>0?angular:hi;
   if(angular!=0 && (!std::isfinite(angular)||angular<=0||angular>hi))
     throw std::invalid_argument("Invalid angular cutoff");
-  if(angular_cutoff_!=hi && type!="RBChebyshev_sss" && type!="RBLaguerre_log1p")
-    throw std::invalid_argument("Two cutoffs require RBChebyshev_sss or RBLaguerre_log1p");
+  const bool asymmetric=type=="RBChebyshev_sss_asym" && asymmetric_channels>0;
+  if(angular_cutoff_!=hi && !asymmetric && type!="RBChebyshev_sss" && type!="RBLaguerre_log1p")
+    throw std::invalid_argument("Two cutoffs require RBChebyshev_sss, RBLaguerre_log1p or directional RBChebyshev_sss_asym");
   if (n <= 0 || !std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo) ||
       !std::isfinite(scaling)) throw std::invalid_argument("Invalid radial basis metadata");
-  if (type == "RBShapeev") basis_.reset(new radial_math::RadialBasis_Shapeev(lo,hi,n));
+  if (asymmetric) basis_.reset(new AsymmetricChebyshev(lo,hi,n,asymmetric_channels));
+  else if (type == "RBShapeev") basis_.reset(new radial_math::RadialBasis_Shapeev(lo,hi,n));
   else if (type == "RBChebyshev") basis_.reset(new radial_math::RadialBasis_Chebyshev(lo,hi,n));
   else if (type == "RBChebyshev_s") basis_.reset(new radial_math::RadialBasis_Chebyshev_s(lo,hi,n));
   else if (type == "RBChebyshev_ss") basis_.reset(new radial_math::RadialBasis_Chebyshev_ss(lo,hi,n));

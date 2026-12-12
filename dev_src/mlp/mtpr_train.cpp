@@ -520,7 +520,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"readout-mode",
 			"joint-readout",
 			"effect-gate-projection",
-			"effect-radial-layout",
+			"effect-radial-layout", "directional-gate-l-max",
 			"adaptive-radial-projection",
 			"adaptive-radial-amplitude-mode",
 			"adaptive-radial-shared-n-rank",
@@ -2529,6 +2529,9 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	        || ((requested_superlinear_mode == "radial-coefficient-gate")
 	            != mtpr.OuterUsesAdaptiveRadialCoefficients())))
 		ERROR("--superlinear-mode must match the loaded model; changing the outer graph requires init-sh/inline initialization");
+	if (opts.count("directional-gate-l-max") &&
+	    ParseOptionalNonnegativeInteger(opts, "directional-gate-l-max") != mtpr.DirectionalGateLMax())
+		ERROR("--directional-gate-l-max must match the saved architecture");
 	if (!opts["effect-radial-layout"].empty()
 	    && ((mtpr.OuterUsesPureRadialMatrix() && !mtpr.EffectUsesMixBasis())
 	        || opts["effect-radial-layout"] != (mtpr.EffectUsesMixBasis() ? "mix-basis" : "legacy")))

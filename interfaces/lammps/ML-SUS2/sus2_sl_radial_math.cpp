@@ -304,9 +304,9 @@ void AnyRadialBasis::RB_CalcForCutoff(double r,double scal,double shift,int k,
         else RB_CalcValsOnly(r,scal,shift,k);
         return;
     }
-    // The two admitted bases do not depend on channel k. Exact raw-basis
-    // reuse spans l=0 / l>0 and channels sharing the same numerical warp.
-    k=0;
+    // The asymmetric warp depends on k even at equal slope and shift.
+    // Keep the old raw-jet reuse across k for channel-independent bases.
+    if (!channel_dependent_warp_) k=0;
     if (r>=cutoff) {
         std::fill(rb_vals.begin(),rb_vals.end(),0.);
         if (derivatives) std::fill(rb_ders.begin(),rb_ders.end(),0.);

@@ -6295,6 +6295,18 @@ void MLMTPR::AddTwoLayerGateX2Penalty(
 	if (active_type_count == 0)
 		return;
 
+	if (DirectionalGateLMax()) {
+		std::vector<double> weights(species_count,0.0);
+		for (int z=0;z<species_count;++z)
+			if (edge_count_by_type[z])
+				weights[z]=coeff/(double(active_type_count)*radial_func_count*edge_count_by_type[z]);
+		DirectionalRequest request;
+		request.penalty=&out_penalty_accumulator;
+		request.penalty_weights=&weights;
+		request.gradient=out_penalty_grad_accumulator;
+		EvaluateDirectionalGate(cfg, neighborhoods, request);
+		return;
+	}
 	PrepareEvalCaches();
 	const bool edge_l1_enabled = TwoLayerGateEdgeL1Enabled();
 	if (edge_l1_enabled)

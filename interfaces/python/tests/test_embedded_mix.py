@@ -71,7 +71,10 @@ def test_npt_trajectory(model):
 
 
 def test_energy_derivatives(model):
-    calc = calculator(model, "embedded")
+    check_derivatives(calculator(model, "embedded"))
+
+
+def check_derivatives(calc):
     atoms = geometry()
     initial = evaluate(calc, atoms)
     h = 1e-5
@@ -130,3 +133,92 @@ def test_default_blas_dispatch_and_bounded_fallbacks(model, monkeypatch):
     for key in ("energy", "forces", "virial", "stress"):
         np.testing.assert_allclose(result[key], reference[key], atol=2e-6, rtol=1e-7)
     assert table.metadata["radial_table_stats"]["blocks"] > 0
+
+
+@pytest.fixture(params=["linear-lk", "tanh-k", "full", "shared-o", "shared-n"])
+def directional_pair(request, tmp_path):
+    """Populate a small nonzero directional block on the tracked mixed graphs."""
+    projection = request.param
+    adaptive = projection in ("full", "shared-o", "shared-n")
+    fixture = "linear-lk" if adaptive else projection
+    fixtures = Path(__file__).resolve().parents[2] / "lammps/tests/fixtures/effect-mix"
+    lines = (fixtures / (fixture + ".sus2")).read_text().splitlines()
+    fields = dict(line.strip().split(" = ", 1) for line in lines if " = " in line)
+    L, K = int(fields["sh_l_max"]) + 1, int(fields["sh_k_max"])
+    G, O = int(fields["two_layer_gate_k_rank"]), int(fields["outer_k_rank"])
+    N, Q = int(fields["radial_basis_size"]), len(fields["two_layer_gate_scalar_indices"].split(","))
+    J = L - 1
+    rng = np.random.default_rng(771)
+
+    def weights(n):
+        return "{" + ", ".join(f"{x:.17g}" for x in rng.normal(0, 0.3, n)) + "}"
+
+    def after(name, values):
+        idx = next(i for i, line in enumerate(lines) if line.startswith(name + " = "))
+        lines[idx + 1:idx + 1] = values
+
+    rows = L * K
+    if adaptive:
+        # Keep the exact inner and outer primitives. Only the scalar gate
+        # parameterization changes, including the location of the activation.
+        rank = 2 if projection == "shared-n" else 1
+        lanes = rank if projection == "shared-n" else N
+        rows = L * (1 if projection == "shared-o" else O) * lanes
+        n_amp = L * O * K * N * rank * int(fields["species_count"])
+        lines = [line for line in lines if not line.startswith("two_layer_gate_additive_")]
+        lines[1] = "version = 1.13.0"
+        for key, value in (("outer_radial_mode", "adaptive-mix-basis"),
+                           ("two_layer_gate_weight_count", "0"), ("two_layer_gate_weights", "{}")):
+            idx = next(i for i, line in enumerate(lines) if line.startswith(key + " = "))
+            lines[idx] = f"{key} = {value}"
+        after("two_layer_gate_type_coeffs", [f"two_layer_gate_scalar_count = {Q}"])
+        after("readout_mode", [
+            f"adaptive_radial_projection = {projection}",
+            "adaptive_radial_amplitude_mode = species",
+            f"adaptive_radial_shared_n_rank = {rank}",
+            "adaptive_radial_activation = tanh",
+            "tensor_message_lmax = 0",
+            "joint_readout_enabled = false",
+        ])
+        after("two_layer_gate_radial_mixing_coeffs", [
+            f"adaptive_radial_amplitude_count = {n_amp}",
+            f"adaptive_radial_amplitudes = {weights(n_amp)}",
+            f"adaptive_radial_weight_count = {rows * Q}",
+            f"adaptive_radial_weights = {weights(rows * Q)}",
+        ])
+    base = tmp_path / "base.sus2"
+    base.write_text("\n".join(lines) + "\n")
+    lines[1] = "version = " + ("1.15.0" if adaptive else "1.14.0")
+    count = rows * J * G
+    after("two_layer_gate_radial_mixing_coeffs", [
+        f"directional_gate_l_max = {J}",
+        f"directional_gate_weight_count = {count}",
+        f"directional_gate_weights = {weights(count)}",
+    ])
+    path = tmp_path / "directional.sus2"
+    path.write_text("\n".join(lines) + "\n")
+    return base, path, J
+
+
+@pytest.mark.parametrize("asymmetric", [False, True])
+def test_directional_mix(directional_pair, asymmetric):
+    base, model, J = directional_pair
+    if asymmetric:
+        for path in (model, base):
+            path.write_text(path.read_text().replace(
+                "radial_basis_type = RBChebyshev_sss\n", "radial_basis_type = RBChebyshev_sss_asym\n"))
+
+    calc = calculator(model, "auto")
+    assert calc.metadata["directional_gate_l_max"] == J
+    assert calc.metadata["backend"] == "superlinear-embedded-in-process"
+    old = calculator(base, "native" if asymmetric else "embedded")
+    dimer = Atoms("HO", positions=[[1, 2, 1], [2, 1, 3.1]], cell=30 * np.eye(3), pbc=True)
+    check_efs(evaluate(calc, dimer), evaluate(old, dimer))
+    atoms = geometry()
+    initial = evaluate(calc, atoms)
+    check_efs(initial, evaluate(calculator(model, "native"), atoms))
+    assert abs(initial["energy"] - evaluate(old, atoms)["energy"]) > 1e-8
+    table = evaluate(calculator(model, "embedded-table"), atoms)
+    for key in ("energy", "forces", "virial", "stress"):
+        np.testing.assert_allclose(initial[key], table[key], atol=2e-6, rtol=1e-7)
+    check_derivatives(calc)

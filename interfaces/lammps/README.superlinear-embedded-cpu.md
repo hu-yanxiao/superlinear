@@ -82,6 +82,31 @@ This is a separate superlinear entry: the historical
 GPUMD executables are not replaced by this workflow. Interface/docs synchronization
 does not imply updating unrelated training sources in an older server checkout.
 
+## Directional coordination
+
+Rebuild the CPU pair style before loading a directional Effect (1.14.0) or
+Adaptive (1.15.0) mix-basis file. The model chooses the directional order
+`J = directional_gate_l_max` in the range `1..sh_l_max` (up to 4). No additional
+pair-style setting is required. The Kokkos pair style rejects these versions.
+
+For each directed edge the kernel contracts the source's inner moments with
+the reverse-direction harmonics. It subtracts only the current reverse image
+using the source-to-center radial parameters. A long radial edge still queries
+all saved angular orders when the reverse contribution is outside the shorter
+angular cutoff. Direct evaluation and radial tables use the same contraction
+and differentiate the same respective radial functions.
+
+These versions also support `RBChebyshev_sss_asym` with either one or two
+cutoffs. For both `K` and `LK` scaling, the fixed asymmetry parameters span
+−0.75 to 0.75 across the K input channels (zero for K=1). Distinct channels
+remain separate even where fitted slope and shift coincide.
+
+Ghost exchange appends `G * ((J+1)^2 - 1)` values per atom in each direction
+for the source moments and their adjoints. The existing step-cache budget also
+covers the projected directional correction and reverse-pair slopes. Uncached
+edges recompute these quantities. The Effect batch BLAS path is disabled for
+directional models.
+
 ## Exact CPU caches
 
 The CPU engine caches edge radial values and derivatives within one force
