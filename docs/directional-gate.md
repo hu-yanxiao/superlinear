@@ -300,3 +300,57 @@ and checks the analytical edge pullback on generic and collinear inputs.
 c++ -std=c++11 -O2 -I. native_tests/directional_harmonics.cpp -o bin/directional_harmonics
 bin/directional_harmonics
 ```
+
+## Optional common-axis CPU evaluation
+
+Set `SUS2_SL_DIRECTIONAL_FRAME=1` to select an alternative analytical CPU
+calculation of resolved T and X for 1.18.0–1.23.0 models with
+`directional_gate_l_max >= 2`. Native prediction and the embedded CPU
+kernel read the switch at the start of an evaluation. The default uses
+the generator powers and degree reductions above. With maximum degree 1
+there is only one transverse sector, so both settings use the original
+projector. The model text, fitted parameters, axial terms D and P, halo
+exchange, radial treatment and training derivatives stay unchanged.
+The native reference switch takes precedence.
+
+Construct one common right-handed frame (ex, ey, n) per directed bond.
+Use the longer of two Cartesian cross products to normalize ex, then
+set ey = n × ex. For degree J, rotate the two endpoint moments into this
+frame and scale both by sqrt(4π/(2J+1)). The matrix column for m = 0 is
+(4π/(2J+1)) Y_J(n). The real angular momentum ladder generates the
+remaining columns. Let a and b be the transformed moments. Then
+
+```
+Q[J,H,m] = a[J,−m] b[H,−m] + a[J,m] b[H,m].
+```
+
+This supplies T for J = H, and both orderings in X for J < H. Changing
+the common transverse axes rotates each ±m pair by the same angle at
+both degrees, leaving this dot product invariant.
+
+On the reverse pass, multiply the endpoint adjoints by the transpose
+of the same transform. For the axis derivative, write τx and τy for
+the derivatives with respect to rotations of the local frame about ex
+and ey. These are contractions of the local moments and their adjoints
+with the real skew generators, accumulated over both endpoints and all
+channels and degrees. The tangential derivative is ex τy − ey τx.
+Rotation about n gives zero, including where the chosen ex changes.
+The existing derivative of the degree-one harmonics maps this tangent
+to the Cartesian displacement. No azimuth angle or derivative of the
+transverse-axis choice is needed.
+
+The local matrices are rebuilt in reverse. Storage uses fixed-size
+stack arrays through J = 4, with one channel of both endpoints active
+at a time. This path also groups independent rows of the directional
+matrix in eights and independent transpose columns in sixteens. Partial
+blocks are evaluated individually. Floating-point rounding may differ
+from the default calculation.
+
+For a direct comparison of the two paths at the feature, projected
+response and derivative levels, including axes and frame ties, run
+
+```sh
+c++ -std=c++11 -O3 -I. native_tests/directional_frame.cpp -o bin/directional_frame
+bin/directional_frame
+SUS2_SL_DIRECTIONAL_FRAME=1 bin/directional_harmonics
+```

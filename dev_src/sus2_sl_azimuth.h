@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 namespace sus2_azimuth {
 struct Term {
@@ -255,6 +256,110 @@ inline double azimuth_powers(int J,int stride,double c,const double* zi,const do
 }
 
 
+// Optional common-axis evaluator for the resolved transverse sectors.
+// Materialize the degree-j rotation once per edge.  At each degree, r[m]
+// is a column in the global basis, scaled by 1/Y_j0(pole).  Both sides
+// use the same transverse axes, so the arbitrary roll cancels sectorwise.
+inline bool use_frame() {
+    const char* flag=std::getenv("SUS2_SL_DIRECTIONAL_FRAME");
+    return flag && flag[0]=='1' && flag[1]=='\0';
+}
+struct BondFrame {
+    double ex[3],ey[3],r[25][9];
+    explicit BondFrame(const double* y) {
+        const double scale=std::sqrt(4.*std::acos(-1.)/3.);
+        const double x=scale*y[3],b=scale*y[1],z=scale*y[2];
+        // Pick the longer of two cross products. Length >= 1/sqrt(2).
+        if (std::abs(x)>=std::abs(b)) {
+            const double inv=1./std::sqrt(x*x+z*z);
+            ex[0]=z*inv; ex[1]=0.; ex[2]=-x*inv;
+        } else {
+            const double inv=1./std::sqrt(b*b+z*z);
+            ex[0]=0.; ex[1]=z*inv; ex[2]=-b*inv;
+        }
+        ey[0]=b*ex[2]-z*ex[1];
+        ey[1]=z*ex[0]-x*ex[2];
+        ey[2]=x*ex[1]-b*ex[0];
+    }
+    // Generate cosine and sine columns from the m=0 column using
+    // the infinitesimal y rotation in the common frame. The first sine
+    // column comes from -Gx. All remaining columns use the two-term
+    // ladder recurrence. Tabulated generators are divided by degree j.
+    void degree(int j,const double* y,double factor) {
+        const int n=2*j+1,k=j*j+j;
+        const auto& t=table(j);
+        for (int i=0;i<n;++i) r[k][i]=factor*y[j*j+i];
+        double previous=0.;
+        for (int m=1;m<=j;++m) {
+            double* c=r[k+m];
+            double* s=r[k-m];
+            const double a=.5*std::sqrt(double((j+m)*(j-m+1))*(m==1 ? 2. : 1.))/j;
+            for (int i=0;i<n;++i) {
+                c[i]=m>1 ? previous*r[k+m-2][i] : 0.;
+                s[i]=m>2 ? previous*r[k-m+2][i] : 0.;
+            }
+            for (int p=0;p<t.count;++p) {
+                const auto& q=t.terms[p];
+                c[q.from]+=q.weight*ey[q.axis]*r[k+m-1][q.to];
+                s[q.from]+=q.weight*(m==1 ? -ex[q.axis] : ey[q.axis])*r[k-m+1][q.to];
+            }
+            const double inv=1./a;
+            for (int i=0;i<n;++i) { c[i]*=inv; s[i]*=inv; }
+            previous=a;
+        }
+    }
+    template<int J>
+    void rotate(const double* zi,const double* zj,double* u,double* v) const {
+        for (int m=J*J;m<(J+1)*(J+1);++m) {
+            double a=0.,b=0.;
+            for (int p=0;p<=2*J;++p) {
+                a+=r[m][p]*zi[p];
+                b+=r[m][p]*zj[p];
+            }
+            u[m]=a;
+            v[m]=b;
+        }
+    }
+    template<int J>
+    void back(const double* u,const double* v,const double* du,const double* dv,
+              double* di,double* dj,double* torque) const {
+        const int k=J*(J+1);
+        for (int p=0;p<=2*J;++p) {
+            double a=0.,b=0.;
+            for (int m=k-J;m<=k+J;++m) {
+                a+=du[m]*r[m][p];
+                b+=dv[m]*r[m][p];
+            }
+            di[p]+=a;
+            dj[p]+=b;
+        }
+        // For an axis displacement along ex rotate about ey, and for
+        // ey rotate about -ex. Torque about n vanishes because each
+        // sector combines both sine and cosine components.
+        // Contract the two skew generators in adjacent |m| pairs.
+        auto pair = [&](int a,int b) {
+            return (u[k+a]*du[k+b]-u[k+b]*du[k+a])+(v[k+a]*dv[k+b]-v[k+b]*dv[k+a]);
+        };
+        double tx=-pair(-1,0)*std::sqrt(.5*J*(J+1));
+        double ty= pair( 1,0)*std::sqrt(.5*J*(J+1));
+        for (int m=1;m<J;++m) {
+            const double w=.5*std::sqrt(double((J-m)*(J+m+1)));
+            tx+=w*(pair(m+1,-m)-pair(-m-1,m));
+            ty+=w*(pair(m+1,m)+pair(-m-1,-m));
+        }
+        torque[0]+=tx;
+        torque[1]+=ty;
+    }
+    void pull_axis(const double* torque,const double* dy,std::array<double,3>& gradient) const {
+        const double scale=std::sqrt(4.*std::acos(-1.)/3.);
+        const int coord[3]={3,1,2};
+        for (int a=0;a<3;++a) {
+            const double seed=scale*(ex[a]*torque[1]-ey[a]*torque[0]);
+            for (int d=0;d<3;++d) gradient[d]+=seed*dy[3*coord[a]+d];
+        }
+    }
+};
+
 // Shared analytical edge response for the native and embedded evaluators.
 // Endpoint z blocks are ordered by descending J, descending g, ascending m.
 // A native model can supply its own 1/Y_J0(pole)^2 rounding convention.
@@ -264,6 +369,7 @@ struct Response {
  std::size_t rows, width;
  const double* weights;
  const double* factors;
+ bool frame_;
  double factor(int J) const {
   return factors ? factors[J] : 4.*std::acos(-1.)/(2*J+1);
  }
@@ -397,6 +503,64 @@ struct Response {
     }
     return dr;
  }
+ // Replay one channel at a time. The rotations only depend on n.
+ // No additional halo fields or configuration-sized storage.
+ template<bool Reverse>
+ void in_frame(const double* center,const double* source,const double* y,double* f,
+               double* dc=nullptr,double* ds=nullptr,const double* dy=nullptr,
+               std::array<double,3>* gradient=nullptr) const {
+    BondFrame frame(y);
+    const int s=dir_lmax_,G=gate_rank_;
+    double torque[2]={};
+    for (int j=1;j<=s;++j) frame.degree(j,y,factor(j));
+    for (int g=0;g<G;++g) {
+        double a[25],b[25],da[25],db[25];
+        const int k1=offset(1,g),k2=s>=2 ? offset(2,g) : 0;
+        const int k3=s>=3 ? offset(3,g) : 0,k4=s>=4 ? offset(4,g) : 0;
+        frame.rotate<1>(center+k1,source+k1,a,b);
+        if (s>=2) frame.rotate<2>(center+k2,source+k2,a,b);
+        if (s>=3) frame.rotate<3>(center+k3,source+k3,a,b);
+        if (s>=4) frame.rotate<4>(center+k4,source+k4,a,b);
+        int block=s;
+        for (int j=1;j<=s;++j) {
+            const int k=j*(j+1);
+            if (Reverse) da[k]=db[k]=0.;
+            for (int m=1;m<=j;++m) {
+                double& entry=f[(block++)*G+g];
+                const int p=k-m,q=k+m;
+                if (!Reverse) entry=a[p]*b[p]+a[q]*b[q];
+                else {
+                    da[p]=entry*b[p]; db[p]=entry*a[p];
+                    da[q]=entry*b[q]; db[q]=entry*a[q];
+                }
+            }
+        }
+        if (dir_cross_) for (int j=1;j<s;++j) for (int h=j+1;h<=s;++h) {
+            const int k=j*(j+1),l=h*(h+1);
+            const double sign=(h-j)%2 ? -1. : 1.;
+            for (int m=1;m<=j;++m) {
+                double& entry=f[(block++)*G+g];
+                if (!Reverse) {
+                    const double ab=a[k-m]*b[l-m]+a[k+m]*b[l+m];
+                    const double ba=a[l-m]*b[k-m]+a[l+m]*b[k+m];
+                    entry=.5*(ab+sign*ba);
+                } else {
+                    const double w=.5*entry,t=w*sign;
+                    for (int delta=-m;delta<=m;delta+=2*m) {
+                        da[k+delta]+=w*b[l+delta]; db[l+delta]+=w*a[k+delta];
+                        da[l+delta]+=t*b[k+delta]; db[k+delta]+=t*a[l+delta];
+                    }
+                }
+            }
+        }
+        if (!Reverse) continue;
+        frame.back<1>(a,b,da,db,dc+k1,ds+k1,torque);
+        if (s>=2) frame.back<2>(a,b,da,db,dc+k2,ds+k2,torque);
+        if (s>=3) frame.back<3>(a,b,da,db,dc+k3,ds+k3,torque);
+        if (s>=4) frame.back<4>(a,b,da,db,dc+k4,ds+k4,torque);
+    }
+    if (Reverse) frame.pull_axis(torque,dy,*gradient);
+ }
  void forward(const double* center,const double* z,const double* self,const double* y,
               double* features,double* signal,const double* forward_self,double* polar) const {
  const int A=dir_lmax_+1;
@@ -409,7 +573,7 @@ struct Response {
    for(int m=0;m<n;++m)dot+=z[off+m]*y[J*J+m];
    const int f=(J-1)*gate_rank_+g;
    features[f]=scale*dot-self[f];
-   if(dir_transverse_){
+   if(dir_transverse_ && !frame_){
     const double* zi=center+off;
     const double c=factor(J);
     double local=0,pair=0;
@@ -425,10 +589,21 @@ struct Response {
    }
   }
  }
- if(dir_cross_)cross<false>(center,z,y,features);
+ if(frame_)in_frame<false>(center,z,y,features);
+ else if(dir_cross_)cross<false>(center,z,y,features);
  if(dir_joint_)polar_forward(center,forward_self,y,features,polar);
  const auto F=width;
- for(std::size_t a=0;a<rows;++a){
+ // Independent response rows can be accumulated together without
+ // changing the reduction order within a row.
+ std::size_t first_row=0;
+ if(frame_)for(;first_row+8<=rows;first_row+=8){
+  const double* row=weights+first_row*F;
+  double v[8]={};
+  for(std::size_t f=0;f<F;++f)
+   for(int p=0;p<8;++p)v[p]+=features[f]*row[p*F+f];
+  std::copy_n(v,8,signal+first_row);
+ }
+ for(std::size_t a=first_row;a<rows;++a){
   double v=0;
   for(std::size_t f=0;f<F;++f)v+=weights[a*F+f]*features[f];
   signal[a]=v;
@@ -439,12 +614,20 @@ struct Response {
                const double* y,const double* dy,const double* seed_rows,double* features,
                double* center_adj,double* adj,std::array<double,3>& gradient,const double* polar) const {
  const auto F=width;
- std::fill_n(features,width,0.);
+ std::size_t first_col=0;
+ if(frame_)for(;first_col+16<=F;first_col+=16){
+  double v[16]={};
+  for(std::size_t a=0;a<rows;++a)
+   for(int p=0;p<16;++p)v[p]+=seed_rows[a]*weights[a*F+first_col+p];
+  std::copy_n(v,16,features+first_col);
+ }
+ std::fill(features+first_col,features+F,0.);
  for(std::size_t a=0;a<rows;++a)
-  for(std::size_t f=0;f<F;++f)features[f]+=seed_rows[a]*weights[a*F+f];
+  for(std::size_t f=first_col;f<F;++f)features[f]+=seed_rows[a]*weights[a*F+f];
  const int A=dir_lmax_+1;
  double dr=0;
- if(dir_cross_)cross<true>(center,z,y,features,center_adj,adj,dy,&gradient);
+ if(frame_)in_frame<true>(center,z,y,features,center_adj,adj,dy,&gradient);
+ else if(dir_cross_)cross<true>(center,z,y,features,center_adj,adj,dy,&gradient);
  if(dir_joint_)dr+=polar_reverse(center,y,dy,features,polar,center_adj,gradient);
  for(int J=1;J<=dir_lmax_;++J){
   const int n=2*J+1;
@@ -458,7 +641,7 @@ struct Response {
     adj[off+m]+=seed*y[J*J+m];
     for(int q=0;q<3;++q)gradient[q]+=seed*z[off+m]*dy[3*(J*J+m)+q];
    }
-   if(dir_transverse_){
+   if(dir_transverse_ && !frame_){
     // Both endpoints can be images of one atom. Accumulate each seed,
     // including the local one, before the existing reverse halo exchange.
     const double* zi=center+off;

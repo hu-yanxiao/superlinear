@@ -423,7 +423,7 @@ void Kernel::directional_forward(const Edge&e,double r,const double* y,bool deri
   if(derivatives)std::copy_n(dir_forward_dr_.data(),nf,dir_polar_.data()+2*nf);
  }
  const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
-        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
+        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr,dir_frame_};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
  response.forward(dir_z_.data()+i,dir_z_.data()+j,dir_self_.data(),y,
                   dir_features_.data(),dir_signal_.data(),dir_forward_.data(),dir_polar_.data());
@@ -432,7 +432,7 @@ void Kernel::directional_forward(const Edge&e,double r,const double* y,bool deri
 void Kernel::directional_reverse(const Edge&e,double r,const double* y,const double* dy,
                                  std::array<double,3>& gradient){
  const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
-        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
+        dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr,dir_frame_};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
  const double dr=response.reverse(dir_z_.data()+i,dir_z_.data()+j,dir_self_dr_.data(),
          y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient,dir_polar_.data());
@@ -680,6 +680,7 @@ void Kernel::coordinate_reverse(const std::vector<double>&moment_adj,Result&resu
  }
 }
 void Kernel::begin(int n,int all,const std::vector<int>&t,const std::vector<Edge>&e){
+ dir_frame_=dir_azimuth_ && dir_lmax_>1 && sus2_azimuth::use_frame();
  if(frozen_enabled_)begin_impl<true>(n,all,t,e);else begin_impl<false>(n,all,t,e);
 }
 template<bool Frozen>

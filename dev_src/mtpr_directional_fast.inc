@@ -72,7 +72,8 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                                        : J*(DirectionalGateTransverse() ? 2 : 1));
     const sus2_azimuth::Response response{J,G,DirectionalGateTransverse(),DirectionalGateAzimuth(),
         DirectionalGateCross(),DirectionalGateJoint(),
-        size_t(P),F,coeff+DirectionalGateWeightOffset(),norm.data()};
+        size_t(P),F,coeff+DirectionalGateWeightOffset(),norm.data(),
+        DirectionalGateAzimuth() && J>1 && sus2_azimuth::use_frame()};
 
     // Each (l,o) depends on only K, N or T adjacent projected entries.
     const bool shared_n=adaptive && AdaptiveRadialSharedN();

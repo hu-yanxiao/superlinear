@@ -68,7 +68,7 @@ void test(int s,bool joint,const Vec& d,Vec u,Vec v) {
     Row weights(width*width);
     for (int k=0;k<width;++k) weights[k*width+k]=1.;
     const sus2_azimuth::Response gate{s,G,true,true,true,joint,size_t(width),size_t(width),
-                                      weights.data(),nullptr};
+                                      weights.data(),nullptr,sus2_azimuth::use_frame()};
     const Vec n=unit(d),back={{-n[0],-n[1],-n[2]}};
     u=unit(u); v=unit(v);
     Row dy;
