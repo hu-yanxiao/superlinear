@@ -4840,11 +4840,14 @@ void MLMTPR::Load(const string& filename)
 	std::map<std::string,int> joint_fields;
 	std::string metadata_line;
 	int scaling_init_fields=0, scaling_element_fields=0;
+	bool declared_linear_readout = false;
 	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
 	while (std::getline(ifs, metadata_line)) {
 		const size_t equals = metadata_line.find('=');
 		if (equals == std::string::npos) continue;
 		const std::string key = TrimCopy(metadata_line.substr(0, equals));
+		if (key == "species_coeffs" || key == "moment_coeffs")
+			declared_linear_readout = true;
 		if (key == "scaling_elements") {
 			if (++scaling_element_fields != 1) ERROR("Duplicate scaling_elements metadata");
 			scaling_elements_ = ScalingInitialization::Elements(metadata_line.substr(equals+1), true);
@@ -6788,8 +6791,23 @@ void MLMTPR::Load(const string& filename)
 			AbsorbOuterKRank1WeightsIntoRadialCoeffs();
 		}
 
+	// The PT writer can put scaling metadata before the readout. Native
+	// files normally put it at EOF. Its contents and uniqueness were
+	// already checked in the metadata pass. Consume only these two keys.
+	auto skip_scaling_metadata = [&]() {
+		while (tmpstr == "scaling_elements" || tmpstr == "scaling_init") {
+			std::getline(ifs, metadata_line);
+			if (!(ifs >> tmpstr)) {
+				tmpstr.clear();
+				break;
+			}
+		}
+	};
+	skip_scaling_metadata();
 	if (tmpstr != "species_coeffs")
 	{
+		if (declared_linear_readout)
+			ERROR("Cannot reach declared species_coeffs and moment_coeffs in model");
 		inited = false;
 		//cout << "Linear coeffs not found, initializing defaults, species_count = " << species_count << endl;
 		linear_coeffs.resize(LinearCoeffCount());
@@ -6813,7 +6831,7 @@ void MLMTPR::Load(const string& filename)
 
 
 		ifs >> tmpstr;
-
+		skip_scaling_metadata();
 		if (tmpstr != "moment_coeffs")
 			ERROR("Cannot read linear coeffs");
 

@@ -285,6 +285,27 @@ def main():
                 source = out / (mode + "-offset-checkpoint.sus2")
                 source.write_text(text)
         assert parameter_counts[0] - parameter_counts[1] == len(fields) * 12
+
+        # PT can emit the same metadata before the readout. Native saves
+        # it at EOF. These permutations must preserve every trained weight.
+        lines = target.read_text().splitlines()
+        metadata = [v for v in lines if v.startswith(("scaling_init =", "scaling_elements ="))]
+        assert len(metadata) == 2
+        payload = [v for v in lines if v not in metadata]
+        for field in ("species_coeffs", "moment_coeffs"):
+            index = next(i for i, v in enumerate(payload) if v.startswith(field + " ="))
+            label = mode + "-metadata-before-" + field
+            path = out / (label + ".sus2")
+            path.write_text("\n".join(payload[:index] + metadata + payload[index:]) + "\n")
+            saved = out / (label + "-roundtrip.sus2")
+            run(label, "roundtrip-model-dev", path, saved)
+            for name in ("species_coeffs", "moment_coeffs"):
+                assert vals(saved.read_text(), name) == vals(target.read_text(), name)
+        index = next(i for i, v in enumerate(lines) if v.startswith("species_coeffs ="))
+        bad = out / (mode + "-inaccessible-readout.sus2")
+        bad.write_text("\n".join(lines[:index] + ["unknown_before_readout = 7"] + lines[index:]) + "\n")
+        run(mode + "-inaccessible-readout", "roundtrip-model-dev", bad,
+            out / (mode + "-unexpected.sus2"), fail=True)
     for index, malformed in enumerate(("", "{}", "H,,O", "{H,O]", "H,O,")):
         run(
             "bad-elements-" + str(index),
