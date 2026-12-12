@@ -4853,6 +4853,7 @@ void MLMTPR::Load(const string& filename)
 	int scaling_init_fields=0, scaling_element_fields=0;
 	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
 	int directional_fields = 0;
+	int directional_species_fields = 0, directional_moment_fields = 0;
 	while (std::getline(ifs, metadata_line)) {
 		const auto directional_key = metadata_line.find("directional_gate_");
 		if (directional_key != std::string::npos &&
@@ -4866,6 +4867,10 @@ void MLMTPR::Load(const string& filename)
 		const size_t equals = metadata_line.find('=');
 		if (equals == std::string::npos) continue;
 		const std::string key = TrimCopy(metadata_line.substr(0, equals));
+		if (directional_version) {
+			if (key == "species_coeffs") ++directional_species_fields;
+			if (key == "moment_coeffs") ++directional_moment_fields;
+		}
 		if (key == "scaling_elements") {
 			if (++scaling_element_fields != 1) ERROR("Duplicate scaling_elements metadata");
 			scaling_elements_ = ScalingInitialization::Elements(metadata_line.substr(equals+1), true);
@@ -6845,6 +6850,18 @@ void MLMTPR::Load(const string& filename)
 			AbsorbOuterKRank1WeightsIntoRadialCoeffs();
 		}
 
+	if (directional_version) {
+		// Some Python exports put the optional scaling metadata immediately
+		// before the readout. Both fields have already been parsed above.
+		while (tmpstr == "scaling_elements" || tmpstr == "scaling_init") {
+			std::getline(ifs, metadata_line);
+			if (!(ifs >> tmpstr)) { tmpstr.clear(); break; }
+		}
+		const int expected = has_shift_coeffs || directional_species_fields || directional_moment_fields ? 1 : 0;
+		if (directional_species_fields != expected || directional_moment_fields != expected ||
+		    (expected && tmpstr != "species_coeffs"))
+			ERROR("Missing, duplicate or misplaced directional model readout");
+	}
 	if (tmpstr != "species_coeffs")
 	{
 		inited = false;

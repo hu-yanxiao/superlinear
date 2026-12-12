@@ -20,6 +20,13 @@ A continuation uses the saved architecture. The directional weights B start
 at zero and train in the physical coefficient coordinates. For selective
 Adaptive continuation they belong to the `adaptive_weight` group.
 
+An `init-sh` file can carry `scal_coeffs` from element radii before the
+remaining parameters have been initialized. The corresponding Python
+trainer accepts this file with `--init-from-topology`. Trained files
+carry both `species_coeffs` and `moment_coeffs`. The directional reader
+checks the pair and accepts scaling metadata immediately before or after
+the complete readout.
+
 ## Definition
 
 For a directed edge with displacement x_j − x_i (including its image shift),
