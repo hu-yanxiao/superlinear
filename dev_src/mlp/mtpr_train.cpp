@@ -520,7 +520,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"readout-mode",
 			"joint-readout",
 			"effect-gate-projection",
-			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth",
+			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 			"adaptive-radial-projection",
 			"adaptive-radial-amplitude-mode",
 			"adaptive-radial-shared-n-rank",
@@ -2529,10 +2529,22 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	        || ((requested_superlinear_mode == "radial-coefficient-gate")
 	            != mtpr.OuterUsesAdaptiveRadialCoefficients())))
 		ERROR("--superlinear-mode must match the loaded model; changing the outer graph requires init-sh/inline initialization");
+	if (opts.count("directional-gate-joint")) {
+		const auto& v = opts.at("directional-gate-joint");
+		const bool enabled = v.empty() || v == "true" || v == "1";
+		if ((!enabled && v != "false" && v != "0") || enabled != mtpr.DirectionalGateJoint())
+			ERROR("--directional-gate-joint must match the saved architecture");
+	}
+	if (opts.count("directional-gate-cross")) {
+		const auto& v = opts.at("directional-gate-cross");
+		const bool enabled = v.empty() || v == "true" || v == "1";
+		if ((!enabled && v != "false" && v != "0") || (enabled || mtpr.DirectionalGateJoint()) != mtpr.DirectionalGateCross())
+			ERROR("--directional-gate-cross must match the saved architecture");
+	}
 	if (opts.count("directional-gate-azimuth")) {
 		const auto& v = opts.at("directional-gate-azimuth");
 		const bool enabled = v.empty() || v == "true" || v == "1";
-		if ((!enabled && v != "false" && v != "0") || enabled != mtpr.DirectionalGateAzimuth())
+		if ((!enabled && v != "false" && v != "0") || (enabled || mtpr.DirectionalGateCross()) != mtpr.DirectionalGateAzimuth())
 			ERROR("--directional-gate-azimuth must match the saved architecture");
 	}
 	if (opts.count("directional-gate-transverse")) {

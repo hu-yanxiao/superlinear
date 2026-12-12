@@ -51,16 +51,26 @@ model:
     directional_azimuth: true
 ```
 
+Use `model.coordination.directional_cross: true` for correlations between
+different degrees in the same |m| sector. Use
+`model.coordination.directional_joint: true` to include the symmetric
+axial products as well. The corresponding `init-sh` flags are
+`--directional-gate-cross` and `--directional-gate-joint`. Joint implies
+cross, cross implies azimuth and azimuth implies transverse. A higher
+option enables the lower ones even when those are explicitly false.
+Both options require `1 <= directional_l_max <= min(4,l_max)`.
+The separate `model.readout.joint` option controls an Adaptive readout.
+
 ## Definition
 
 For a directed edge with displacement x_j − x_i (including its image shift),
-set n = −(x_j − x_i)/r. Use the inner ordered radial amplitude f, including
+set n = (x_j − x_i)/r, pointing from i to j. Use the inner ordered radial amplitude f, including
 both gate type coefficients. For each J and gate channel g the usual basic
 moment is
 
 ```
 z[j,g,J,M] = sum_t f(j→t,g,J) Y[J,M](rhat_jt).
-D[ji,J,g] = 4π/(2J+1) sum_M z[j,g,J,M] Y[J,M](n) − f(j→i,g,J).
+D[ji,J,g] = 4π/(2J+1) sum_M z[j,g,J,M] Y[J,M](−n) − f(j→i,g,J).
 ```
 
 The subtraction removes just the reverse of the current edge. Other images
@@ -124,6 +134,46 @@ This calculation uses fixed tables in `dev_src/sus2_sl_azimuth.h` and
 requires no bond-frame construction. Forces include both endpoint
 derivatives and the derivative of G through n.
 
+## Cross-degree and axial products
+
+For a fixed channel g, let u and v be outward unit arms at i and j.
+Both use the **same** polar axis n. Write x = n·u, y = n·v and Δφ for the
+azimuthal separation about n. Q[J,H,m] is the sum over all arm pairs of
+
+```
+f(i→arm,g,J) f(j→arm,g,H) p[J,m](x) p[H,m](y) cos(m Δφ)
+p[J,m](x) = sqrt(2 (J−m)! / (J+m)!) P_J^m(x)
+```
+
+The diagonal Q[J,J,m] gives the existing resolved T. Cross adds
+
+```
+X[J,H,m] = (Q[J,H,m] + (−1)^(H−J) Q[H,J,m]) / 2,  1 ≤ m ≤ J < H ≤ s.
+```
+
+The parity sign compensates for reversing the axis on exchanging the
+endpoints. Each ordered contribution uses the radial amplitudes of its
+own degrees. Direct bond arms vanish in these transverse sectors.
+The implementation descends from H to J by repeated linear contractions
+with n, then uses the degree-J sector resolver. Each descent from h to
+h−1 contributes the factor sqrt(1−(m/h)²), which is divided out. The
+reverse pass differentiates all these contractions, including the axis.
+This avoids an explicit arm-pair list and handles collinear geometry.
+
+Joint also uses the two ordered axial projections with independent
+subtractions for the exact periodic image.
+
+```
+send[J] = D[ji,J,g]
+recv[J] = 4π/(2J+1) sum_M z[i,g,J,M] Y[J,M](n) − f(i→j,g,J)
+P[J,H] = (send[J] recv[H] + send[H] recv[J]) / 2,  1 ≤ J ≤ H ≤ s.
+```
+
+On long scalar edges beyond the angular cutoff both subtractions vanish.
+The projections of the endpoint moments remain active. X and P append
+columns to the same B matrix and use the same row convention and activation
+placement as D and T.
+
 ## Serialization
 
 | Format | Model | B dimensions, last axis contiguous |
@@ -150,6 +200,25 @@ two layouts coincide and the declared version is retained. For
 K = Rg = 8 and L = J_max = 4, Effect has 40 rows of length 112 and
 4,480 weights in this block.
 
+For cross (Effect 1.20.0, Adaptive 1.21.0) and joint (Effect 1.22.0,
+Adaptive 1.23.0), let s = J_max. In each row, serialize the following
+blocks in order, with the gate channel g varying fastest within a block.
+Each tuple is enumerated lexicographically in increasing order.
+
+| Block | Indices | Count before multiplication by Rg |
+| --- | --- | --- |
+| D | J = 1…s | s |
+| T | (J,m), 1 ≤ m ≤ J ≤ s | s(s+1)/2 |
+| X | (J,H,m), 1 ≤ m ≤ J < H ≤ s | s(s−1)(s+1)/6 |
+| P, joint only | (J,H), 1 ≤ J ≤ H ≤ s | s(s+1)/2 |
+
+With s = 4 and Rg = 8 the cross and joint widths are 192 and 272.
+For 40 response rows they use 7,680 and 10,880 coefficients, respectively.
+Extend a resolved model by zero-padding **each response row**, updating
+the version and count. For s = 1, X is empty and the cross version is
+still retained. The version selects the layout. No extra text flags
+are serialized.
+
 The three required fields `directional_gate_l_max`,
 `directional_gate_weight_count` and `directional_gate_weights` follow
 `two_layer_gate_radial_mixing_coeffs` in that order. J runs from 1 to J_max.
@@ -170,7 +239,7 @@ layouts. Existing executables may predate the new file versions.
 
 ## Native prediction and verification
 
-For 1.14–1.19, ordinary configuration-level predictions use
+For 1.14–1.23, ordinary configuration-level predictions use
 `dev_src/mtpr_directional_fast.inc`. The native predictor reads current
 coefficients at each call, including unsaved updates. It shares the analytical
 edge projection and its reverse pass with the embedded CPU kernel through
@@ -220,3 +289,14 @@ and J_max below the outer angular cutoff order.
 Append `--embedded /path/to/embedded-efs` to compare the transverse cases
 with the standalone CPU solver using one and two domains, including periodic
 self images. The build command is in `interfaces/lammps/tests/embedded_efs.cpp`.
+
+The additional cross and joint cases test each new suffix, zero-padding,
+activation and layout choices. Append `--probe /path/to/directional_prediction`
+for in-memory prediction checks. The following standalone test compares
+every block to independent Legendre polynomials, exchanges the endpoints
+and checks the analytical edge pullback on generic and collinear inputs.
+
+```sh
+c++ -std=c++11 -O2 -I. native_tests/directional_harmonics.cpp -o bin/directional_harmonics
+bin/directional_harmonics
+```

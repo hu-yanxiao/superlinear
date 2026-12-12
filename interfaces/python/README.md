@@ -19,12 +19,16 @@ calculator can follow changes of box shape, positions and composition. Unsupport
 model layouts use the native C++ evaluator. Set `backend="native"` to request
 that evaluator explicitly.
 
-Directional Effect (1.14.0, 1.16.0, 1.18.0) and Adaptive (1.15.0, 1.17.0) mix-basis files select
+Directional Effect and Adaptive mix-basis files (1.14.0 through 1.23.0) select
 the directional kernel automatically. Check `calc.metadata["directional_gate_l_max"]`
 for the saved order and `calc.metadata["directional_gate_transverse"]` for
 the additional two-endpoint response from version 1.16.0 onward.
-Versions 1.18.0 and 1.19.0 also set `calc.metadata["directional_gate_azimuth"]`
-for separate |m| sectors. Keep `dev_src/sus2_sl_azimuth.h` in the C++ source
+Versions from 1.18.0 also set `calc.metadata["directional_gate_azimuth"]`
+for separate |m| sectors. Versions from 1.20.0 set
+`calc.metadata["directional_gate_cross"]` for cross-degree sectors, and
+1.22.0 and 1.23.0 also set `calc.metadata["directional_gate_joint"]` for
+symmetric products of the two axial responses. The `joint` metadata key
+still reports the independent joint readout. Keep `dev_src/sus2_sl_azimuth.h` in the C++ source
 snapshot used by CMake.
 The total matrix size is `calc.metadata["directional_gate_weight_count"]`.
 Both families use the scalar CPU edge loop with analytic derivatives,

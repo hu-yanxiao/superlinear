@@ -27,9 +27,17 @@ struct Model {
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;
+  bool directional_joint() const {
+    const auto version=text("version");
+    return version=="1.22.0" || version=="1.23.0";
+  }
+  bool directional_cross() const {
+    const auto version=text("version");
+    return directional_joint() || version=="1.20.0" || version=="1.21.0";
+  }
   bool directional_azimuth() const {
     const auto version=text("version");
-    return version=="1.18.0" || version=="1.19.0";
+    return directional_cross() || version=="1.18.0" || version=="1.19.0";
   }
   bool directional_transverse() const {
     const auto version=text("version");

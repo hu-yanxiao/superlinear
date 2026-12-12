@@ -53,8 +53,11 @@ to add a [bond-direction response](docs/directional-gate.md) to the source
 gate. With a positive order, set `model.coordination.directional_transverse: true`
 to include the transverse correlation of both endpoints. For independent
 |m| correlations set `model.coordination.directional_azimuth: true`. This
-enables the transverse term and resolves it for orders 1 to 4. All new coefficients
-start at zero. Omitting both options on a fresh fit keeps the
+enables the transverse term and resolves it for orders 1 to 4.
+Use `model.coordination.directional_cross: true` to add correlations between
+different degrees, or `model.coordination.directional_joint: true` to also
+include axial products. Each higher setting implies the preceding ones.
+All new coefficients start at zero. Omitting directional options keeps the
 existing model format and execution path.
 
 ### Adaptive shared-o

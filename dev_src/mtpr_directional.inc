@@ -178,8 +178,11 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     };
     std::vector<int> moment(alpha_moments_count), raw, y(H), radial(L*G);
     const int axial_width=J*G;
-    const int response_width=DirectionalGateAzimuth() ? sus2_azimuth::blocks(J)*G
+    const int response_width=DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())*G
         : axial_width*(DirectionalGateTransverse() ? 2 : 1);
+    using Moment=std::array<int,9>;
+    std::vector<Moment> endpoint_i(DirectionalGateCross() ? axial_width : 0),endpoint_j(endpoint_i.size());
+    std::vector<int> recv(DirectionalGateJoint() ? axial_width : 0);
     std::vector<int> signal(P), direction(response_width), hidden(K), joint(joint_readout_graph_.moments_count);
     std::vector<std::array<int,3> > coords;
     auto accumulate = [&](int& sum,int a,int b,double scale) {
@@ -350,7 +353,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                     accumulate(response,zj,y[h],1);
                     if (DirectionalGateTransverse()) {
                         const int zi=p.bind(state[size_t(i)*width+g*H+h]);
-                        if (DirectionalGateAzimuth() && l>1) {
+                        if (DirectionalGateAzimuth() && (l>1 || DirectionalGateCross())) {
                             local_z[h-l*l]=zi;
                             source_z[h-l*l]=zj;
                         }
@@ -365,12 +368,69 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                     // off the bond once, with no parity or self subtraction.
                     // Distinct bindings also sum both seeds for self images.
                     const double c=1.0/(pole*pole);
+                    if (DirectionalGateCross()) {
+                        endpoint_i[f]=local_z;
+                        endpoint_j[f]=source_z;
+                    }
+                    if (DirectionalGateJoint()) recv[f]=p.scale(local_dot,c);
                     const int aggregate=p.add(p.scale(pair_dot,c),p.product(local_dot,response,-c*c));
                     if (DirectionalGateAzimuth() && l>1)
                         resolve(p,l,axis,aggregate,local_z,source_z,c,G,
                                 direction.data()+sus2_azimuth::first(J,l)*G+g);
                     else direction[axial_width+f]=aggregate;
                 }
+            }
+        }
+        if (DirectionalGateCross()) {
+            // Lower the higher degree through each intermediate degree on
+            // the same axis. Both the angular and moment inputs stay on the
+            // local tape, including their force/virial loss tangents.
+            auto transverse = [&](int j,const Moment& u,const Moment& v,int* out) {
+                int a=0,b=0,dot=0;
+                for (int m=0;m<=2*j;++m) {
+                    accumulate(a,u[m],y[j*j+m],1.);
+                    accumulate(b,v[m],y[j*j+m],1.);
+                    accumulate(dot,u[m],v[m],1.);
+                }
+                const double pole=RDM0Angular::PoleValue(j),c=1./(pole*pole);
+                const int aggregate=p.add(p.scale(dot,c),p.product(a,b,-c*c));
+                if (j==1) out[0]=aggregate;
+                else resolve(p,j,axis,aggregate,u,v,c,1,out);
+            };
+            for (int h=2;h<=J;++h) for (int g=0;g<G;++g) {
+                Moment u=endpoint_i[(h-1)*G+g],v=endpoint_j[(h-1)*G+g];
+                for (int j=h-1;j>=1;--j) {
+                    Moment lower_u={},lower_v={};
+                    const auto& map=sus2_azimuth::lowering(j+1);
+                    for (int t=0;t<map.count;++t) {
+                        const auto& r=map.terms[t];
+                        accumulate(lower_u[r.to],u[r.from],axis[r.axis],r.weight);
+                        accumulate(lower_v[r.to],v[r.from],axis[r.axis],r.weight);
+                    }
+                    u=lower_u;
+                    v=lower_v;
+                    int a[4]={},b[4]={};
+                    transverse(j,endpoint_i[(j-1)*G+g],v,a);
+                    transverse(j,u,endpoint_j[(j-1)*G+g],b);
+                    const double sign=(h-j)%2 ? -1. : 1.;
+                    const int start=sus2_azimuth::first_cross(J,j,h);
+                    for (int m=0;m<j;++m)
+                        direction[(start+m)*G+g]=p.scale(p.add(a[m],p.scale(b[m],sign)),
+                                                        .5*sus2_azimuth::strength(j,h,m+1));
+                }
+            }
+        }
+        if (DirectionalGateJoint()) {
+            // The receiver uses +n and the forward ordered pair, even when
+            // the other endpoint is a periodic image of the same atom.
+            basis(first,second,true,r,radius);
+            inner_radial(first,second,1,J+1);
+            for (int f=0;f<axial_width;++f)
+                recv[f]=p.add(recv[f],p.scale(radial[G+f],-1.));
+            for (int j=1;j<=J;++j) for (int h=j;h<=J;++h) for (int g=0;g<G;++g) {
+                const int a=(j-1)*G+g,b=(h-1)*G+g;
+                direction[sus2_azimuth::first_polar(J,j,h)*G+g]=p.add(
+                    p.product(direction[a],recv[b],.5),p.product(direction[b],recv[a],.5));
             }
         }
         for (int row=0;row<P;++row) {

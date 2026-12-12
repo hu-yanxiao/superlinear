@@ -64,7 +64,8 @@ class Kernel {
   // Contiguous J=Jmax..1 block of inner primitives, including ghost atoms.
   // The original scalar communication layout remains a separate prefix.
   int dir_lmax_=0,dir_begin_=0,dir_width_=0;
-  bool dir_transverse_=false,dir_azimuth_=false;
+  bool dir_transverse_=false,dir_azimuth_=false,dir_cross_=false,dir_joint_=false;
+  std::vector<double> dir_forward_,dir_forward_dr_,dir_polar_;
   std::vector<double> dir_z_,dir_z_adj_,dir_weights_,dir_self_,dir_self_dr_;
   std::vector<double> dir_features_,dir_signal_,dir_seed_;
   void directional_forward(const Edge&,double,const double*,bool);

@@ -68,9 +68,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     for (int q=0;q<Q;++q) scalar[q]=TwoLayerGateScalarMomentIndexUnchecked(q);
     for (int a=0;a<P;++a) slot[a]=adaptive ? a : mu[a];
     for (int b=0;b<blocks;++b) cutoff[b]=RadialCutoffForEval(b);
-    const size_t F=size_t(G)*(DirectionalGateAzimuth() ? sus2_azimuth::blocks(J)
+    const size_t F=size_t(G)*(DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())
                                        : J*(DirectionalGateTransverse() ? 2 : 1));
     const sus2_azimuth::Response response{J,G,DirectionalGateTransverse(),DirectionalGateAzimuth(),
+        DirectionalGateCross(),DirectionalGateJoint(),
         size_t(P),F,coeff+DirectionalGateWeightOffset(),norm.data()};
 
     // Each (l,o) depends on only K, N or T adjacent projected entries.
@@ -214,7 +215,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
 
     // Only one center's edge derivatives are retained. The compact
     // Jacobian maps projected coefficients to the L*O radial sums.
-    const size_t stride=derive ? 4*H+J*G+size_t(L)*O*(2+C) : H+L*O;
+    const size_t polar_width=DirectionalGateJoint() ? size_t(3)*J*G : 0;
+    const size_t stride=polar_width+(derive ? 4*H+J*G+size_t(L)*O*(2+C) : H+L*O);
+    std::vector<double> forward_value(polar_width ? J*G : 0);
     std::vector<double> scratch,features(F),signal(P),seed(P);
     std::vector<double> joint(joint_readout_graph_.moments_count),djoint(joint.size());
     for (int i=0;i<atoms;++i) {
@@ -242,7 +245,20 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 inner_radial(b,a,nb.dists[e],1,J+1,v.data(),dself);
                 self=v.data();
             }
-            response.forward(local+dir_begin,src+dir_begin,self,edge,features.data(),signal.data());
+            double* polar=edge+stride-polar_width;
+            const double* forward_self=nullptr;
+            if (polar_width) {
+                const double* saved=cached(i,e);
+                if (saved) {
+                    forward_self=saved+G;
+                    if (derive) std::copy_n(forward_self+L*G,J*G,polar+2*J*G);
+                } else {
+                    inner_radial(a,b,nb.dists[e],1,J+1,forward_value.data(),derive ? polar+2*J*G : nullptr);
+                    forward_self=forward_value.data();
+                }
+            }
+            response.forward(local+dir_begin,src+dir_begin,self,edge,features.data(),signal.data(),
+                             forward_self,polar);
             for (int row=0;row<P;++row) signal[row]+=src[signal_begin+slot[row]];
             basis(a,b,false,nb.dists[e],derive);
             if (derive) std::fill_n(jac,size_t(L)*O*C,0.);
@@ -369,7 +385,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
             for (int row=0;row<P;++row) src_adj[signal_begin+slot[row]]+=seed[row];
             dr+=response.reverse(local+dir_begin,src+dir_begin,dself,edge,angular,seed.data(),
-                                 features.data(),local_adj+dir_begin,src_adj+dir_begin,grad);
+                                 features.data(),local_adj+dir_begin,src_adj+dir_begin,grad,edge+stride-polar_width);
             scatter(i,nb,e,dr,grad);
         }
     }

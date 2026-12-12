@@ -178,6 +178,8 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  dir_lmax_=m.integer("directional_gate_l_max");
  dir_transverse_=m.directional_transverse();
  dir_azimuth_=m.directional_azimuth();
+ dir_cross_=m.directional_cross();
+ dir_joint_=m.directional_joint();
  pure_=mix_ || m.text("outer_radial_mode")=="pure-matrix";mixing_=m.text("two_layer_gate_radial_mixing","none")=="full";
  adaptive_mode_=adaptive_mix || m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
  const auto effect_option=[](const char* name){
@@ -226,7 +228,12 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
    dir_weights_=m.numbers("directional_gate_weights");
    dir_self_.resize(mix_->rows(true,1));
    dir_self_dr_.resize(dir_self_.size());
-   const int blocks=dir_azimuth_?sus2_azimuth::blocks(dir_lmax_):dir_lmax_*(dir_transverse_?2:1);
+   if(dir_joint_){
+    dir_forward_.resize(dir_self_.size());
+    dir_forward_dr_.resize(dir_self_.size());
+    dir_polar_.resize(std::size_t(3)*dir_lmax_*gate_rank_);
+   }
+   const int blocks=dir_azimuth_?sus2_azimuth::blocks(dir_lmax_,dir_cross_,dir_joint_):dir_lmax_*(dir_transverse_?2:1);
    dir_features_.resize(blocks*gate_rank_);
    dir_signal_.resize(adaptive_mix?adaptive_->projection_width():m.radial_funcs);
    dir_seed_.resize(dir_signal_.size());
@@ -410,20 +417,25 @@ void Kernel::project_mix_tanh(int atom,double* moments){
 // The self term uses the ordered reverse pair, even for periodic self images.
 void Kernel::directional_forward(const Edge&e,double r,const double* y,bool derivatives){
  mix_->evaluate(r,types_[e.j],types_[e.i],true,1,derivatives,dir_self_.data(),dir_self_dr_.data());
- const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,
+ if(dir_joint_){
+  mix_->evaluate(r,types_[e.i],types_[e.j],true,1,derivatives,dir_forward_.data(),dir_forward_dr_.data());
+  const auto nf=std::size_t(dir_lmax_)*gate_rank_;
+  if(derivatives)std::copy_n(dir_forward_dr_.data(),nf,dir_polar_.data()+2*nf);
+ }
+ const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
         dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
  response.forward(dir_z_.data()+i,dir_z_.data()+j,dir_self_.data(),y,
-                  dir_features_.data(),dir_signal_.data());
+                  dir_features_.data(),dir_signal_.data(),dir_forward_.data(),dir_polar_.data());
 }
 
 void Kernel::directional_reverse(const Edge&e,double r,const double* y,const double* dy,
                                  std::array<double,3>& gradient){
- const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,
+ const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
         dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
  const double dr=response.reverse(dir_z_.data()+i,dir_z_.data()+j,dir_self_dr_.data(),
-         y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient);
+         y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient,dir_polar_.data());
  for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
 }
 
@@ -461,18 +473,21 @@ void Kernel::mix_edges(){
   double* curves=cache?cache+4*H:nullptr;
   if(curves && !Gate)curves+=2*L*gate_rank_;
   if(!Gate && dir_lmax_){
-   // Save B*[D,T] and only the axial reverse-pair slopes. Rebuild
-   // transverse derivatives from both endpoint blocks and harmonics.
+   // Save the projected response and reverse-pair slopes. Joint models
+   // also retain both axial values and the forward-pair slopes. Rebuild
+   // all transverse derivatives from endpoint blocks and harmonics.
    const auto ns=dir_signal_.size(),nf=std::size_t(dir_lmax_)*gate_rank_;
-   double* saved=cache?cache+mix_cache_stride_-ns-nf:nullptr;
+   double* saved=cache?cache+mix_cache_stride_-ns-nf-dir_polar_.size():nullptr;
    if(Reverse && saved){
     std::copy_n(saved,ns,dir_signal_.data());
     std::copy_n(saved+ns,nf,dir_self_dr_.data());
+    if(dir_joint_)std::copy_n(saved+ns+nf,dir_polar_.size(),dir_polar_.data());
    }else{
     directional_forward(e,r,y,Reverse || saved);
     if(saved){
      std::copy_n(dir_signal_.data(),ns,saved);
      std::copy_n(dir_self_dr_.data(),nf,saved+ns);
+     if(dir_joint_)std::copy_n(dir_polar_.data(),dir_polar_.size(),saved+ns+nf);
     }
    }
    if(Reverse)std::fill(dir_seed_.begin(),dir_seed_.end(),0.);
@@ -698,7 +713,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  if(mix_cache_enabled_){
   const std::size_t L=model_.lmax+1;
   mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
-  mix_cache_stride_+=dir_signal_.size()+std::size_t(dir_lmax_)*gate_rank_;
+  mix_cache_stride_+=dir_polar_.size()+dir_signal_.size()+std::size_t(dir_lmax_)*gate_rank_;
   const auto count=std::min(e.size(),step_radial_budget_/sizeof(double)/mix_cache_stride_);
   try{
    const auto size=count*mix_cache_stride_;
@@ -894,7 +909,7 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
  return out;
 }
 double Kernel::memory_usage() const {
- const std::vector<double>* arrays[]={&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
+ const std::vector<double>* arrays[]={&dir_forward_,&dir_forward_dr_,&dir_polar_,&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
  std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes;
  bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity()+mix_edge_cache_.capacity());
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS

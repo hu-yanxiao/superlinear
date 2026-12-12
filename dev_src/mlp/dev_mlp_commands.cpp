@@ -2617,6 +2617,8 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"Supported SH radial basis types: RBChebyshev_sss, RBChebyshev_sss_asym, RBChebyshev_sss_rational, RBLaguerre_log1p, RBJacobi_sss\n"
 				"Options: --scaling-map=K|L|LK|pair (default=LK),\n"
 				"         --effect-gate-projection=linear|tanh-gate (coordination-effect only; default=linear),\n"
+				"         --directional-gate-cross (equal |m| across degrees),\n"
+				"         --directional-gate-joint (cross plus axial pairs),\n"
 				"         --directional-gate-azimuth (resolve |m| for J=1..4),\n"
 				"         --directional-gate-transverse (requires positive directional-gate-l-max),\n"
 				"         --directional-gate-l-max=<J> (0=off, positive requires mix-basis and J<=l-max),\n"

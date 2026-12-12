@@ -33,7 +33,7 @@ def predict(path, cfg):
     return [row["energy"]] + sum(row["forces"]+row["plus_stress"], [])
 
 
-def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=None, azimuth=False):
+def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=None, azimuth=False, cross=False, joint=False):
     jmax = order if jmax is None else jmax
     base = tmp / f"{name}.sus2"
     model = tmp / f"{name}-seed.sus2"
@@ -50,15 +50,27 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
         direction.append("--directional-gate-transverse")
     if azimuth:
         direction.append("--directional-gate-azimuth")
+    if joint:
+        direction.append("--directional-gate-joint")
+    elif cross:
+        direction.append("--directional-gate-cross")
+    cross = cross or joint
+    azimuth = azimuth or cross
     invoke(args.binary, "init-sh", base, *cmd, *direction)
     invoke(args.binary, "init-sh", off, *cmd, "--directional-gate-l-max=0")
     invoke(args.binary, "init-sh", baseline, *cmd)
     assert off.read_bytes() == baseline.read_bytes()
     header = dict(row.split(" = ", 1) for row in base.read_text().splitlines() if " = " in row)
     adaptive_mode = "--superlinear-mode=radial-coefficient-gate" in cmd
-    version = "1." + str(14 + int(adaptive_mode) + (4 if azimuth else 2*int(transverse))) + ".0"
+    version = "1." + str(14 + int(adaptive_mode) + (8 if joint else 6 if cross else 4 if azimuth else 2*int(transverse))) + ".0"
     assert header["version"] == version
     row_width = 3*(jmax+jmax*(jmax+1)//2) if azimuth else 3*jmax*(2 if transverse else 1)
+    azimuth_width = row_width
+    if cross:
+        row_width += 3*jmax*(jmax-1)*(jmax+1)//6
+    cross_width = row_width
+    if joint:
+        row_width += 3*jmax*(jmax+1)//2
     expected = (order+1)*projection_width*row_width
     assert int(header["directional_gate_weight_count"]) == expected
     assert series(header["directional_gate_weights"]) == [0.0]*expected
@@ -75,6 +87,8 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     old = re.sub(r"(?m)^directional_gate_.*\n", "", text)
     old = old.replace("version = "+version, "version = "+("1.13.0" if adaptive_mode else "1.12.0"))
     baseline.write_text(old)
+    if args.probe and cross:
+        invoke(args.probe, model, tmp / "periodic.cfg")
     ref = predict(baseline, tmp / "cluster.cfg")
     assert compare(predict(off, tmp / "cluster.cfg"), ref) < 1e-10
     assert compare(predict(model, tmp / "dimer.cfg"), predict(baseline, tmp / "dimer.cfg")) < 1e-10
@@ -99,6 +113,30 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
         difference = compare(active, axial_ref)
         assert difference > 1e-12, (name, difference)
         print(name, "transverse change", difference)
+        if cross:
+            # Removing each new suffix and changing the version must agree
+            # with padding the matching prefix in the new version with zero.
+            widths = [(azimuth_width, 18)]
+            if joint:
+                widths.append((cross_width, 20))
+            for keep, v in widths:
+                prior = f"1.{v+int(adaptive_mode)}.0"
+                prefix = tmp / "prefix.sus2"
+                write_block(prefix, text.replace("version = "+version, "version = "+prior),
+                            [w for k,w in enumerate(weights) if k % row_width < keep])
+                write_block(off, text, [w if k % row_width < keep else 0. for k,w in enumerate(weights)])
+                for cfg in ("cluster.cfg", "periodic.cfg"):
+                    old_result = predict(prefix, tmp / cfg)
+                    assert compare(predict(off, tmp / cfg), old_result) < 1e-10
+                if keep < row_width:
+                    assert compare(active, predict(off, tmp / "cluster.cfg")) > 1e-14
+                    off.write_text(text.replace("version = "+version, "version = "+prior))
+                    invoke(args.binary, "roundtrip-model-dev", off, restored, reject=True)
+            for bad_key in ("directional_gate_cross", "directional_gate_joint"):
+                off.write_text(text+"\n"+bad_key+" = true\n")
+                invoke(args.binary, "roundtrip-model-dev", off, restored, reject=True)
+                if args.embedded:
+                    invoke(args.embedded, off, tmp / "cluster.cfg", reject=True)
         if azimuth:
             # Every 1.16/17 model embeds exactly by tying the m weights
             # within each J of each response row. J=1 has identical width.
@@ -112,6 +150,7 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
                 expanded.extend(row[:width])
                 for j in range(jmax):
                     expanded.extend(row[width+j*3:width+(j+1)*3]*(j+1))
+                expanded.extend([0.]*(row_width-azimuth_width))
             write_block(aggregate, text.replace("version = "+version, "version = "+previous), collapsed)
             write_block(tied, text, expanded)
             assert ("version = "+version+"\n") in restored.read_text()
@@ -172,6 +211,9 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
             invoke(args.binary, "roundtrip-model-dev", model, restored, reject=True)
         model.write_text(text)
     if name == "effect":
+        for flag in ("--directional-gate-cross", "--directional-gate-joint"):
+            invoke(args.binary, "init-sh", restored, *cmd, flag, reject=True)
+            invoke(args.binary, "init-sh", restored, *cmd, flag+"=bad", "--directional-gate-l-max=2", reject=True)
         for invalid in ("--directional-gate-azimuth", "--directional-gate-azimuth=bad"):
             invoke(args.binary, "init-sh", restored, *cmd, invalid, reject=True)
         invoke(args.binary, "init-sh", restored, *cmd, "--directional-gate-azimuth",
@@ -197,6 +239,7 @@ parser.add_argument("binary", type=Path)
 parser.add_argument("seed", type=Path, help="compiled two_cutoff_seed_model.cpp")
 parser.add_argument("predict", type=Path, help="compiled two_cutoff_predict.cpp")
 parser.add_argument("--embedded", type=Path, help="optional embedded_efs.cpp domain check")
+parser.add_argument("--probe", type=Path, help="optional directional_prediction.cpp AD comparison")
 args = parser.parse_args()
 adaptive = ["--superlinear-mode=radial-coefficient-gate"]
 with TemporaryDirectory() as temp:
@@ -237,3 +280,17 @@ with TemporaryDirectory() as temp:
           "--inner-readout"], 2, azimuth=True)
     check(tmp, "azimuth-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
           "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, azimuth=True)
+
+    for suffix in ("cross", "joint"):
+        mode = {suffix: True}
+        check(tmp, suffix+"-j1", [], 2, jmax=1, **mode)
+        check(tmp, suffix+"-linear", [], 2, 4, **mode)
+        check(tmp, suffix+"-tanh", ["--effect-gate-projection=tanh-gate",
+              "--readout-mode=species"], 2, 4, jmax=3, **mode)
+        check(tmp, suffix+"-full", adaptive+["--two-layer-gate-decoupled-scaling"], 6, **mode)
+        check(tmp, suffix+"-shared-o", adaptive+["--adaptive-radial-projection=shared-o",
+              "--adaptive-radial-activation=tanh", "--adaptive-radial-amplitude-mode=species"], 3, 3, **mode)
+        check(tmp, suffix+"-rank-one", adaptive+["--adaptive-radial-projection=shared-n",
+              "--inner-readout"], 2, **mode)
+        check(tmp, suffix+"-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
+              "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, **mode)

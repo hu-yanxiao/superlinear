@@ -37,6 +37,8 @@ const Rule rules[] = {
     {"model.radial.warp_sharing", "scaling-map", "L=L|K=K|LK=LK|pair=pair|angular=L|channel=K|channel-angular=LK"},
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
     {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
+    {"model.coordination.directional_cross", "directional-gate-cross", "bool"},
+    {"model.coordination.directional_joint", "directional-gate-joint", "bool"},
     {"model.coordination.directional_azimuth", "directional-gate-azimuth", "bool"},
     {"model.coordination.directional_transverse", "directional-gate-transverse", "bool"},
     {"model.coordination.directional_l_max", "directional-gate-l-max", "int"},
@@ -603,6 +605,8 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
             if (!opts.count("two-layer-gate-factor-pruning")) Put(opts, "two-layer-gate-factor-pruning", "q-total");
         }
         if (!coordination_enabled) {
+            for (const char* key : {"directional-gate-cross", "directional-gate-joint"})
+                if (opts.count(key) && opts.at(key) == "false") opts.erase(key);
             if (opts.count("directional-gate-azimuth") && opts.at("directional-gate-azimuth") == "false")
                 opts.erase("directional-gate-azimuth");
             if (opts.count("directional-gate-transverse") && opts.at("directional-gate-transverse") == "false")
@@ -632,6 +636,9 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         if (opts.count("directional-gate-azimuth") && opts.at("directional-gate-azimuth") == "true" &&
             (directional < 1 || directional > 4))
             Fail("directional_azimuth requires directional_l_max in 1..4");
+        for (const char* key : {"directional-gate-cross", "directional-gate-joint"})
+            if (opts.count(key) && opts.at(key) == "true" && (directional < 1 || directional > 4))
+                Fail(std::string(key) + " requires directional_l_max in 1..4");
         if (directional < 0 || directional > l || (directional && !effect_mix_basis))
             Fail("directional_l_max must be 0 or in [1,l_max] with mix-basis");
         if (effect_mix_basis && l > 4) Fail("Mix-basis runtime requires L=0..4");
@@ -787,6 +794,8 @@ const char* Help() {
            "    --coord-channels R --interaction-channels O --neighbor-cutoff ANGSTROM\n"
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
+           "    --directional-gate-cross true|false (equal |m| across degrees)\n"
+           "    --directional-gate-joint true|false (cross plus axial pairs)\n"
            "    --directional-gate-azimuth true|false (resolve |m| for J=1..4)\n"
            "    --directional-gate-transverse true|false (requires positive J if enabled)\n"
            "    --directional-gate-l-max J (default 0; positive requires mix-basis)\n"
