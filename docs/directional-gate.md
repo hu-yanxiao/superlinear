@@ -27,6 +27,12 @@ carry both `species_coeffs` and `moment_coeffs`. The directional reader
 checks the pair and accepts scaling metadata immediately before or after
 the complete readout.
 
+Set `model.coordination.directional_transverse: true` next to a positive
+`directional_l_max` for a two-endpoint response. For `init-sh`, pass
+`--directional-gate-transverse` with `--directional-gate-l-max=2` for
+orders 1 and 2. The default is false. A saved model determines its own
+response layout, including during continuation.
+
 ## Definition
 
 For a directed edge with displacement x_j − x_i (including its image shift),
@@ -54,12 +60,39 @@ mixing, tensor messages, invariant products and readouts keep their existing
 meaning. No new elements, radial scales, angular reference values, or
 three-neighbor lists are introduced.
 
+The optional transverse response uses the same raw inner moments. For each
+J and g let `u = z[i,g,J,:]`, `v = z[j,g,J,:]` in the **same global frame**,
+`y = Y_J(rhat_ij)` and `c = 4π/(2J+1)`. The addition theorem gives
+`c yᵀy = 1`, so `I − c yyᵀ` projects out the bond harmonic. For J = 1 this
+is the ordinary transverse vector projection. Higher orders use the full
+orthogonal complement in their own angular space.
+
+```
+T[ij,J,g] = c uᵀv − c² (uᵀy)(vᵀy)
+h_edge[p] = h_source[p] + sum_{J,g} (B_D[p,J,g] D[ji,J,g] + B_T[p,J,g] T[ij,J,g])
+```
+
+The direct pair contributes only along y at each endpoint, including the
+parity factor at the opposite end. The projector removes these contributions
+without another self subtraction. T is symmetric on reversing the edge.
+D still queries the source along the reverse direction. For a unit seed on T,
+the gradients of u, v and y are `c(v − c y(vᵀy))`, `c(u − c y(uᵀy))` and
+`−c²(u(vᵀy) + v(uᵀy))`. Both endpoint gradients accumulate even when
+periodic images map to one atom.
+
 | Format | Model | B dimensions, last axis contiguous |
 | --- | --- | --- |
 | 1.14.0 | Effect | (l_max+1, K, J_max, Rg) |
 | 1.15.0 | Adaptive full | (l_max+1, O, N, J_max, Rg) |
 | 1.15.0 | Adaptive shared-o | (l_max+1, N, J_max, Rg) |
 | 1.15.0 | Adaptive shared-n | (l_max+1, O, T, J_max, Rg) |
+
+For 1.16.0 (Effect) and 1.17.0 (Adaptive), replace J_max in the corresponding
+row above by 2 × J_max. Each response row contains all D entries followed
+by all T entries in the same (J,g) order. The file adds no extra keys.
+To preserve a trained axial model, pad **each row** with J_max × Rg zeros
+and update the version and count. With K = Rg = 8 and L = J_max = 4,
+Effect has 40 response rows of length 64 and 2,560 directional weights.
 
 The three required fields `directional_gate_l_max`,
 `directional_gate_weight_count` and `directional_gate_weights` follow
@@ -102,3 +135,6 @@ python3 native_tests/directional_gate_check.py bin/mlp-sus2 bin/two_cutoff_seed_
 The script checks opt-in behavior, zero-weight equivalence, the dimer limit,
 nonzero sensitivity, malformed metadata, round trips, mixed derivatives and
 individual B gradients for both families and all Adaptive projection layouts.
+Append `--embedded /path/to/embedded-efs` to compare the transverse cases
+with the standalone CPU solver using one and two domains, including periodic
+self images. The build command is in `interfaces/lammps/tests/embedded_efs.cpp`.

@@ -136,7 +136,7 @@ def test_default_blas_dispatch_and_bounded_fallbacks(model, monkeypatch):
 
 
 @pytest.fixture(params=["linear-lk", "tanh-k", "full", "shared-o", "shared-n"])
-def directional_pair(request, tmp_path):
+def directional_pair(request, tmp_path, transverse):
     """Populate a small nonzero directional block on the tracked mixed graphs."""
     projection = request.param
     adaptive = projection in ("full", "shared-o", "shared-n")
@@ -189,7 +189,9 @@ def directional_pair(request, tmp_path):
     base = tmp_path / "base.sus2"
     base.write_text("\n".join(lines) + "\n")
     lines[1] = "version = " + ("1.15.0" if adaptive else "1.14.0")
-    count = rows * J * G
+    if transverse:
+        lines[1] = "version = " + ("1.17.0" if adaptive else "1.16.0")
+    count = rows * J * G * (2 if transverse else 1)
     after("two_layer_gate_radial_mixing_coeffs", [
         f"directional_gate_l_max = {J}",
         f"directional_gate_weight_count = {count}",
@@ -201,7 +203,8 @@ def directional_pair(request, tmp_path):
 
 
 @pytest.mark.parametrize("asymmetric", [False, True])
-def test_directional_mix(directional_pair, asymmetric):
+@pytest.mark.parametrize("transverse", [False, True])
+def test_directional_mix(directional_pair, asymmetric, transverse):
     base, model, J = directional_pair
     if asymmetric:
         for path in (model, base):
@@ -210,6 +213,7 @@ def test_directional_mix(directional_pair, asymmetric):
 
     calc = calculator(model, "auto")
     assert calc.metadata["directional_gate_l_max"] == J
+    assert calc.metadata["directional_gate_transverse"] is transverse
     assert calc.metadata["backend"] == "superlinear-embedded-in-process"
     old = calculator(base, "native" if asymmetric else "embedded")
     dimer = Atoms("HO", positions=[[1, 2, 1], [2, 1, 3.1]], cell=30 * np.eye(3), pbc=True)

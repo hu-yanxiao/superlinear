@@ -176,6 +176,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  if(gate_type_.empty()){gate_type_.resize(m.species_count*m.radial_funcs);for(int t=0;t<m.species_count;++t)for(int mu=0;mu<m.radial_funcs;++mu)gate_type_[t*m.radial_funcs+mu]=at(m.radial_coeffs,mu*(m.radial_size+m.species_count)+m.radial_size+t);}
  mix_tanh_=mix_ && m.has("effect_gate_projection");
  dir_lmax_=m.integer("directional_gate_l_max");
+ dir_transverse_=m.directional_transverse();
  pure_=mix_ || m.text("outer_radial_mode")=="pure-matrix";mixing_=m.text("two_layer_gate_radial_mixing","none")=="full";
  adaptive_mode_=adaptive_mix || m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
  const auto effect_option=[](const char* name){
@@ -224,7 +225,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
    dir_weights_=m.numbers("directional_gate_weights");
    dir_self_.resize(mix_->rows(true,1));
    dir_self_dr_.resize(dir_self_.size());
-   dir_features_.resize(dir_lmax_*gate_rank_);
+   dir_features_.resize(dir_lmax_*gate_rank_*(dir_transverse_?2:1));
    dir_signal_.resize(adaptive_mix?adaptive_->projection_width():m.radial_funcs);
    dir_seed_.resize(dir_signal_.size());
  }
@@ -418,6 +419,16 @@ void Kernel::directional_forward(const Edge&e,double r,const double* y,bool deri
    for(int m=0;m<n;++m)dot+=z[off+m]*y[J*J+m];
    const int f=(J-1)*gate_rank_+g;
    dir_features_[f]=scale*dot-dir_self_[f];
+   if(dir_transverse_){
+    const double* zi=dir_z_.data()+std::size_t(e.i)*dir_width_+off;
+    const double c=4.*std::acos(-1.)/n;
+    double local=0,pair=0;
+    for(int m=0;m<n;++m){
+     local+=zi[m]*y[J*J+m];
+     pair+=zi[m]*z[off+m];
+    }
+    dir_features_[dir_lmax_*gate_rank_+f]=c*pair-c*c*local*dot;
+   }
   }
  }
  const auto F=dir_features_.size();
@@ -449,6 +460,25 @@ void Kernel::directional_reverse(const Edge&e,double r,const double* y,const dou
    for(int m=0;m<n;++m){
     adj[off+m]+=seed*y[J*J+m];
     for(int q=0;q<3;++q)gradient[q]+=seed*z[off+m]*dy[3*(J*J+m)+q];
+   }
+   if(dir_transverse_){
+    // Both endpoints can be images of one atom. Accumulate each seed,
+    // including the local one, before the existing reverse halo exchange.
+    const double* zi=dir_z_.data()+std::size_t(e.i)*dir_width_+off;
+    double* local_adj=dir_z_adj_.data()+std::size_t(e.i)*dir_width_+off;
+    const double c=4.*std::acos(-1.)/n;
+    const double t=c*dir_features_[dir_lmax_*gate_rank_+f];
+    double local=0,remote=0;
+    for(int m=0;m<n;++m){
+     local+=zi[m]*y[J*J+m];
+     remote+=z[off+m]*y[J*J+m];
+    }
+    for(int m=0;m<n;++m){
+     local_adj[m]+=t*(z[off+m]-c*y[J*J+m]*remote);
+     adj[off+m]+=t*(zi[m]-c*y[J*J+m]*local);
+     const double angular=-t*c*(zi[m]*remote+z[off+m]*local);
+     for(int q=0;q<3;++q)gradient[q]+=angular*dy[3*(J*J+m)+q];
+    }
    }
   }
  }
@@ -489,9 +519,9 @@ void Kernel::mix_edges(){
   double* curves=cache?cache+4*H:nullptr;
   if(curves && !Gate)curves+=2*L*gate_rank_;
   if(!Gate && dir_lmax_){
-   // Save B*D and the reverse-pair slopes within the bounded edge budget.
-   // Reverse only needs these plus the cached harmonics and source block.
-   const auto ns=dir_signal_.size(),nf=dir_features_.size();
+   // Save B*[D,T] and only the axial reverse-pair slopes. Rebuild
+   // transverse derivatives from both endpoint blocks and harmonics.
+   const auto ns=dir_signal_.size(),nf=std::size_t(dir_lmax_)*gate_rank_;
    double* saved=cache?cache+mix_cache_stride_-ns-nf:nullptr;
    if(Reverse && saved){
     std::copy_n(saved,ns,dir_signal_.data());
@@ -726,7 +756,7 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  if(mix_cache_enabled_){
   const std::size_t L=model_.lmax+1;
   mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
-  mix_cache_stride_+=dir_signal_.size()+dir_features_.size();
+  mix_cache_stride_+=dir_signal_.size()+std::size_t(dir_lmax_)*gate_rank_;
   const auto count=std::min(e.size(),step_radial_budget_/sizeof(double)/mix_cache_stride_);
   try{
    const auto size=count*mix_cache_stride_;

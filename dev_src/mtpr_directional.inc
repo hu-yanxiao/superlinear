@@ -1,4 +1,4 @@
-// Exact native reference for the two directional mix-basis formats. Keep the
+// Exact native reference for the directional mix-basis formats. Keep the
 // existing model execution paths untouched. Only source moments and projected
 // responses survive across sites. The gate is replayed for its pullback, so
 // storage for the local differentiation program scales with one neighborhood.
@@ -140,7 +140,8 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         return id;
     };
     std::vector<int> moment(alpha_moments_count), raw, y(H), radial(L*G);
-    std::vector<int> signal(P), direction(J*G), hidden(K), joint(joint_readout_graph_.moments_count);
+    const int axial_width=J*G, response_width=axial_width*(DirectionalGateTransverse() ? 2 : 1);
+    std::vector<int> signal(P), direction(response_width), hidden(K), joint(joint_readout_graph_.moments_count);
     std::vector<std::array<int,3> > coords;
     auto accumulate = [&](int& sum,int a,int b,double scale) {
         sum=p.add(sum,p.product(a,b,scale));
@@ -296,10 +297,26 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             const double pole=RDM0Angular::PoleValue(l);
             const double norm=(l%2 ? -1.0 : 1.0)/(pole*pole);
             for (int g=0;g<G;++g) {
-                int response=0;
-                for (int h=l*l;h<(l+1)*(l+1);++h)
-                    accumulate(response,p.bind(source[g*H+h]),y[h],1);
-                direction[(l-1)*G+g]=p.add(p.scale(response,norm),p.scale(radial[l*G+g],-1));
+                int response=0, local_dot=0, pair_dot=0;
+                for (int h=l*l;h<(l+1)*(l+1);++h) {
+                    const int zj=p.bind(source[g*H+h]);
+                    accumulate(response,zj,y[h],1);
+                    if (DirectionalGateTransverse()) {
+                        const int zi=p.bind(state[size_t(i)*width+g*H+h]);
+                        accumulate(local_dot,zi,y[h],1);
+                        accumulate(pair_dot,zi,zj,1);
+                    }
+                }
+                const int f=(l-1)*G+g;
+                direction[f]=p.add(p.scale(response,norm),p.scale(radial[l*G+g],-1));
+                if (DirectionalGateTransverse()) {
+                    // Both raw moments use the common global frame. Project
+                    // off the bond once, with no parity or self subtraction.
+                    // Distinct bindings also sum both seeds for self images.
+                    const double c=1.0/(pole*pole);
+                    direction[axial_width+f]=p.add(p.scale(pair_dot,c),
+                                                  p.product(local_dot,response,-c*c));
+                }
             }
         }
         for (int row=0;row<P;++row) {
@@ -307,8 +324,8 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             // matrix and every Adaptive projected layout are ell-major.
             const int slot=adaptive ? row : (row%K)*L+row/K;
             int response=p.bind(source[G*H+slot]);
-            for (int u=0;u<J*G;++u)
-                accumulate(response,param(DirectionalGateWeightOffset()+row*J*G+u),direction[u],1);
+            for (int u=0;u<response_width;++u)
+                accumulate(response,param(DirectionalGateWeightOffset()+row*response_width+u),direction[u],1);
             signal[row]=response;
         }
         if (request.penalty) {

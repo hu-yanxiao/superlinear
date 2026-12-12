@@ -37,6 +37,7 @@ const Rule rules[] = {
     {"model.radial.warp_sharing", "scaling-map", "L=L|K=K|LK=LK|pair=pair|angular=L|channel=K|channel-angular=LK"},
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
     {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
+    {"model.coordination.directional_transverse", "directional-gate-transverse", "bool"},
     {"model.coordination.directional_l_max", "directional-gate-l-max", "int"},
     {"model.coordination.channels", "two-layer-gate-k-rank", "positive-int"},
     {"model.coordination.body_order", "two-layer-gate-body-order", "positive-int"},
@@ -601,6 +602,8 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
             if (!opts.count("two-layer-gate-factor-pruning")) Put(opts, "two-layer-gate-factor-pruning", "q-total");
         }
         if (!coordination_enabled) {
+            if (opts.count("directional-gate-transverse") && opts.at("directional-gate-transverse") == "false")
+                opts.erase("directional-gate-transverse");
             if (GetInt(opts, "directional-gate-l-max", 0) == 0) opts.erase("directional-gate-l-max");
             for (const Rule& r : rules)
                 if ((Starts(r.key, "model.coordination.") || Starts(r.key, "model.response.")) &&
@@ -621,6 +624,8 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         const bool effect_mix_basis = opts.count("effect-radial-layout")
             && opts.at("effect-radial-layout") == "mix-basis";
         const int directional = GetInt(opts, "directional-gate-l-max", 0);
+        if (opts.count("directional-gate-transverse") && opts.at("directional-gate-transverse") == "true" && !directional)
+            Fail("directional_transverse requires positive directional_l_max");
         if (directional < 0 || directional > l || (directional && !effect_mix_basis))
             Fail("directional_l_max must be 0 or in [1,l_max] with mix-basis");
         if (effect_mix_basis && l > 4) Fail("Mix-basis runtime requires L=0..4");
@@ -776,6 +781,7 @@ const char* Help() {
            "    --coord-channels R --interaction-channels O --neighbor-cutoff ANGSTROM\n"
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
+           "    --directional-gate-transverse true|false (requires positive J if enabled)\n"
            "    --directional-gate-l-max J (default 0; positive requires mix-basis)\n"
            "    --effect-gate-projection linear|tanh-gate (default linear; hidden width K)\n"
            "    --model.radial.layout legacy|mix-basis (coordination-effect or coordination-adaptive; default legacy)\n"

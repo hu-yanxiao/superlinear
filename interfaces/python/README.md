@@ -19,9 +19,12 @@ calculator can follow changes of box shape, positions and composition. Unsupport
 model layouts use the native C++ evaluator. Set `backend="native"` to request
 that evaluator explicitly.
 
-Directional Effect (1.14.0) and Adaptive (1.15.0) mix-basis files select
+Directional Effect (1.14.0, 1.16.0) and Adaptive (1.15.0, 1.17.0) mix-basis files select
 the directional kernel automatically. Check `calc.metadata["directional_gate_l_max"]`
-for the saved order. Both use the scalar CPU edge loop with analytic derivatives,
+for the saved order and `calc.metadata["directional_gate_transverse"]` for
+the additional two-endpoint response in versions 1.16.0 and 1.17.0.
+The total matrix size is `calc.metadata["directional_gate_weight_count"]`.
+Both families use the scalar CPU edge loop with analytic derivatives,
 including the source-moment, direction and reverse-pair contributions. The
 Effect batch BLAS path is disabled for these models. Directional files using
 `RBChebyshev_sss_asym` support both one and two cutoffs in direct and table

@@ -21,6 +21,10 @@ struct Model {
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;
+  bool directional_transverse() const {
+    const auto version=text("version");
+    return version=="1.16.0" || version=="1.17.0";
+  }
   std::string text(const std::string &key,const std::string &fallback="") const;
   int integer(const std::string &key,int fallback=0) const;
   double real(const std::string &key,double fallback=0) const;

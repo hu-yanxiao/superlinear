@@ -233,6 +233,8 @@ public:
         d["activation"]=model_->AdaptiveRadialActivation();
         d["amplitude_mode"]=model_->AdaptiveRadialAmplitudeMode();
         d["directional_gate_l_max"]=model_->DirectionalGateLMax();
+        d["directional_gate_transverse"]=model_->DirectionalGateTransverse();
+        d["directional_gate_weight_count"]=model_->DirectionalGateWeightCount();
         d["tensor_message_lmax"]=model_->TensorMessageLMax();
         d["outer_coupling"]=model_->OuterUsesSameChannelGraph() ? "diagonal" : "cross";
         d["coordination_enabled"]=model_->TwoLayerGateEnabled();

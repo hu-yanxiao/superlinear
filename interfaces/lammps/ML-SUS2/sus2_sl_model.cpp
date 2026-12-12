@@ -181,7 +181,11 @@ void Model::load(const std::string &path) {
   *this=Model(); std::ifstream in(path.c_str()); require(bool(in),"cannot open "+path);
   std::string line,radial_text,previous; bool radial=false,header=false; int depth=0;
   while (std::getline(in,line)) {
-    line=trim(line); if (line.empty() || line[0]=='#') continue;
+    line=trim(line);
+    if (line.empty() || line[0]=='#') {
+      if(directional_transverse()) previous.clear();
+      continue;
+    }
     if (!header) { require(line=="MTP","missing MTP header"); header=true; continue; }
     const size_t eq=line.find('=');
     if (eq==std::string::npos) {
@@ -271,7 +275,8 @@ void Model::load(const std::string &path) {
 void Model::validate() const {
   validate_index_capacity(*this);
   const auto ver=text("version");
-  const bool directional=ver=="1.14.0" || ver=="1.15.0";
+  const bool transverse=directional_transverse();
+  const bool directional=transverse || ver=="1.14.0" || ver=="1.15.0";
   const std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
   for(const auto &f:fields)
     if(f.first.compare(0,17,"directional_gate_")==0)
@@ -295,10 +300,10 @@ void Model::validate() const {
     if(f.first.compare(0,14,"joint_readout_")==0) require(joint_keys.count(f.first),"unknown joint metadata "+f.first);
     if(ver=="1.8.0") require(!adaptive_keys.count(f.first) && !tensor_keys.count(f.first) && !joint_keys.count(f.first),"version 1.8.0 is reserved for Legacy scalar models");
   }
-  if(ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0") {
+  if(ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0" || ver=="1.17.0") {
     for(const char *key:{"readout_mode","tensor_message_lmax","adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights"}) require(has(key),"missing required field "+std::string(key));
   }
-  if(ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0") for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required v1.7 field "+std::string(key));
+  if(ver=="1.7.0" || ver=="1.13.0" || ver=="1.15.0" || ver=="1.17.0") for(const char *key:{"adaptive_radial_shared_n_rank","adaptive_radial_activation","joint_readout_enabled"}) require(has(key),"missing required v1.7 field "+std::string(key));
   require(text("potential_tag")=="SUS2-SH","requires a SUS2-SH spherical harmonic model");
   require(lmax>=0 && lmax<=4 && kmax>0 && integer("L")==lmax && static_cast<long long>(kmax)*(lmax+1)==radial_funcs,"inconsistent L/K dimensions");
   require(integer("sh_body_order")>=2 && integer("sh_body_order")<=6 && text("sh_parity")=="even","unsupported body order or parity");
@@ -324,8 +329,8 @@ void Model::validate() const {
   const auto outer=text("outer_radial_mode","legacy-plus-mixer");
   const bool adaptive_mix=outer=="adaptive-mix-basis";
   const bool mix=adaptive_mix || outer=="effect-mix-basis";
-  require(adaptive_mix==(ver=="1.13.0" || ver=="1.15.0"),"adaptive-mix-basis requires version 1.13.0 or 1.15.0 and vice versa");
-  require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0"),"effect-mix-basis requires version 1.12.0 or 1.14.0 and vice versa");
+  require(adaptive_mix==(ver=="1.13.0" || ver=="1.15.0" || ver=="1.17.0"),"adaptive-mix-basis requires version 1.13.0, 1.15.0 or 1.17.0 and vice versa");
+  require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0" || ver=="1.16.0"),"effect-mix-basis requires version 1.12.0, 1.14.0 or 1.16.0 and vice versa");
   require(mix || outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
   require(!has("effect_gate_projection") || (!adaptive_mix && mix && text("effect_gate_projection")=="tanh-gate"),
           "unsupported Effect gate projection");
@@ -371,7 +376,7 @@ void Model::validate() const {
       const auto projection=text("adaptive_radial_projection","full");
       const int channels=adaptive_mix ? (projection=="shared-o"?1:O) : kmax;
       const int lanes=adaptive_mix ? (projection=="shared-n"?integer("adaptive_radial_shared_n_rank",1):radial_size) : 1;
-      const int n=index_product("directional gate weights",{lmax+1,channels,lanes,integer("directional_gate_l_max"),G});
+      const int n=index_product("directional gate weights",{lmax+1,channels,lanes,integer("directional_gate_l_max"),G,transverse?2:1});
       require(integer("directional_gate_weight_count")==n,"wrong directional_gate_weight_count");
       count("directional_gate_weights",n);
     }

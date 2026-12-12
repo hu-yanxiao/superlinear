@@ -84,8 +84,8 @@ does not imply updating unrelated training sources in an older server checkout.
 
 ## Directional coordination
 
-Rebuild the CPU pair style before loading a directional Effect (1.14.0) or
-Adaptive (1.15.0) mix-basis file. The model chooses the directional order
+Rebuild the CPU pair style before loading a directional Effect (1.14.0, 1.16.0) or
+Adaptive (1.15.0, 1.17.0) mix-basis file. The model chooses the directional order
 `J = directional_gate_l_max` in the range `1..sh_l_max` (up to 4). No additional
 pair-style setting is required. The Kokkos pair style rejects these versions.
 
@@ -95,6 +95,11 @@ using the source-to-center radial parameters. A long radial edge still queries
 all saved angular orders when the reverse contribution is outside the shorter
 angular cutoff. Direct evaluation and radial tables use the same contraction
 and differentiate the same respective radial functions.
+
+Versions 1.16.0 and 1.17.0 also correlate the two endpoint moments projected
+perpendicular to the bond harmonic. The kernel uses the existing halo width,
+adds adjoints to both atoms and differentiates the projection with respect to
+the bond direction. Only the axial term needs a reverse-pair radial slope.
 
 These versions also support `RBChebyshev_sss_asym` with either one or two
 cutoffs. For both `K` and `LK` scaling, the fixed asymmetry parameters span

@@ -33,7 +33,8 @@ def predict(path, cfg):
     return [row["energy"]] + sum(row["forces"]+row["plus_stress"], [])
 
 
-def check(tmp, name, options, projection_width, order=2):
+def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=None):
+    jmax = order if jmax is None else jmax
     base = tmp / f"{name}.sus2"
     model = tmp / f"{name}-seed.sus2"
     baseline = tmp / "old.sus2"
@@ -44,12 +45,18 @@ def check(tmp, name, options, projection_width, order=2):
            "--radial-basis-size=3", "--two-layer-gate", "--body-order=3",
            "--two-layer-gate-body-order=3", "--cutoff=4.4", "--angular-cutoff=2.1",
            "--scaling=0.5", *options]
-    invoke(args.binary, "init-sh", base, *cmd, f"--directional-gate-l-max={order}")
+    direction = [f"--directional-gate-l-max={jmax}"]
+    if transverse:
+        direction.append("--directional-gate-transverse")
+    invoke(args.binary, "init-sh", base, *cmd, *direction)
     invoke(args.binary, "init-sh", off, *cmd, "--directional-gate-l-max=0")
     invoke(args.binary, "init-sh", baseline, *cmd)
     assert off.read_bytes() == baseline.read_bytes()
     header = dict(row.split(" = ", 1) for row in base.read_text().splitlines() if " = " in row)
-    expected = (order+1)*projection_width*order*3
+    adaptive_mode = "--superlinear-mode=radial-coefficient-gate" in cmd
+    version = "1." + str(14 + int(adaptive_mode) + 2*int(transverse)) + ".0"
+    assert header["version"] == version
+    expected = (order+1)*projection_width*jmax*3*(2 if transverse else 1)
     assert int(header["directional_gate_weight_count"]) == expected
     assert series(header["directional_gate_weights"]) == [0.0]*expected
     invoke(args.seed, base, model)
@@ -63,7 +70,7 @@ def check(tmp, name, options, projection_width, order=2):
     off.write_text(re.sub(r"(?m)^directional_gate_weights = .*",
                           "directional_gate_weights = "+header["directional_gate_weights"], text))
     old = re.sub(r"(?m)^directional_gate_.*\n", "", text)
-    old = old.replace("version = 1.14.0", "version = 1.12.0").replace("version = 1.15.0", "version = 1.13.0")
+    old = old.replace("version = "+version, "version = "+("1.13.0" if adaptive_mode else "1.12.0"))
     baseline.write_text(old)
     ref = predict(baseline, tmp / "cluster.cfg")
     assert compare(predict(off, tmp / "cluster.cfg"), ref) < 1e-10
@@ -72,8 +79,46 @@ def check(tmp, name, options, projection_width, order=2):
     assert compare(active, predict(restored, tmp / "cluster.cfg")) < 1e-10
     diff = compare(active, ref)
     assert diff > 1e-11, (name, diff)
+    if transverse:
+        width = jmax*3
+        def write_block(path, content, coeffs):
+            content = re.sub(r"(?m)^directional_gate_weight_count = .*",
+                             f"directional_gate_weight_count = {len(coeffs)}", content)
+            path.write_text(re.sub(r"(?m)^directional_gate_weights = .*",
+                            "directional_gate_weights = {"+", ".join(map(str, coeffs))+"}", content))
+        axial = tmp / "axial.sus2"
+        single = "1.15.0" if adaptive_mode else "1.14.0"
+        write_block(axial, text.replace("version = "+version, "version = "+single),
+                    [v for k,v in enumerate(weights) if k//width % 2 == 0])
+        write_block(off, text, [v if k//width % 2 == 0 else 0. for k,v in enumerate(weights)])
+        axial_ref = predict(axial, tmp / "cluster.cfg")
+        assert compare(axial_ref, predict(off, tmp / "cluster.cfg")) < 1e-10
+        difference = compare(active, axial_ref)
+        assert difference > 1e-12, (name, difference)
+        print(name, "transverse change", difference)
+        for bad in [text.replace("version = "+version,"version = "+single),
+                    text + "\nversion = " + version + "\n",
+                    text + "\ndirectional_gate_transverse = true\n",
+                    text + "\ndirectional_gate_l_max = 1\n",
+                    text.replace("directional_gate_l_max =", "\ndirectional_gate_l_max ="),
+                    re.sub(r"(?m)^directional_gate_weight_count = .*\n", "", text),
+                    re.sub(r"directional_gate_weights = \{[^,]+,", "directional_gate_weights = {nan,", text),
+                    axial.read_text().replace("version = "+single, "version = "+version)]:
+            off.write_text(bad)
+            invoke(args.binary, "roundtrip-model-dev", off, restored, reject=True)
+            if args.embedded:
+                invoke(args.embedded, off, tmp / "cluster.cfg", reject=True)
+        if args.embedded:
+            for cfg in ("cluster.cfg", "periodic.cfg"):
+                reference = predict(model, tmp / cfg)
+                for domains in (1,2):
+                    out = invoke(args.embedded, model, tmp / cfg, str(domains))
+                    row = json.loads(out.split("NATIVE_EFS_JSON ")[1].splitlines()[0])
+                    value = [row["energy"]] + sum(row["forces"]+row["virial"], [])
+                    err = compare(reference, value)
+                    assert err < 1e-9, (name, cfg, domains, err)
     flags = ["--energy-weight=1", "--force-weight=0.5", "--stress-weight=0.4",
-             "--gate-x-l2=0" if "1.15.0" in text else "--gate-x-l2=0.5",
+             "--gate-x-l2=0" if adaptive_mode else "--gate-x-l2=0.5",
              "--displacement=2e-6", "--abs-tolerance=1e-7", "--rel-tolerance=1e-5"]
     report = invoke(args.binary, "check-loss-gradient-direction-dev", model, tmp / "cluster.cfg", *flags)
     start = int(re.search(r"directional_gate_begin=(\d+)", report)[1])
@@ -99,6 +144,8 @@ def check(tmp, name, options, projection_width, order=2):
             invoke(args.binary, "roundtrip-model-dev", model, restored, reject=True)
         model.write_text(text)
     if name == "effect":
+        for invalid in ["true", "bad"]:
+            invoke(args.binary, "init-sh", restored, *cmd, f"--directional-gate-transverse={invalid}", reject=True)
         for bad in [text.replace("1.14.0", "1.12.0"),
                     text.replace("directional_gate_l_max = 2", "directional_gate_l_max = 3"),
                     text.replace("directional_gate_l_max = 2", "directional_gate_l_max = 1.2"),
@@ -117,6 +164,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("seed", type=Path, help="compiled two_cutoff_seed_model.cpp")
 parser.add_argument("predict", type=Path, help="compiled two_cutoff_predict.cpp")
+parser.add_argument("--embedded", type=Path, help="optional embedded_efs.cpp domain check")
 args = parser.parse_args()
 adaptive = ["--superlinear-mode=radial-coefficient-gate"]
 with TemporaryDirectory() as temp:
@@ -127,6 +175,7 @@ with TemporaryDirectory() as temp:
     (tmp / "cluster.cfg").write_text(cfg)
     dimer = re.sub(r"(?m)^ [34] [01] .*\n", "", cfg.replace("       4\n", "       2\n"))
     (tmp / "dimer.cfg").write_text(dimer)
+    (tmp / "periodic.cfg").write_text(cfg.replace("9.0000000000", "3.9000000000"))
     check(tmp, "effect", [], 2)
     check(tmp, "effect-tanh", ["--effect-gate-projection=tanh-gate", "--readout-mode=species"], 2, 4)
     check(tmp, "full", adaptive+["--two-layer-gate-decoupled-scaling"], 6)
@@ -135,3 +184,13 @@ with TemporaryDirectory() as temp:
     check(tmp, "rank-one", adaptive+["--adaptive-radial-projection=shared-n", "--inner-readout"], 2)
     check(tmp, "shared-n", adaptive+["--adaptive-radial-projection=shared-n",
           "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4)
+    check(tmp, "transverse-linear", [], 2, transverse=True)
+    check(tmp, "transverse-tanh", ["--effect-gate-projection=tanh-gate", "--readout-mode=species"],
+          2, 4, transverse=True, jmax=3)
+    check(tmp, "transverse-full", adaptive+["--two-layer-gate-decoupled-scaling"], 6, transverse=True)
+    check(tmp, "transverse-shared-o", adaptive+["--adaptive-radial-projection=shared-o",
+          "--adaptive-radial-activation=tanh", "--adaptive-radial-amplitude-mode=species"], 3, transverse=True)
+    check(tmp, "transverse-rank-one", adaptive+["--adaptive-radial-projection=shared-n",
+          "--inner-readout"], 2, transverse=True)
+    check(tmp, "transverse-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
+          "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, transverse=True)

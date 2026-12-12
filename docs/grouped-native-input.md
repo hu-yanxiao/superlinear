@@ -55,6 +55,7 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 | `model.coordination.enabled` | 输入适配层开关 | 默认 true；false 选择无 gate 的静态径向模型，不是冻结已有 U |
 | `model.coordination.gate_projection` | `effect-gate-projection` | Effect 专用；`linear`（默认）或 `tanh-gate` |
 | `model.coordination.channels` | `two-layer-gate-k-rank` | R；默认 K |
+| `model.coordination.directional_transverse` | `directional-gate-transverse` | 默认 false。设为 true 需同时指定正的 directional_l_max，启用双端横向配位，Effect 写为 1.16.0，Adaptive 写为 1.17.0 |
 | `model.coordination.directional_l_max` | `directional-gate-l-max` | 新建时默认 0。Effect 和 Adaptive 的 mix-basis 可取 1 到 l_max，详见[方向配位](directional-gate.md) |
 | `model.coordination.body_order` | `two-layer-gate-body-order` | 配位环境多体阶数，2..6；默认相互作用多体阶数 |
 | `model.coordination.channel_coupling` | `two-layer-gate-factor-pruning` | `cross`→q-total（默认），`diagonal`→same-k |
