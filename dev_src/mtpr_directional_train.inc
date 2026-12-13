@@ -517,6 +517,15 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 douter[u]=sum;
             }
             radial(a,b,false,0,L,row[0],signal,seed.data(),nullptr,douter.data(),bank_for(i,e));
+            // Gate-X regularizes the primal x=a*s only. The reverse is
+            // ordered (bar_ds, bar_s). Adding to the first slot here would
+            // incorrectly differentiate the penalty with respect to geometry.
+            if (request.fused_gate_x) for (int r=0;r<P;++r) {
+                const int idx=additive[b*P+r];
+                const double dx=request.fused_gate_x->Accumulate(b,coeff[idx],signal[r].value);
+                grad[idx]+=dx*signal[r].value;
+                seed[r].dot+=dx*coeff[idx];
+            }
             for (int r=0;r<P;++r) ds[zwidth+slot[r]]+=seed[r];
             if (key && bilateral.count) std::copy_n(seed.data(),P,saved+(key>0 ? 0 : P));
             else if (key>0) std::copy_n(seed.data(),P,saved+P);
@@ -557,4 +566,68 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         gate_batch.reverse(grad+projection);
     }
     for (int i=0;i<atoms;++i) gate(i,true);
+}
+
+// Keep the midpoint grid, ordered pairs, physical scaling and separate
+// per-bank normalisations of AddRadialSmoothnessPenalty. Rows that share a
+// warp, basis index and cutoff need the same radial jet at each grid point.
+// The groups contain only row indices and weights, never stale basis values.
+void MLMTPR::AddDirectionalMatrixSmoothness(double coeff,int grid_size,
+                                          double& loss,Array1D* grad)
+{
+    const int K=sh_k_max_,L=sh_l_max_+1,R=p_RadialBasis->rb_size,C=species_count;
+    const int blocks=static_cast<int>(radial_eval_to_scaling_block_.size());
+    const bool separate=TwoLayerGateUsesDecoupledScaling();
+    struct Row { int index; double weight; };
+    std::vector<std::vector<Row>> groups((separate?2:1)*blocks);
+    for (int bank=0;bank<2;++bank) {
+        const int channels=bank?two_layer_gate_k_rank_:outer_k_rank_;
+        const int rows=(bank?EffectInnerMixCoeffCount():TwoLayerGateRadialMixingCoeffCount())/R;
+        if (rows<=0) ERROR("Distance-matrix smoothness requires nonempty W rows");
+        const double norm=coeff/(double(grid_size)*rows*C*C);
+        for (int ell=0;ell<L;++ell) for (int k=0;k<K;++k) {
+            const int b=mu_to_radial_eval_block_[k*L+ell];
+            auto& group=groups[b+(bank && separate?blocks:0)];
+            const double weight=norm*RadialCutoffForEval(b);
+            for (int g=0;g<channels;++g) {
+                const int row=bank?EffectInnerMixCoeffIndex(ell,g,k,0)
+                                  :TwoLayerGateRadialMixingCoeffIndex(ell,g,k,0);
+                group.push_back({row,weight});
+            }
+        }
+    }
+    for (int center=0;center<C;++center) for (int neighbor=0;neighbor<C;++neighbor) {
+        for (int block=0;block<static_cast<int>(groups.size());++block) {
+            const bool inner=block>=blocks;
+            const int b=inner?block-blocks:block;
+            const int warp=radial_eval_to_scaling_block_[b];
+            const int slope=inner?TwoLayerGateScalingSlopeOffset(warp,center,neighbor)
+                                 :ScalingSlopeOffset(warp,center,neighbor);
+            const int shift=inner?TwoLayerGateScalingShiftOffset(warp,center,neighbor)
+                                 :ScalingShiftOffset(warp,center,neighbor);
+            const double cutoff=RadialCutoffForEval(b);
+            const auto& rows=groups[block];
+            for (int q=0;q<grid_size;++q) {
+                const double r=cutoff*(q+.5)/grid_size;
+                p_RadialBasis->RB_CalcForCutoff(r,regression_coeffs[slope],regression_coeffs[shift],
+                                               radial_eval_to_basis_k_[b],cutoff,grad?2:1);
+                const double* d=p_RadialBasis->rb_ders.data();
+                for (const auto& row:rows) {
+                    const double* w=regression_coeffs.data()+row.index;
+                    double der=0.,ds=0.,dt=0.;
+                    for (int n=0;n<R;++n) {
+                        const double a=w[n]*scaling;
+                        der+=a*d[n];
+                        if (grad) { ds+=a*d[2*R+n]; dt+=a*d[4*R+n]; }
+                    }
+                    loss+=row.weight*der*der;
+                    if (!grad) continue;
+                    const double seed=2.*row.weight*der;
+                    for (int n=0;n<R;++n) (*grad)[row.index+n]+=seed*d[n]*scaling;
+                    (*grad)[slope]+=seed*ds;
+                    (*grad)[shift]+=seed*dt;
+                }
+            }
+        }
+    }
 }

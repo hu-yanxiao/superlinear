@@ -60,6 +60,17 @@ protected:
 	bool directional_gate_cross_ = false;
 	bool directional_gate_joint_ = false;
 	std::vector<double> directional_gate_weights_;
+	// Per-call loss only. Never store a request or its weights on the model.
+	struct DirectionalGateX {
+		const double* weight;
+		double loss = 0.;
+		explicit DirectionalGateX(const double* w) : weight(w) {}
+		double Accumulate(int type, double additive, double signal) {
+			const double x = additive * signal;
+			loss += weight[type] * x * x;
+			return 2. * weight[type] * x;
+		}
+	};
 	struct DirectionalRequest {
 		bool forces = false, stress = false, components = false, fixed_center = false;
 		Array1D* gradient = nullptr;
@@ -70,11 +81,15 @@ protected:
 		std::vector<double>* descriptors = nullptr;
 		double* penalty = nullptr;
 		const std::vector<double>* penalty_weights = nullptr;
+		DirectionalGateX* fused_gate_x = nullptr;
 	};
+	bool UseAnalyticDirectionalGradient() const;
+	void AddDirectionalMatrixSmoothness(double coeff, int grid_size, double& loss,
+	                                    Array1D* grad);
 	void AccumulateDirectionalCrossGrad(const Neighborhoods& neighbors,
 	                                    const DirectionalRequest& request);
 	void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
-	                            bool forces, bool stress);
+	                            bool forces, bool stress, DirectionalGateX* gate_x);
 	void EvaluateDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
 	                             const DirectionalRequest& request);
 	void MemAlloc();
@@ -903,6 +918,15 @@ public:
 	bool HasNonzeroTwoLayerGateWeights() const;
 	bool HasNonzeroTwoLayerGateEdgeL1Weights() const;
 	bool RequiresTwoLayerGateEvaluation() const;
+	// On success, predict (gradient == nullptr) or accumulate the weighted
+	// gradient, including the gate penalty in the same traversal. On false
+	// the caller must perform both operations through the original API.
+	bool TryDirectionalGateFit(Configuration& cfg, const Neighborhoods* neighborhoods,
+	                           bool derivatives, double coeff, double& gate_loss,
+	                           Array1D* gradient = nullptr,
+	                           const std::vector<double>* energy = nullptr,
+	                           const std::vector<Vector3>* forces = nullptr,
+	                           const Matrix3* stress = nullptr);
 		void AddTwoLayerGateX2Penalty(Configuration& cfg,
 		                              const Neighborhoods& neighborhoods,
 		                              double coeff,

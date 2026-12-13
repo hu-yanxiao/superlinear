@@ -329,6 +329,14 @@ struct ChannelTape {
 
 #include "mtpr_directional_train.inc"
 
+bool MLMTPR::UseAnalyticDirectionalGradient() const
+{
+    if (!DirectionalChannelsCross() || AdaptiveUsesMixBasis() || tensor_message_lmax_ ||
+        JointReadoutEnabled() || TwoLayerGateReadoutEnabled()) return false;
+    const char* mode=std::getenv("SUS2_SL_CROSS_TRAIN");
+    return !mode || !*mode || !std::strcmp(mode,"analytic");
+}
+
 void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
     const DirectionalRequest& request)
 {
@@ -358,13 +366,9 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             (force_weights && !force_weights->empty() && int(force_weights->size())!=atoms))
             ERROR("Invalid directional gate energy/force weights");
         gradient->resize(CoeffCount());
-        if (DirectionalChannelsCross() && !adaptive && !request.penalty &&
-            !tensor_message_lmax_ && !JointReadoutEnabled() && !TwoLayerGateReadoutEnabled()) {
-            const char* mode=std::getenv("SUS2_SL_CROSS_TRAIN");
-            if (!mode || !*mode || !std::strcmp(mode,"analytic")) {
-                AccumulateDirectionalCrossGrad(neighborhoods,request);
-                return;
-            }
+        if (!request.penalty && UseAnalyticDirectionalGradient()) {
+            AccumulateDirectionalCrossGrad(neighborhoods,request);
+            return;
         }
     } else if (components) {
         std::fill(energy_cmpnts,energy_cmpnts+cols,0.0);
@@ -379,7 +383,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         // Keep the tape available as a numerical oracle for prediction.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
         if (!reference || std::strcmp(reference,"1")!=0) {
-            PredictDirectionalGate(cfg,neighborhoods,forces,stress);
+            PredictDirectionalGate(cfg,neighborhoods,forces,stress,request.fused_gate_x);
             return;
         }
     }

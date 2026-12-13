@@ -156,10 +156,36 @@ The default `SUS2_SL_CROSS_TRAIN=analytic` applies to ordinary 1.24
 Effect energy, force and virial objectives. The independent local tape
 remains the oracle for `off`. On that tape, `dense` and `pair` enable the
 respective projections and matched bonds, and `both` selects the earlier
-combined path. Penalty derivatives, component matrices and extended
-readout or tensor-message requests use the tape. `SUS2_SL_DIRECTIONAL_REFERENCE=1`
+combined path. Standalone gate penalty derivatives, component matrices
+and extended readout or tensor-message requests use the tape.
+`SUS2_SL_DIRECTIONAL_REFERENCE=1`
 selects the tape for prediction. The order of floating-point addition may
 differ across these paths.
+
+#### Regularized training and line searches
+
+For the same 1.24 Effect objectives, a positive `--gate-x-l2` uses
+`TryDirectionalGateFit`. For each directed edge from sender species z
+and each output row r, let s be the complete gate signal (ordinary plus
+directional), a the additive gate coefficient and x = a s. The contribution
+is w x², with w = coefficient / (number of active sender species × number
+of rows × number of directed edges from z). Counts are per configuration.
+Periodic images and the two directions of a paired bond count separately.
+An empty neighborhood contributes zero.
+
+Line search trials accumulate this value while predicting. When computing
+the objective and gradient, including after a cached prediction, the
+gradient pass accumulates it once and adds 2 w x s to the adjoint of a
+and 2 w x a to the primal adjoint of s. There is no tangent seed from
+this regularizer. Coefficient normalization, E/F/virial targets and the
+file format are unchanged.
+
+Distance-matrix smoothness groups rows with identical scaling coordinates,
+basis index and radial cutoff. The two matrices can share a radial basis
+evaluation when their coordinates are tied. Ordered species pairs, separate
+row normalization, midpoint grid, physical coefficient scaling and both
+mixed derivatives are preserved. Group indices live for one objective
+evaluation. No radial values survive a parameter update.
 
 The following optional controls help reproduce and diagnose performance.
 
@@ -175,8 +201,12 @@ The following optional controls help reproduce and diagnose performance.
 - `SUS2_SL_STEP_RADIAL_CACHE_MB` can reduce the 64 MiB per-call radial
   budget. `SUS2_SL_STEP_RADIAL_CACHE=0` disables radial caching. The
   uncached tail recomputes its ordered values and derivatives.
+- `SUS2_SL_GATE_X_FUSION=0` restores the separate penalty traversal.
+  `SUS2_SL_SMOOTH_REUSE=0` restores row-by-row radial quadrature.
+  Both switches leave the corresponding penalty enabled.
 
-Build `two_cutoff_seed_model.cpp` and `directional_pair_training.cpp`
+Build `two_cutoff_seed_model.cpp`, `directional_pair_training.cpp` and
+`directional_regularized_fit.cpp`
 from `native_tests` against the same development objects as the main
 binary. To compare all valid ordered caps at each L from 1 through 4,
 including cache fallbacks, axis ties, periodic images and imperfect
@@ -184,7 +214,8 @@ neighbor lists, run
 
 ```sh
 python3 native_tests/directional_analytic_check.py bin/mlp-sus2 \
-    bin/two_cutoff_seed_model bin/directional_pair_training --all-limits --wide
+    bin/two_cutoff_seed_model bin/directional_pair_training --all-limits --wide \
+    --regularized-probe bin/directional_regularized_fit
 ```
 
 ### Existing level and subset selectors
@@ -494,8 +525,9 @@ Set `SUS2_SL_STEP_RADIAL_CACHE=0` to disable this cache or
 `SUS2_SL_STEP_RADIAL_CACHE_MB` to a smaller nonnegative integer budget.
 Set `SUS2_SL_DIRECTIONAL_REFERENCE=1` to compare native predictions to
 the training reference. The latter switch does not affect the embedded CPU
-solver. Descriptors, component matrices and penalty evaluation use the
-reference. Parameter derivatives for 1.24 use the selection described above.
+solver. Descriptors, component matrices and the standalone gate penalty
+use the reference. Joint evaluation of the 1.24 Effect loss and its
+parameter derivatives follows the selection described above.
 
 Build `native_tests/directional_prediction.cpp` against the native objects
 on POSIX and run `directional_prediction MODEL.sus2 DATA.cfg` to compare

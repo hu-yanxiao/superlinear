@@ -251,7 +251,7 @@ struct ChannelResponse : CoupledChannels<double> {
 } // namespace directional_gate
 
 void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
-                                   bool forces,bool stress)
+                                   bool forces,bool stress,DirectionalGateX* gate_x)
 {
     using namespace directional_gate;
     const bool derive=forces || stress;
@@ -608,6 +608,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                                         forward_self,polar);
             }
             for (int row=0;row<P;++row) signal[row]+=src[signal_begin+slot[row]];
+            // X is defined on directed edges, before the outer distance
+            // mixer. Its loss is not part of the physical energy or force.
+            if (gate_x) for (int row=0;row<P;++row)
+                gate_x->Accumulate(b,additive[b*P+row],signal[row]);
             if (double* bank=cached_bank(i,e)) {
                 raw=bank;
                 draw=raw+bank_width;

@@ -14353,6 +14353,16 @@ void MLMTPR::AddRadialSmoothnessPenalty(const double coeff,
 	if (!(cutoff > 0.0))
 		ERROR("Radial smoothness penalty requires a positive cutoff");
 	if (OuterUsesPureRadialMatrix()) {
+		if (DirectionalChannelsCross() && EffectUsesMixBasis()
+		    && static_cast<int>(mu_to_radial_eval_block_.size()) == sh_k_max_*(sh_l_max_+1)
+		    && !radial_eval_to_scaling_block_.empty()) {
+			const char* reuse = std::getenv("SUS2_SL_SMOOTH_REUSE");
+			if (!reuse || std::string(reuse) != "0") {
+				AddDirectionalMatrixSmoothness(coeff, grid_size, out_penalty_accumulator,
+				                               out_penalty_grad_accumulator);
+				return;
+			}
+		}
 		// Integrate each matrix's physical squared radial derivative. Average
 		// over its rows and ordered element pairs, keeping the weights
 		// independent of inner/outer width. Prefactors stay outside W.

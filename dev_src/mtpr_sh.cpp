@@ -6261,6 +6261,76 @@ void MLMTPR::AccumulateTwoLayerGateEdgeL1ForceChain(
 	}
 	}
 
+namespace {
+// The normalization counts directed neighbors grouped by sender species.
+// Paired edges, repeated images and periodic self images retain their weights.
+int CountGateSources(const Neighborhoods& neighborhoods, std::vector<size_t>& counts)
+{
+	int active = 0;
+	for (int i = 0; i < neighborhoods.size(); ++i) {
+		const auto& nb = neighborhoods[i];
+		for (int e = 0; e < nb.count; ++e) {
+			const int source = nb.types[e];
+			if (source >= static_cast<int>(counts.size()))
+				throw MlipException("Too few species count in the MTP potential!");
+			if (source >= 0 && counts[source]++ == 0) ++active;
+		}
+	}
+	return active;
+}
+
+std::vector<double> DirectionalGateWeights(const std::vector<size_t>& counts,
+                                         int active, int rows, double coeff)
+{
+	std::vector<double> weights(counts.size(), 0.);
+	for (size_t z = 0; z < counts.size(); ++z)
+		if (counts[z]) weights[z] = coeff / (double(active) * rows * counts[z]);
+	return weights;
+}
+} // namespace
+
+bool MLMTPR::TryDirectionalGateFit(Configuration& cfg, const Neighborhoods* neighborhoods,
+                                  bool derivatives, double coeff, double& gate_loss,
+                                  Array1D* gradient, const std::vector<double>* energy,
+                                  const std::vector<Vector3>* forces, const Matrix3* stress)
+{
+	if (!(coeff > 0.) || !std::isfinite(coeff) || !UseAnalyticDirectionalGradient())
+		return false;
+	const char* fusion = std::getenv("SUS2_SL_GATE_X_FUSION");
+	const char* reference = std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
+	if ((fusion && !std::strcmp(fusion, "0")) || (reference && !std::strcmp(reference, "1")))
+		return false;
+	if (gradient && (!energy || (derivatives && (!forces || !stress))))
+		ERROR("Missing directional training weights");
+	if (!neighborhoods) {
+		Neighborhoods local(cfg, CutOff());
+		return TryDirectionalGateFit(cfg, &local, derivatives, coeff, gate_loss,
+		                             gradient, energy, forces, stress);
+	}
+	std::vector<size_t> counts(species_count, 0);
+	const int active = CountGateSources(*neighborhoods, counts);
+	const auto weights = DirectionalGateWeights(counts, active, radial_func_count, coeff);
+	DirectionalGateX regularizer(weights.data());
+	DirectionalRequest request;
+	request.fused_gate_x = &regularizer;
+	if (gradient) {
+		request.gradient = gradient;
+		request.energy_weights = energy;
+		request.force_weights = derivatives ? forces : nullptr;
+		request.stress_weights = derivatives ? stress : nullptr;
+	} else {
+		request.forces = request.stress = derivatives;
+	}
+	EvaluateDirectionalGate(cfg, *neighborhoods, request);
+	// Follow the ordinary directional prediction API, once per prediction.
+	if (!gradient && HasZBL() && ZBLEvaluationEnabled()) {
+		if (derivatives) ZBL().AddTo(cfg);
+		else cfg.energy += ZBL().ComputeEnergy(cfg);
+	}
+	gate_loss += regularizer.loss;
+	return true;
+}
+
 void MLMTPR::AddTwoLayerGateX2Penalty(
 	Configuration& cfg,
 	const Neighborhoods& neighborhoods,
@@ -6278,28 +6348,13 @@ void MLMTPR::AddTwoLayerGateX2Penalty(
 		return;
 
 	std::vector<size_t> edge_count_by_type(species_count, 0);
-	for (int ind = 0; ind < neighborhoods.size(); ++ind) {
-		const Neighborhood& nbh = neighborhoods[ind];
-		for (int j = 0; j < nbh.count; ++j) {
-			const int type_outer = nbh.types[j];
-			if (type_outer >= species_count)
-				throw MlipException("Too few species count in the MTP potential!");
-			if (type_outer >= 0)
-				++edge_count_by_type[type_outer];
-		}
-	}
-	int active_type_count = 0;
-	for (size_t count : edge_count_by_type)
-		if (count > 0)
-			++active_type_count;
+	const int active_type_count = CountGateSources(neighborhoods, edge_count_by_type);
 	if (active_type_count == 0)
 		return;
 
 	if (DirectionalGateLMax()) {
-		std::vector<double> weights(species_count,0.0);
-		for (int z=0;z<species_count;++z)
-			if (edge_count_by_type[z])
-				weights[z]=coeff/(double(active_type_count)*radial_func_count*edge_count_by_type[z]);
+		const auto weights = DirectionalGateWeights(edge_count_by_type, active_type_count,
+		                                           radial_func_count, coeff);
 		DirectionalRequest request;
 		request.penalty=&out_penalty_accumulator;
 		request.penalty_weights=&weights;

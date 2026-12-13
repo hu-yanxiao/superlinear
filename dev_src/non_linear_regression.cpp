@@ -774,7 +774,12 @@ void NonLinearRegression::AddLoss(const Configuration & orig,
 
 	const bool need_std_terms = NeedStdTerms();
 	Configuration cfg = orig;
-	EvaluateTrainingConfiguration(orig, cfg, neighborhoods, false);
+	double gate_loss = 0.;
+	MLMTPR* gate_model = gate_x_l2_regularization != 0. ? dynamic_cast<MLMTPR*>(p_mlip) : nullptr;
+	const bool fused_gate = gate_model && gate_model->TryDirectionalGateFit(
+		cfg, neighborhoods, NeedPositionDerivativeTerms(orig), gate_x_l2_regularization, gate_loss);
+	if (!fused_gate)
+		EvaluateTrainingConfiguration(orig, cfg, neighborhoods, false);
 	if (evaluated_cfg_out != nullptr)
 		*evaluated_cfg_out = cfg;
 
@@ -875,7 +880,8 @@ void NonLinearRegression::AddLoss(const Configuration & orig,
 	if (wgt_energy!=0 && orig.has_energy())
 		loss_ += wgt_energy * (orig.energy-cfg.energy)*(orig.energy-cfg.energy) 
 				 * d / ((d + fn*avef)*cfg.size());
-	AddGateXRegularization(cfg, neighborhoods, nullptr);
+	if (fused_gate) loss_ += gate_loss;
+	else AddGateXRegularization(cfg, neighborhoods, nullptr);
 	
 }
 
@@ -1052,6 +1058,15 @@ void NonLinearRegression::AddLossGrad(const Configuration & orig,
 	p_mlip->AddPenaltyGrad(wgt_eqtn_constr, loss_, &loss_grad_);
 
 	// Now we compute gradients, this adds to loss_grad_
+	// Also applies when the line search has cached predictions. Only
+	// predictions are cached, so this objective still needs its own X loss.
+	if (gate_x_l2_regularization != 0.) {
+		auto* mtpr = dynamic_cast<MLMTPR*>(p_mlip);
+		if (mtpr && mtpr->TryDirectionalGateFit(
+				cfg, neighborhoods, NeedPositionDerivativeTerms(orig), gate_x_l2_regularization,
+				loss_, &loss_grad_, &dLdE_i_, &dLdF, &dLdS))
+			return;
+	}
 	if (NeedPositionDerivativeTerms(orig)) {
 		if (neighborhoods != nullptr)
 			p_mlip->AccumulateEFSCombinationGrad(cfg, dLdE_i_, dLdF, dLdS, loss_grad_, *neighborhoods);
