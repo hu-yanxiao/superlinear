@@ -2617,6 +2617,8 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"Supported SH radial basis types: RBChebyshev_sss, RBChebyshev_sss_asym, RBChebyshev_sss_rational, RBLaguerre_log1p, RBJacobi_sss\n"
 				"Options: --scaling-map=K|L|LK|pair (default=LK),\n"
 				"         --effect-gate-projection=linear|tanh-gate (coordination-effect only; default=linear),\n"
+				"         --directional-gate[=D|T|A|X|P] (Effect through X by default),\n"
+				"         --directional-terms=D,X (allocate topology for a subset, repeat when fitting),\n"
 				"         --directional-gate-cross (equal |m| across degrees),\n"
 				"         --directional-gate-joint (cross plus axial pairs),\n"
 				"         --directional-gate-azimuth (resolve |m| for J=1..4),\n"
@@ -2669,6 +2671,8 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 		}
 		if (mpi_rank == 0) {
 			WriteSphericalHarmonicModel(args[0], opts);
+			if (opts.count("directional-terms"))
+				std::cout << "init-sh stores dense directional coefficients. Repeat --directional-terms when training a subset." << std::endl;
 			std::cout << "SUS2-SH untrained model written to " << args[0] << std::endl;
 		}
 #ifdef MLIP_MPI

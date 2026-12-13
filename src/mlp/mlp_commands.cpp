@@ -44,6 +44,7 @@ bool HasSphericalHarmonicInitOptions(const map<string, string>& opts)
 		"body5-l-max",
 		"body6-l-max",
 		"sh-factor-pruning",
+		"directional-gate", "directional-terms",
 		"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 		"write-sh-scalar-info",
 		"cutoff",
@@ -746,6 +747,8 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
 			"    --stage-b-steps=<int>: BFGS steps for residual stage B. Default=0\n"
 			"    --stage-c-steps=<int>: BFGS steps for residual stage C. Default=0\n"
 			"    --shift: disable internal shift correction in trainer.\n"
+		"    --directional-gate[=X]   enable Effect through D,T,A,X (P is optional)\n"
+		"    --directional-terms=D,X  fit a specific subset of directional terms\n"
 		"    --skip-preinit: skip the 75 iterations done when parameters are not given\n"
 		"    --update-mindist: updating the mindist parameter with actual \n"
 		"                      minimal interatomic distance in the training set\n"

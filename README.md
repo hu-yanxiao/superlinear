@@ -47,6 +47,13 @@ mixed in the training file. See the [molecular CFG example](docs/boxless-cfg.md)
 
 ### Directional coordination
 
+For Effect fits, `--directional-gate` enables the cumulative D, T, A and X
+terms. Use `--directional-gate=P` to add P. To fit a particular subset use
+`--directional-terms=D,X`. The native BFGS and L-BFGS solvers optimize just
+the requested directional columns along with the ordinary model parameters.
+Repeat the subset on continuation. See [Effect training choices](docs/directional-gate.md)
+for grouped inputs and model compatibility.
+
 Effect and Adaptive mix-basis models accept
 `model.coordination.directional_l_max`. Set it between 1 and `model.l_max`
 to add a [bond-direction response](docs/directional-gate.md) to the source

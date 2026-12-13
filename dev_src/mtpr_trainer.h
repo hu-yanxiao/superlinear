@@ -127,6 +127,7 @@ public:
 	bool freeze_scal_coeffs = false;
 	bool freeze_radial_shifts = false;
 	std::string trainable_groups; // Complete adaptive-model coefficient allowlist.
+	std::string directional_terms; // Canonical Effect optimizer subset, empty keeps the native layout.
 	std::string optimizer_kind = "bfgs";
 	std::string bfgs_line_search = "wolfe";
 	std::string radial_parameterization = "physical";

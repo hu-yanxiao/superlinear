@@ -1,4 +1,5 @@
 #include "sh_model_init.h"
+#include "../src/mlp/directional_options.h"
 #include "../src/model_path.h"
 #include "../src/scaling_initialization.h"
 
@@ -1220,10 +1221,13 @@ void ReadJointReadoutSection(std::istream& in, JointReadoutTopology& g,
 }
 
 void WriteSphericalHarmonicModel(const std::string& filename,
-                                 const std::map<std::string, std::string>& opts)
+                                 const std::map<std::string, std::string>& input)
 {
 	sus2::ValidateModelOutputPath(filename);
+	auto opts = input;
 	const int lmax = IntOpt(opts, "l-max", 3);
+	const std::string direction_terms = sus2::directional::Selection(opts);
+	sus2::directional::PrepareNew(opts, direction_terms, lmax);
 	const int kmax = IntOpt(opts, "k-max", 3);
 	const int body_order = IntOpt(opts, "body-order", 5);
 	const auto scaling_initialization = ScalingInitialization::Resolve(opts);
@@ -1261,10 +1265,11 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		ERROR("--effect-radial-layout must be legacy or mix-basis.");
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
 	const int directional = StrictNonnegativeIntOpt(opts, "directional-gate-l-max", 0);
-	const bool direction_joint = BoolOpt(opts, "directional-gate-joint", false);
-	const bool direction_cross = BoolOpt(opts, "directional-gate-cross", false) || direction_joint;
-	const bool azimuth = BoolOpt(opts, "directional-gate-azimuth", false) || direction_cross;
-	const bool transverse = BoolOpt(opts, "directional-gate-transverse", false) || azimuth;
+	if (!direction_terms.empty()) sus2::directional::CheckWidth(direction_terms, directional);
+	const bool direction_joint = BoolOpt(opts, "directional-gate-joint", false) || direction_terms.find('P') != std::string::npos;
+	const bool direction_cross = BoolOpt(opts, "directional-gate-cross", false) || direction_joint || direction_terms.find('X') != std::string::npos;
+	const bool azimuth = BoolOpt(opts, "directional-gate-azimuth", false) || direction_cross || direction_terms.find('A') != std::string::npos;
+	const bool transverse = BoolOpt(opts, "directional-gate-transverse", false) || azimuth || direction_terms.find('T') != std::string::npos;
 	if (azimuth && (!directional || directional > 4))
 		ERROR("--directional-gate-azimuth requires 1 <= --directional-gate-l-max <= 4");
 	if (transverse && !directional)

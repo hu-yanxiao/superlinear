@@ -1,4 +1,5 @@
 #include "grouped_input.h"
+#include "directional_options.h"
 #include "../model_path.h"
 
 #include <algorithm>
@@ -37,6 +38,8 @@ const Rule rules[] = {
     {"model.radial.warp_sharing", "scaling-map", "L=L|K=K|LK=LK|pair=pair|angular=L|channel=K|channel-angular=LK"},
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
     {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
+    {"model.coordination.directional", "directional-gate", "text"},
+    {"training.directional_terms", "directional-terms", "text"},
     {"model.coordination.directional_cross", "directional-gate-cross", "bool"},
     {"model.coordination.directional_joint", "directional-gate-joint", "bool"},
     {"model.coordination.directional_azimuth", "directional-gate-azimuth", "bool"},
@@ -415,6 +418,15 @@ std::vector<std::string> NormalizeArguments(int argc, char* argv[]) {
         if (active && !end_options && Starts(token, "--")) {
             const std::size_t eq = token.find('='); std::string key = token.substr(2, eq == std::string::npos ? std::string::npos : eq-2);
             const auto alias = Aliases().find(key); if (alias != Aliases().end()) key = alias->second;
+            if (eq == std::string::npos && (key == "directional-terms" || key == "directional-gate")) {
+                const std::string next = i + 1 < argc ? argv[i+1] : "";
+                const bool level = next.size() == 1 && std::string("DTAXPdtaxp").find(next) != std::string::npos;
+                if (key == "directional-terms" || level) {
+                    if (next.empty() || Starts(next, "--")) Fail("--" + key + " requires a value");
+                    token += "=" + next;
+                    ++i;
+                }
+            }
             if (key == "config" || KnownKey(key) || key.find('.') != std::string::npos) {
                 if (eq == std::string::npos) {
                     if (i + 1 >= argc || Starts(argv[i+1], "--")) Fail("--" + key + " requires a value");
@@ -423,7 +435,8 @@ std::vector<std::string> NormalizeArguments(int argc, char* argv[]) {
             }
             const auto split = token.find('=');
             const std::string value = split == std::string::npos ? "true" : token.substr(split + 1);
-            if (grouped && seen.count(key) && !Equivalent(seen[key], value)) Fail("duplicate/conflicting CLI setting --" + key);
+            if ((grouped || key == "directional-gate" || key == "directional-terms") &&
+                seen.count(key) && !Equivalent(seen[key], value)) Fail("duplicate/conflicting CLI setting --" + key);
             seen[key] = value;
         }
         result.push_back(token);
@@ -558,6 +571,13 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
     for (const auto& alias : Values{{"max-dist", "cutoff"}, {"bfgs-conv-tol", "optimizer-conv-tol"}, {"bfgs-trace-file", "optimizer-trace-file"}})
         if (opts.count(alias.first) && opts.count(alias.second) && !Equivalent(opts[alias.first], opts[alias.second])) Fail("conflicting --" + alias.first + " and --" + alias.second);
     ValidateLegacyOptions(opts, static_profile, legacy_profile);
+    const std::string direction_terms = sus2::directional::Selection(opts);
+    if (!direction_terms.empty()) {
+        if (!legacy_profile || (!continuation && (!coordination_enabled || !legacy_kind)))
+            Fail("directional selection requires native-effect-v1");
+        if (!continuation)
+            sus2::directional::PrepareNew(opts, direction_terms, GetInt(opts, "l-max", 3));
+    }
     if (!continuation && opts.count("effect-gate-projection") && (!legacy_kind || !coordination_enabled))
         Fail("--effect-gate-projection requires coordination-effect with coordination enabled");
     if (!continuation && opts.count("effect-radial-layout")) {
@@ -631,6 +651,7 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
         const bool effect_mix_basis = opts.count("effect-radial-layout")
             && opts.at("effect-radial-layout") == "mix-basis";
         const int directional = GetInt(opts, "directional-gate-l-max", 0);
+        if (!direction_terms.empty()) sus2::directional::CheckWidth(direction_terms, directional);
         if (opts.count("directional-gate-transverse") && opts.at("directional-gate-transverse") == "true" && !directional)
             Fail("directional_transverse requires positive directional_l_max");
         if (opts.count("directional-gate-azimuth") && opts.at("directional-gate-azimuth") == "true" &&
@@ -794,6 +815,8 @@ const char* Help() {
            "    --coord-channels R --interaction-channels O --neighbor-cutoff ANGSTROM\n"
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
+           "    --directional-gate[=D|T|A|X|P] (Effect, cumulative, default when enabled DTAX)\n"
+           "    --directional-terms D,X (exact Effect optimizer selection, e.g. D and X only)\n"
            "    --directional-gate-cross true|false (equal |m| across degrees)\n"
            "    --directional-gate-joint true|false (cross plus axial pairs)\n"
            "    --directional-gate-azimuth true|false (resolve |m| for J=1..4)\n"

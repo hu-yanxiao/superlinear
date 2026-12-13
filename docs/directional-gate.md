@@ -1,5 +1,56 @@
 # Bond-direction dependence of the coordination gate
 
+## Effect training choices
+
+A fresh native Effect fit with `--directional-gate` uses D, T, A and X.
+Choose a cumulative level with `--directional-gate=D`, `=T`, `=A`, `=X`
+or `=P`. For example, `--directional-gate=P` enables all five terms.
+Select an exact subset instead with `--directional-terms=D,X`. Use only
+one selector. Both forms accept `--directional-gate-l-max=3` to set the
+inner order. The order defaults to min(4,L) when a selector is used.
+The selectors imply Effect mix-basis on a fresh topology. If omitted,
+the interaction rank defaults to K for these new inputs. All old commands
+and the existing per-block switches keep their previous meanings.
+
+For grouped input, use `model.coordination.directional: X` or the exact
+subset `training.directional_terms: DX`. A continuation from `data.model`
+uses `training.profile: native-effect-v1` with `training.directional_terms`.
+The saved layout must already cover the requested terms. Upgrade a copy
+in the Python trainer to add missing blocks to a complete model.
+
+| Level | Terms in the fit | Columns at Jmax=3, Rg=4 |
+|---|---|---:|
+| D | D | 12 |
+| T | D,T | 24 |
+| A | D,T,A | 36 |
+| X | D,T,A,X | 52 |
+| P | D,T,A,X,P | 76 |
+
+For a fixed degree J, T ties the weights of the J transverse pairs.
+A alone uses J−1 orthonormal Helmert contrasts with zero sum across m.
+T and A together use J independent physical coefficients. The pullback
+for T is a sum over m. For A it is multiplication by the transpose of
+the contrast matrix. Subsets restrict the direction-dependent part of
+the optimizer. All other active model coordinates continue to train.
+The native BFGS and L-BFGS solvers operate on the reduced vectors.
+
+`init-sh` always stores a dense physical topology. Repeat the selector
+when fitting a subset, including on a later continuation. Omission on
+continuation releases constraints. Every saved potential stores full
+physical weights with excluded columns at zero. A fit refuses to drop
+nonzero entries or violate a previously trained T or A constraint.
+No reduced-coordinate metadata is needed for inference.
+
+For a shared derivation, align both ranked moments to the same i→j axis.
+Keep their m=0 scalars and the two real components for each positive
+absolute m. Every term uses an equal-frequency inner product of the two
+ends. Append 1 on the i side of m=0 for the one-ended D row. The other
+m=0 rows give P. The positive-frequency diagonal gives T and A, and its
+off-diagonal entries give X. The definitions below specify normalization,
+ordered self-image removal, and the signs for odd degrees.
+
+## Existing topology fields
+
 The native Effect and Adaptive mix-basis models accept an optional angular
 projection of the source environment. The following fragment enables orders
 1 and 2 in an existing grouped model with `l_max >= 2`.

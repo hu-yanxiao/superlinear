@@ -1,0 +1,108 @@
+// Compile with c++ -std=c++11 native_tests/directional_subspace.cpp.
+// The basis, the adjoint identity, and the constrained coordinate map do
+// not require a trained potential or any MLIP numerical infrastructure.
+#include "../dev_src/directional_subspace.h"
+
+#include <cassert>
+#include <iostream>
+#include <numeric>
+#include <random>
+
+struct Layout {
+    int s, g, rows;
+    int TwoLayerGateKRank() const { return g; }
+    int DirectionalGateLMax() const { return s; }
+    bool EffectUsesMixBasis() const { return true; }
+    bool AdaptiveUsesMixBasis() const { return false; }
+    bool DirectionalGateTransverse() const { return true; }
+    bool DirectionalGateAzimuth() const { return true; }
+    bool DirectionalGateCross() const { return true; }
+    bool DirectionalGateJoint() const { return true; }
+    int DirectionalGateWeightOffset() const {return 7;}
+    int DirectionalGateWeightCount() const {
+        // Sum symmetric positive frequency blocks plus the axial block.
+        int n = s + s * (s + 1) / 2;
+        for (int d = 1; d <= s; ++d) n += d * (d + 1) / 2;
+        return n * g * rows;
+    }
+};
+
+static int test(Layout model, const std::string& terms) {
+    const int s = model.s;
+    const int dims[] = {s, s, s * (s - 1) / 2, (s - 1) * s * (s + 1) / 6, s * (s + 1) / 2};
+    int k = 0;
+    for (char c : terms) k += dims[std::string("DTAXP").find(c)];
+    if (!k) {
+        bool rejected = false;
+        try { sus2::directional::Subspace plan(model, terms); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+        return 0;
+    }
+    const sus2::directional::Subspace plan(model, terms);
+    assert(plan.Width() == k * model.g && plan.Active() == plan.Width() * model.rows);
+    const int start = model.DirectionalGateWeightOffset(), end = start + model.DirectionalGateWeightCount();
+    const int n = end + 5;
+    std::vector<int> indices(n), active(n, -1);
+    std::iota(indices.begin(), indices.end(), 0);
+    plan.Restrict(indices);
+    assert(indices.size() == std::size_t(n - plan.Removed()));
+    const int d = int(indices.size());
+    for (int i = 0; i < d; ++i) active[indices[i]] = i;
+    std::mt19937 random(100 * model.s + model.g);
+    std::normal_distribution<double> normal;
+    std::vector<double> z(d), dz(d), grad(n), scale(n), zero(n);
+    for (int i = 0; i < n; ++i) {
+        scale[i] = std::abs(normal(random)) + 1.;
+        grad[i] = normal(random);
+    }
+    for (int i = 0; i < d; ++i) {
+        z[i] = normal(random);
+        dz[i] = normal(random);
+    }
+    auto unpack = [&](const std::vector<double>& a, const std::vector<double>& ref) {
+        auto x = ref;
+        for (int i : indices) x[i] += a[active[i]] / scale[i];
+        plan.Unpack(a.data(), active, ref, scale, x.data());
+        plan.Validate(x);
+        return x;
+    };
+    const auto ref = unpack(z, zero);
+    const auto x = unpack(dz, ref);
+    std::vector<double> packed(d), dual(d);
+    for (int i : indices) {
+        packed[active[i]] = (x[i] - ref[i]) * scale[i];
+        dual[active[i]] = grad[i] / scale[i];
+    }
+    plan.Pack(x.data(), active, ref, scale, packed.data());
+    plan.Pullback(grad.data(), active, scale, dual.data());
+    double left = 0., right = 0., norm = 0.;
+    for (int i = 0; i < d; ++i) {
+        assert(std::abs(packed[i] - dz[i]) < 1.e-13);
+        left += dual[i] * dz[i];
+    }
+    for (int i = 0; i < n; ++i) {
+        const double product = (x[i] - ref[i]) * grad[i];
+        right += product;
+        norm += std::abs(product);
+    }
+    assert(std::abs(left - right) < 1.e-13 * std::max(1., norm));
+    auto shifted = x;
+    for (int i : indices) shifted[i] += .2 * normal(random);
+    plan.ProjectPerturbation(shifted.data());
+    plan.Validate(shifted);
+    return 1;
+}
+
+int main() {
+    int tested = 0;
+    for (int s = 1; s <= 4; ++s)
+        for (int g : {1, 3, 4, 8})
+            for (int mask = 1; mask < 32; ++mask) {
+                std::string terms;
+                for (int i = 0; i < 5; ++i)
+                    if (mask & (1 << i)) terms += "DTAXP"[i];
+                tested += test({s, g, 7}, terms);
+            }
+    std::cout << "active_subspaces=" << tested << " zero_width_rejected=" << 496 - tested << '\n';
+}

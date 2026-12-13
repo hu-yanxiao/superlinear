@@ -9,6 +9,7 @@
 #endif
 
 #include "mtpr_trainer.h"
+#include "directional_subspace.h"
 #include "optimizer_accepted_state.h"
 #include "optimizer_checkpoint.h"
 #include "diagonal_coordinate_scaling.h"
@@ -2677,6 +2678,9 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 				stage_active_coeff_indices.push_back(coeff_index);
 		active_coeff_indices.swap(stage_active_coeff_indices);
 	}
+	const sus2::directional::Subspace directional_fit(*p_mlmtpr, directional_terms);
+	directional_fit.Validate(p_mlmtpr->regression_coeffs);
+	directional_fit.Restrict(active_coeff_indices);
 	std::vector<int> full_to_active_index(n, -1);
 	for (int active_idx = 0; active_idx < static_cast<int>(active_coeff_indices.size()); ++active_idx)
 		full_to_active_index[active_coeff_indices[active_idx]] = active_idx;
@@ -3058,6 +3062,8 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			    && full_head_coordinate_by_full[full_idx] == 0)
 				active_coeffs[active_idx] = full_to_optimizer_value(full_idx);
 		}
+		directional_fit.Pack(x, full_to_active_index, coordinate_reference_by_full,
+		                     coordinate_scale_by_full, active_coeffs.data());
 		if (use_full_head_coordinates) {
 			std::vector<double> physical(full_head_full_indices.size(), 0.0);
 			std::vector<double> packed;
@@ -3239,6 +3245,8 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			    && full_head_coordinate_by_full[full_idx] == 0)
 				x[full_idx] = optimizer_to_full_value(full_idx, opt_x[active_idx]);
 		}
+		directional_fit.Unpack(opt_x, full_to_active_index, coordinate_reference_by_full,
+		                       coordinate_scale_by_full, x);
 		if (use_full_head_coordinates) {
 			std::vector<double> packed(full_head_active_indices.size(), 0.0);
 			std::vector<double> physical;
@@ -3337,6 +3345,8 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 				optimizer_gradient_cache[active_idx] =
 					physical_coordinate_gradient_value(full_idx);
 		}
+		directional_fit.Pullback(&loss_grad_[0], full_to_active_index, coordinate_scale_by_full,
+		                         optimizer_gradient_cache.data());
 		if (use_full_head_coordinates) {
 			std::vector<double> physical_gradient(
 				full_head_full_indices.size(), 0.0);
@@ -4574,6 +4584,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 						x[i] += distr(eng)*max_shift;
 					}
 				}
+				if (random_perturb_applied) directional_fit.ProjectPerturbation(x);
 			}
 			external_x_modified = random_perturb_applied;
 			external_x_needs_broadcast = random_perturb_applied;

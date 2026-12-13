@@ -55,6 +55,8 @@ CLI 也支持简写 `--L / --K / --R / --O`，含义与长名称相同。
 | `model.coordination.enabled` | 输入适配层开关 | 默认 true；false 选择无 gate 的静态径向模型，不是冻结已有 U |
 | `model.coordination.gate_projection` | `effect-gate-projection` | Effect 专用；`linear`（默认）或 `tanh-gate` |
 | `model.coordination.channels` | `two-layer-gate-k-rank` | R；默认 K |
+| `model.coordination.directional` | `directional-gate` | Effect 累计到指定级别 D、T、A、X、P。开启后默认到 X，包含 D、T、A、X。新建模型省略角阶时取 min(4,L) |
+| `training.directional_terms` | `directional-terms` | Effect 精确选择。`DX` 只训练 D 和 X 的方向修正。其余原有模型参数照常训练。与前一选项和旧展开开关互斥 |
 | `model.coordination.directional_cross` | `directional-gate-cross` | 默认 false。自动启用按磁量子数绝对值拆分的横向项，并加入不同角阶之间的同扇区耦合。1 ≤ directional_l_max ≤ min(4,l_max)。Effect 写为 1.20.0，Adaptive 写为 1.21.0 |
 | `model.coordination.directional_joint` | `directional-gate-joint` | 默认 false。自动启用 directional_cross，另加两端轴向投影的对称乘积。与 readout.joint 独立。Effect 写为 1.22.0，Adaptive 写为 1.23.0 |
 | `model.coordination.directional_azimuth` | `directional-gate-azimuth` | 默认 false。设为 true 需满足 1 ≤ directional_l_max ≤ min(4,l_max)。自动启用双端横向项，按磁量子数绝对值展开。Effect 写为 1.18.0，Adaptive 写为 1.19.0 |
