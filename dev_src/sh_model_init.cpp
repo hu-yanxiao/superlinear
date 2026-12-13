@@ -1266,7 +1266,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	const bool effect_mix_basis = effect_radial_layout == "mix-basis";
 	const int directional = StrictNonnegativeIntOpt(opts, "directional-gate-l-max", 0);
 	if (!direction_terms.empty()) sus2::directional::CheckWidth(direction_terms, directional);
-	const bool direction_joint = BoolOpt(opts, "directional-gate-joint", false) || direction_terms.find('P') != std::string::npos;
+	const bool direction_joint = sus2::directional::UsesLimits(direction_terms) || BoolOpt(opts, "directional-gate-joint", false) || direction_terms.find('P') != std::string::npos;
 	const bool direction_cross = BoolOpt(opts, "directional-gate-cross", false) || direction_joint || direction_terms.find('X') != std::string::npos;
 	const bool azimuth = BoolOpt(opts, "directional-gate-azimuth", false) || direction_cross || direction_terms.find('A') != std::string::npos;
 	const bool transverse = BoolOpt(opts, "directional-gate-transverse", false) || azimuth || direction_terms.find('T') != std::string::npos;
@@ -1649,6 +1649,8 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	    || two_layer_gate_mode != "mu-scalar-full" || two_layer_gate_site_mode != "neighbor"
 	    || multi_layer_gate || two_layer_residual || two_layer_gate_readout || two_layer_gate_edge_l1))
 		ERROR("tanh-gate requires ranked coordination-effect, full scalar neighbor gate without auxiliary heads.");
+	if (sus2::directional::UsesLimits(direction_terms) && std::ifstream(filename.c_str()).good())
+		ERROR("--directional-limits initialization requires a new output path. Resume an existing model with train");
 	std::ofstream ofs(filename.c_str());
 	if (!ofs.is_open())
 		ERROR("Cannot open output model for writing: " + filename);

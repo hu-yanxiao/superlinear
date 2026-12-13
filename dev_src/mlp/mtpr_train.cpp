@@ -521,7 +521,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"readout-mode",
 			"joint-readout",
 			"effect-gate-projection",
-			"directional-gate", "directional-terms",
+			"directional-gate", "directional-terms", "directional-limits",
 			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 			"adaptive-radial-projection",
 			"adaptive-radial-amplitude-mode",
@@ -2330,7 +2330,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	}
 	const bool loaded_complete_parameters = mtpr.HasCompleteParameters();
 	const sus2::directional::Subspace directional_fit(mtpr, directional_terms);
-	if (loaded_complete_parameters) directional_fit.Validate(mtpr.regression_coeffs);
+	if (loaded_complete_parameters || opts.count("directional-limits")) directional_fit.Validate(mtpr.regression_coeffs);
 	const bool adaptive_pytorch_profile = mtpr.OuterUsesAdaptiveRadialCoefficients();
 	if (opts.count("grouped-input")) {
 		const bool static_radial_model = mtpr.IsSHPotential() && mtpr.OuterKRank() > 0
@@ -3325,7 +3325,8 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
                          }
                          std::cout <<"num_of_parameters: " <<mtpr.ActiveCoeffCount(fine_tune, trainable_groups, freeze_radial_shifts) - directional_fit.Removed() <<std::endl;
                          if (!directional_terms.empty())
-                             std::cout << "directional_terms=" << directional_terms
+                             std::cout << (opts.count("directional-limits") ? "directional_limits=" + directional_terms
+                                                                           : "directional_terms=" + directional_terms)
                                        << " columns=" << directional_fit.Width()
                                        << " active_weights=" << directional_fit.Active()
                                        << " stored_weights=" << mtpr.DirectionalGateWeightCount() << std::endl;

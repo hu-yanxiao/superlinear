@@ -39,6 +39,7 @@ const Rule rules[] = {
     {"model.coordination.enabled", "@coordination-enabled", "bool"},
     {"model.coordination.gate_projection", "effect-gate-projection", "linear=linear|tanh-gate=tanh-gate"},
     {"model.coordination.directional", "directional-gate", "text"},
+    {"training.directional_limits", "directional-limits", "text"},
     {"training.directional_terms", "directional-terms", "text"},
     {"model.coordination.directional_cross", "directional-gate-cross", "bool"},
     {"model.coordination.directional_joint", "directional-gate-joint", "bool"},
@@ -418,10 +419,10 @@ std::vector<std::string> NormalizeArguments(int argc, char* argv[]) {
         if (active && !end_options && Starts(token, "--")) {
             const std::size_t eq = token.find('='); std::string key = token.substr(2, eq == std::string::npos ? std::string::npos : eq-2);
             const auto alias = Aliases().find(key); if (alias != Aliases().end()) key = alias->second;
-            if (eq == std::string::npos && (key == "directional-terms" || key == "directional-gate")) {
+            if (eq == std::string::npos && (key == "directional-terms" || key == "directional-gate" || key == "directional-limits")) {
                 const std::string next = i + 1 < argc ? argv[i+1] : "";
                 const bool level = next.size() == 1 && std::string("DTAXPdtaxp").find(next) != std::string::npos;
-                if (key == "directional-terms" || level) {
+                if (key != "directional-gate" || level) {
                     if (next.empty() || Starts(next, "--")) Fail("--" + key + " requires a value");
                     token += "=" + next;
                     ++i;
@@ -435,7 +436,7 @@ std::vector<std::string> NormalizeArguments(int argc, char* argv[]) {
             }
             const auto split = token.find('=');
             const std::string value = split == std::string::npos ? "true" : token.substr(split + 1);
-            if ((grouped || key == "directional-gate" || key == "directional-terms") &&
+            if ((grouped || key == "directional-gate" || key == "directional-terms" || key == "directional-limits") &&
                 seen.count(key) && !Equivalent(seen[key], value)) Fail("duplicate/conflicting CLI setting --" + key);
             seen[key] = value;
         }
@@ -750,9 +751,9 @@ bool Resolve(const std::string& command, std::vector<std::string>& args, Values&
             Fail("grouped training requires output.directory or all explicit output paths");
     } else {
         if (paths.count("@train") || paths.count("@model") || settings.count("data.valid")) Fail("init-sh does not consume training/validation/model inputs");
-        for (const auto& value : settings) if (Starts(value.first, "training.") || Starts(value.first, "loss.") || Starts(value.first, "regularization.") || Starts(value.first, "initialization."))
+        for (const auto& value : settings) if ((Starts(value.first, "training.") && value.first != "training.directional_limits") || Starts(value.first, "loss.") || Starts(value.first, "regularization.") || Starts(value.first, "initialization."))
             Fail("init-sh only writes topology; use train for " + value.first);
-        std::set<std::string> model_options = {"body-l-max", "max-dist", "elements"};
+        std::set<std::string> model_options = {"body-l-max", "max-dist", "elements", "directional-limits"};
         for (const Rule& r : rules) if (Starts(r.key, "model.")) model_options.insert(r.option);
         if (legacy_kind && coordination_enabled)
             for (const char* key : {"two-layer-gate", "two-layer-gate-mode", "two-layer-gate-site-mode", "two-layer-gate-radial-mode"})
@@ -816,6 +817,7 @@ const char* Help() {
            "    Compact aliases: --L L --K K --R R --O O (identical meanings in both families)\n"
            "    --model.kind coordination-effect (or effect): ranked environment effect, no adaptive response U\n"
            "    --directional-gate[=D|T|A|X|P] (Effect, cumulative, default when enabled DTAX)\n"
+           "    --directional-limits s|J,H,lambda (training.directional_limits, Effect joint)\n"
            "    --directional-terms D,X (exact Effect optimizer selection, e.g. D and X only)\n"
            "    --directional-gate-cross true|false (equal |m| across degrees)\n"
            "    --directional-gate-joint true|false (cross plus axial pairs)\n"

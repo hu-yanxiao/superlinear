@@ -10,6 +10,7 @@
 
 struct Layout {
     int s, g, rows;
+    static const int L = 5; // native L includes l=0
     int TwoLayerGateKRank() const { return g; }
     int DirectionalGateLMax() const { return s; }
     bool EffectUsesMixBasis() const { return true; }
@@ -31,7 +32,23 @@ static int test(Layout model, const std::string& terms) {
     const int s = model.s;
     const int dims[] = {s, s, s * (s - 1) / 2, (s - 1) * s * (s + 1) / 6, s * (s + 1) / 2};
     int k = 0;
-    for (char c : terms) k += dims[std::string("DTAXP").find(c)];
+    std::vector<int> expected;
+    if (sus2::directional::UsesLimits(terms)) {
+        const auto limits = sus2::directional::Limits::Parse(terms);
+        // Independent enumeration of ordered endpoints, except the constant.
+        for (int h = 1; h <= limits.h && h <= limits.lambda; ++h)
+            expected.push_back(h-1);
+        for (int j = 1; j <= s; ++j) for (int h = j; h <= s; ++h) {
+            if (!((j <= limits.j && h <= limits.h) || (h <= limits.j && j <= limits.h))) continue;
+            const int first = j == h ? s+j*(j-1)/2 : sus2_azimuth::first_cross(s,j,h);
+            for (int l = 0; l <= limits.lambda; ++l) {
+                if ((j+h+l)%2 || l < h-j || l > h+j) continue;
+                const int q = (l-h+j)/2;
+                expected.push_back(q ? first+q-1 : sus2_azimuth::first_polar(s,j,h));
+            }
+        }
+        k = int(expected.size());
+    } else for (char c : terms) k += dims[std::string("DTAXP").find(c)];
     if (!k) {
         bool rejected = false;
         try { sus2::directional::Subspace plan(model, terms); }
@@ -49,6 +66,14 @@ static int test(Layout model, const std::string& terms) {
     assert(indices.size() == std::size_t(n - plan.Removed()));
     const int d = int(indices.size());
     for (int i = 0; i < d; ++i) active[indices[i]] = i;
+    if (!expected.empty()) {
+        int q = start;
+        const int row = sus2_azimuth::blocks(s,true,true) * model.g;
+        for (int r = start; r < end; r += row) for (int slot : expected)
+            for (int g = 0; g < model.g; ++g)
+                assert(indices[q++] == r + slot*model.g + g);
+        assert(indices[q] == end);
+    }
     std::mt19937 random(100 * model.s + model.g);
     std::normal_distribution<double> normal;
     std::vector<double> z(d), dz(d), grad(n), scale(n), zero(n);
@@ -94,7 +119,53 @@ static int test(Layout model, const std::string& terms) {
     return 1;
 }
 
+static void limits() {
+    using namespace sus2::directional;
+    int count = 0;
+    for (int a = 0; a <= 4; ++a) for (int b = 1; b <= 4; ++b)
+        for (int l = 0; l <= 4; ++l) {
+            if (!a && !l) continue;
+            const Limits limits{a,b,l};
+            for (int g : {1,3,4,8})
+                count += test({limits.order(),g,5}, Selection({{"directional-limits",limits.text()}}));
+        }
+    assert(count == 384);
+    for (int j = 1; j <= 4; ++j) for (int h = j; h <= 4; ++h) {
+        CoupledBlock full(4,j,h,j+h);
+        for (int a = 0; a <= j; ++a) for (int b = 0; b <= j; ++b) {
+            double q = 0.;
+            for (int m = 0; m <= j; ++m)
+                q += (m ? 2. : 1.) * full.matrix[m][a] * full.matrix[m][b];
+            assert(std::abs(q - (a == b)) < 2.e-15);
+        }
+    }
+    // Check signs, one discarded frequency, and block-local relative
+    // validation even when a different pair is many orders larger.
+    const CoupledBlock pair(3,1,2,3);
+    assert(std::abs(pair.matrix[0][0]+std::sqrt(2./5)) < 1.e-15);
+    assert(std::abs(pair.matrix[1][0]+std::sqrt(3./10)) < 1.e-15);
+    assert(std::abs(pair.matrix[1][1]+std::sqrt(1./5)) < 1.e-15);
+    const Layout layout{3,1,1};
+    const Subspace plan(layout,"1,3,1");
+    const int first = layout.DirectionalGateWeightOffset();
+    std::vector<double> bank(first+layout.DirectionalGateWeightCount());
+    bank[first] = 1.e20;
+    auto rejected = [&]() {
+        try { plan.Validate(bank); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    bank[first+1] = 1.e-250; // omitted D_2
+    assert(rejected());
+    bank[first+1] = 0.;
+    for (int m = 0; m < 2; ++m) bank[first+pair.slot[m]] = 1.e-200 * pair.matrix[m][0];
+    assert(!rejected());
+    bank[first+pair.slot[1]] += 1.e-211;
+    assert(rejected());
+    std::cout << "coupled_subspaces=" << count << '\n';
+}
+
 int main() {
+    limits();
     int tested = 0;
     for (int s = 1; s <= 4; ++s)
         for (int g : {1, 3, 4, 8})

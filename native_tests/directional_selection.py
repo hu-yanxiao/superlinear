@@ -155,6 +155,111 @@ output:
     assert len(weights(root / "next/final.sus2")) == 312
     print("native_effect_levels=5 trained_subsets=", count, "reloads=4 grouped_yaml=ok")
 
+    # The coupled selector always deploys a joint physical bank. Only the
+    # optimizer dimension and its basis depend on the three limits.
+    def make_shape(l):
+        return [f"--l-max={l}" if x.startswith("--l-max") else x for x in shape]
+
+    for s, cols in enumerate((2, 7, 14, 26), 1):
+        joint = f"joint{s}.sus2"
+        cmd("init-sh", joint, *make_shape(s), "--directional-gate=P")
+        new = f"lim{s}.sus2"
+        cmd("init-sh", new, *make_shape(s), "--directional-limits", str(s))
+        assert (root / new).read_bytes() == (root / joint).read_bytes()
+        assert "version = 1.22.0" in (root / new).read_text()
+        result = cmd("train", new, "t.cfg", "--init-params=random", "--init-random-seed=2316",
+                     "--skip-preinit", "--max-iter=1", "--optimizer=lbfgs", f"--directional-limits={s}",
+                     f"--trained-pot-name=fit{s}.sus2")
+        assert f"directional_limits={s},{s},{s} columns={3*cols} active_weights={6*(s+1)*cols}" in result
+
+    for value in ("", "0", "0,0,0", "-1", "1.0", "true", "1,,2", "3,", ",3,3", "1,2",
+                  "1,2,3,4", "0,2,0", "2,0,2", "3,4,1", "2,1,4", "x", "9"*40):
+        cmd("init-sh", "bad.sus2", *shape, "--directional-limits="+value, reject=True)
+    for conflict in ("--directional-gate", "--directional-terms=D", "--directional-limits=2",
+                     "--directional-gate-transverse=false", "--directional-gate-azimuth",
+                     "--directional-gate-cross", "--directional-gate-joint",
+                     "--directional-gate-l-max=1", "--effect-radial-layout=legacy",
+                     "--superlinear-mode=radial-coefficient-gate"):
+        cmd("init-sh", "bad.sus2", *shape, "--directional-limits=3", conflict, reject=True)
+    cmd("init-sh", "bad.sus2", *shape, "--directional-limits", reject=True)
+    assert not (root / "bad.sus2").exists()
+    cmd("train", "X.sus2", "t.cfg", *fixed, "--directional-limits=3", reject=True)
+    cmd("train", "zero.sus2", "t.cfg", *fixed, "--directional-limits=2", reject=True)
+    cmd("train", "zero.sus2", "t.cfg", *fixed, "--directional-limits=2,3,4", reject=True)
+
+    for lim, cols in (("0,3,2", 2), ("3,3,0", 3), ("1,3,2", 6), ("3,1,2", 5), ("3", 14)):
+        target = f"lim-{lim}.sus2"
+        msg = cmd("train", "zero.sus2", "t.cfg", *fixed, "--optimizer=lbfgs",
+                  "--directional-limits="+lim, "--trained-pot-name="+target)
+        assert f"columns={3*cols} active_weights={24*cols} stored_weights=456" in msg
+        assert f"active_coordinates={other+24*cols}\n" in msg
+        w = weights(root / target)
+        assert len(w) == 456 and all(map(math.isfinite, w)) and any(w)
+        for a in range(8):
+            for g in range(3):
+                row = w[57*a+g:57*(a+1):3]
+                if lim == "0,3,2":
+                    assert not any(row[2:])
+                if lim == "3,3,0":
+                    # (0,0,0) stays in the base gate. The three positive
+                    # equal-rank (J,J,0) scalars survive, one per J and g.
+                    assert all(row[k] for k in (13, 16, 18))
+                    assert not any(row[:3]+row[9:13]+row[14:16]+row[17:18])
+                    for j, axial, transverse in [(1,13,row[3:4]), (2,16,row[4:6]), (3,18,row[6:9])]:
+                        for v in transverse:
+                            assert math.isclose(v, (-1)**j*row[axial], rel_tol=3e-15)
+        cmd("train", target, "t.cfg", "--max-iter=0", "--directional-limits="+lim,
+            "--trained-pot-name=identity.sus2")
+        assert w == weights(root / "identity.sus2")
+        msg = cmd("train", target, "t.cfg", *fixed, "--optimizer=bfgs", "--directional-limits="+lim,
+                  "--bfgs-coordinate-normalization=efs-gn", "--bfgs-coordinate-probes=2",
+                  "--trained-pot-name=normalized.sus2")
+        assert "optimizer coordinate physical roundtrip verified" in msg
+    before = (root / "lim-3.sus2").read_bytes()
+    cmd("init-sh", "lim-3.sus2", *shape, "--directional-limits=3", reject=True)
+    cmd("train", "lim-3.sus2", "t.cfg", *fixed, "--directional-limits=3,3,2", reject=True)
+    assert (root / "lim-3.sus2").read_bytes() == before
+    cmd("train", "lim-3,3,0.sus2", "t.cfg", *fixed, "--directional-limits=3", "--trained-pot-name=expanded.sus2")
+    cmd("train", "t.cfg", *shape, "--skip-preinit", "--max-iter=2", "--directional-limits=1,2,3",
+        "--optimizer=lbfgs", "--trained-pot-name=inline.sus2")
+    assert len(weights(root / "inline.sus2")) == 8*9*3
+
+    (root / "limits.yaml").write_text(config + """training:
+  directional_limits: "2,3,3"
+output:
+  model: grouped-limits.sus2
+""")
+    cmd("init-sh", "limits.yaml")
+    assert len(weights(root / "grouped-limits.sus2")) == 456
+    (root / "limits.yaml").write_text(config + """training:
+  directional_limits: "2,3,3"
+  iterations: 2
+data:
+  train: t.cfg
+output:
+  directory: fitlimits
+""")
+    cmd("train", "limits.yaml", "--check-config")
+    cmd("train", "limits.yaml", "--check-config", "--directional-terms=X", reject=True)
+    cmd("train", "limits.yaml", "--check-config", "--training.directional_limits=2,3,4", reject=True)
+    assert "directional_limits=2,3,3 columns=36" in cmd("train", "limits.yaml")
+    resume = """schema_version: 1
+training:
+  profile: native-effect-v1
+  directional_limits: "2,3,3"
+  iterations: 2
+data:
+  model: fitlimits/final.sus2
+  train: t.cfg
+output:
+  directory: resumelimits
+"""
+    (root / "limits.yaml").write_text(resume.replace("2,3,3", "2,3,2"))
+    cmd("train", "limits.yaml", reject=True)
+    (root / "limits.yaml").write_text(resume)
+    assert "directional_limits=2,3,3 columns=36" in cmd("train", "limits.yaml")
+    print("limits=2,7,14,26 asymmetric=ok continuation=ok grouped=ok")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

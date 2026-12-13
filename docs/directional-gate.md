@@ -2,6 +2,61 @@
 
 ## Effect training choices
 
+### Angular limits
+
+For an Effect fit, specify the two endpoint limits and the coupled
+angular limit with `--directional-limits=Jmax,Hmax,lambda_max`. A single
+integer `--directional-limits=3` gives `3,3,3`. In grouped input use
+`training.directional_limits: "2,3,4"` with `model.kind: coordination-effect`
+and `model.l_max: 4`. For example, a new L=4 topology and fit can use
+
+```sh
+bin/mlp-sus2 init-sh initial.sus2 --l-max=4 --directional-limits=2,3,4
+bin/mlp-sus2 train initial.sus2 train.cfg --directional-limits=2,3,4 --optimizer=lbfgs
+```
+
+The limits satisfy 0 ≤ Jmax ≤ min(4,L), 1 ≤ Hmax ≤ min(4,L) and
+0 ≤ lambda_max ≤ L. The physical bank extends through
+s = max(Jmax,Hmax). If supplied, `--directional-gate-l-max` must equal s.
+The coupling limit may exceed s. A selection without scalars is rejected.
+Use only one selector and omit the per-block expansion switches.
+
+The triple (J,H,λ) = (0,0,0) belongs to the original scalar gate and is
+always excluded from this extra response. Positive equal ranks coupled
+to zero remain valid. For example, `--directional-limits=3,3,0` gives
+exactly (1,1,0), (2,2,0) and (3,3,0) per radial channel.
+
+* The constant on the i endpoint admits the one-sided source response
+  for 1 ≤ H ≤ min(Hmax,lambda_max). This row is ordered.
+* For positive degrees, enumerate 1 ≤ J ≤ min(Jmax,Hmax) and J ≤ H ≤ s.
+  Each unordered pair occurs once. Keep λ = H−J, H−J+2, … up to
+  min(H+J,lambda_max), in lexicographic (J,H,λ) order after the one-sided
+  rows. The radial channel g varies fastest.
+* For equal limits s = 1, 2, 3, 4, the optimizer uses 2, 7, 14, 26
+  columns per channel. The dense file stores 3, 9, 19, 34 respectively.
+
+The one-sided map is the identity. For each positive pair, the physical
+m=0 slot is the axial product, and positive m slots are the resolved
+transverse products. The native trainer maps coupled coordinates B to
+these weights by b = M B, with the Condon–Shortley convention
+
+```text
+M[0,λ] = CG(J 0, H 0 | λ 0)
+M[m,λ] = (-1)^(H+m) CG(J m, H -m | λ 0)  for m > 0.
+```
+
+Mᵀ diag(1,2,…,2) M is the identity. Reading back coefficients uses
+Mᵀ diag(1,2,…,2), while gradients use Mᵀ alone. The saved format stays
+Effect joint 1.22.0 and stores no selector. Repeat the same limits on
+continuation (`training.profile: native-effect-v1` with `data.model`).
+Omitting them releases the constraint. The loader validates s and the
+coupled span before optimization. Omitted blocks must be exactly zero.
+Within a selected pair, the projection residual may only be roundoff
+relative to that pair in the same row and radial channel. To change s
+or convert an earlier layout, first prepare a separate joint model.
+
+### Existing level and subset selectors
+
 A fresh native Effect fit with `--directional-gate` uses D, T, A and X.
 Choose a cumulative level with `--directional-gate=D`, `=T`, `=A`, `=X`
 or `=P`. For example, `--directional-gate=P` enables all five terms.

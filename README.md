@@ -47,7 +47,12 @@ mixed in the training file. See the [molecular CFG example](docs/boxless-cfg.md)
 
 ### Directional coordination
 
-For Effect fits, `--directional-gate` enables the cumulative D, T, A and X
+For an Effect fit, `--directional-limits=3` sets both endpoint angular
+limits and their coupled limit to 3. Set them separately with
+`--directional-limits=2,3,4` at L=4. The trainer stores a joint 1.22.0
+potential. Repeat the limits on continuation.
+
+For existing commands, `--directional-gate` enables the cumulative D, T, A and X
 terms. Use `--directional-gate=P` to add P. To fit a particular subset use
 `--directional-terms=D,X`. The native BFGS and L-BFGS solvers optimize just
 the requested directional columns along with the ordinary model parameters.
