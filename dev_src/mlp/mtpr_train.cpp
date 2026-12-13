@@ -521,7 +521,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"readout-mode",
 			"joint-readout",
 			"effect-gate-projection",
-			"directional-gate", "directional-terms", "directional-limits",
+			"directional-gate", "directional-terms", "directional-limits", "directional-channels",
 			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 			"adaptive-radial-projection",
 			"adaptive-radial-amplitude-mode",
@@ -1788,7 +1788,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	//args[0] - potname
 	//args[1] - ts_name
 	const bool inline_sh_model = PrepareInlineSphericalHarmonicModel(args, opts);
-	const std::string directional_terms = sus2::directional::Selection(opts);
+	std::string directional_terms = sus2::directional::Selection(opts);
 	const std::string adaptive_radial_initialization =
 		opts["adaptive-radial-initialization"].empty()
 			? "legacy" : opts["adaptive-radial-initialization"];
@@ -2329,8 +2329,19 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		                  zbl_options.typewise_factor);
 	}
 	const bool loaded_complete_parameters = mtpr.HasCompleteParameters();
+	if (mtpr.DirectionalChannelsCross()) {
+		if ((opts.count("directional-channels") && opts.at("directional-channels") != "cross")
+		    || (!directional_terms.empty() && directional_terms != mtpr.DirectionalGateLimits())
+		    || opts.count("directional-gate-joint") || opts.count("directional-gate-cross")
+		    || opts.count("directional-gate-azimuth") || opts.count("directional-gate-transverse"))
+			ERROR("1.24.0 inherits the stored cross-channel layout and limits");
+		directional_terms = mtpr.DirectionalGateLimits();
+	} else if (opts.count("directional-channels") &&
+	           (opts.at("directional-channels") == "cross" || !sus2::directional::UsesLimits(directional_terms))) {
+		ERROR("--directional-channels requires compatible --directional-limits and model layout");
+	}
 	const sus2::directional::Subspace directional_fit(mtpr, directional_terms);
-	if (loaded_complete_parameters || opts.count("directional-limits")) directional_fit.Validate(mtpr.regression_coeffs);
+	if (loaded_complete_parameters || opts.count("directional-limits") || mtpr.DirectionalChannelsCross()) directional_fit.Validate(mtpr.regression_coeffs);
 	const bool adaptive_pytorch_profile = mtpr.OuterUsesAdaptiveRadialCoefficients();
 	if (opts.count("grouped-input")) {
 		const bool static_radial_model = mtpr.IsSHPotential() && mtpr.OuterKRank() > 0
@@ -3325,7 +3336,8 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
                          }
                          std::cout <<"num_of_parameters: " <<mtpr.ActiveCoeffCount(fine_tune, trainable_groups, freeze_radial_shifts) - directional_fit.Removed() <<std::endl;
                          if (!directional_terms.empty())
-                             std::cout << (opts.count("directional-limits") ? "directional_limits=" + directional_terms
+                             std::cout << (mtpr.DirectionalChannelsCross() ? "directional_channels=cross directional_limits=" + directional_terms
+                                       : opts.count("directional-limits") ? "directional_limits=" + directional_terms
                                                                            : "directional_terms=" + directional_terms)
                                        << " columns=" << directional_fit.Width()
                                        << " active_weights=" << directional_fit.Active()

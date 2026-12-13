@@ -5,6 +5,7 @@
  */
 
 #include "sus2_sl_azimuth.h"
+#include "directional_subspace.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1891,6 +1892,8 @@ int MLMTPR::DirectionalGateWeightCount() const
 {
 	if (!directional_gate_l_max_) return 0;
 	const int rows = AdaptiveUsesMixBasis() ? AdaptiveRadialProjectionRowCount() : radial_func_count;
+	if (DirectionalChannelsCross())
+		return CheckedIntProduct(rows, DirectionalChannelWidth(), "Cross-channel directional gate weights");
 	const int blocks = DirectionalGateAzimuth() ? sus2_azimuth::blocks(directional_gate_l_max_, DirectionalGateCross(), DirectionalGateJoint())
 		: directional_gate_l_max_*(DirectionalGateTransverse() ? 2 : 1);
 	return CheckedIntProduct(rows, size_t(blocks)*two_layer_gate_k_rank_,
@@ -4813,13 +4816,16 @@ void MLMTPR::Load(const string& filename)
 	const bool effect_v111 = model_file_version == "1.11.0";
 	directional_gate_l_max_ = 0;
 	directional_gate_weights_.clear();
-	directional_gate_joint_ = model_file_version == "1.22.0" || model_file_version == "1.23.0";
+	const bool channel_cross = model_file_version == "1.24.0";
+	directional_gate_limits_.clear();
+	directional_channel_width_ = 0;
+	directional_gate_joint_ = channel_cross || model_file_version == "1.22.0" || model_file_version == "1.23.0";
 	directional_gate_cross_ = directional_gate_joint_ || model_file_version == "1.20.0" || model_file_version == "1.21.0";
 	directional_gate_azimuth_ = directional_gate_cross_ || model_file_version == "1.18.0" || model_file_version == "1.19.0";
 	directional_gate_transverse_ = directional_gate_azimuth_ || model_file_version == "1.16.0" || model_file_version == "1.17.0";
 	const bool directional_version = directional_gate_transverse_ || model_file_version == "1.14.0" || model_file_version == "1.15.0";
 	const bool adaptive_mix_v113 = model_file_version == "1.21.0" || model_file_version == "1.23.0" || model_file_version == "1.19.0" || model_file_version == "1.13.0" || model_file_version == "1.15.0" || model_file_version == "1.17.0";
-	const bool effect_mix_v112 = model_file_version == "1.20.0" || model_file_version == "1.22.0" || model_file_version == "1.18.0" || model_file_version == "1.12.0" || model_file_version == "1.14.0" || model_file_version == "1.16.0";
+	const bool effect_mix_v112 = channel_cross || model_file_version == "1.20.0" || model_file_version == "1.22.0" || model_file_version == "1.18.0" || model_file_version == "1.12.0" || model_file_version == "1.14.0" || model_file_version == "1.16.0";
 	effect_tanh_gate_ = false;
 	effect_gate_hidden_values_cache_.clear();
 	bool effect_projection_seen = false;
@@ -4860,16 +4866,20 @@ void MLMTPR::Load(const string& filename)
 	int scaling_init_fields=0, scaling_element_fields=0;
 	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
 	int directional_fields = 0;
+	const char* directional_names[] = {"directional_gate_l_max", "directional_gate_limits",
+	                                   "directional_gate_weight_count", "directional_gate_weights"};
+	const int directional_expected = channel_cross ? 4 : 3;
 	int directional_species_fields = 0, directional_moment_fields = 0;
 	while (std::getline(ifs, metadata_line)) {
 		const auto directional_key = metadata_line.find("directional_gate_");
 		if (directional_key != std::string::npos &&
 		    (TrimCopy(metadata_line.substr(0,directional_key)).empty() ||
 		     metadata_line.find('}') < directional_key)) {
-			const char* names[] = {"directional_gate_l_max", "directional_gate_weight_count", "directional_gate_weights"};
-			if (!directional_version || directional_fields >= 3 ||
-			    TrimCopy(metadata_line.substr(0,metadata_line.find('='))) != names[directional_fields++])
+			const int pos = directional_fields + (!channel_cross && directional_fields > 0);
+			if (!directional_version || directional_fields >= directional_expected ||
+			    TrimCopy(metadata_line.substr(0,metadata_line.find('='))) != directional_names[pos])
 				ERROR("Unexpected, duplicate or misplaced directional_gate_ field");
+			++directional_fields;
 		}
 		const size_t equals = metadata_line.find('=');
 		if (equals == std::string::npos) continue;
@@ -4952,7 +4962,7 @@ void MLMTPR::Load(const string& filename)
 	if (model_file_version == "1.9.0" && grouped_block_fields!=1) ERROR("Version 1.9.0 requires outer_channel_block_size");
 	if (effect_v111 && (effect_projection_fields != 1 || effect_scalar_count_fields != 1))
 		ERROR("Version 1.11.0 requires explicit effect projection and gate scalar count");
-	if (directional_version && directional_fields != 3) ERROR("Missing directional gate metadata");
+	if (directional_version && directional_fields != directional_expected) ERROR("Missing directional gate metadata");
 	if ((effect_mix_v112 || adaptive_mix_v113) && (effect_inner_count_fields != 1 || effect_inner_coeff_fields != 1
 	    || effect_outer_mix_fields.size() != 4
 	    || (effect_projection_fields == 1 && effect_scalar_count_fields != 1)))
@@ -6369,6 +6379,18 @@ void MLMTPR::Load(const string& filename)
 							ERROR("Azimuth-resolved directional gate requires J <= 4");
 						if (directional_gate_l_max_ > sh_l_max_)
 							ERROR("directional_gate_l_max exceeds sh_l_max");
+						if (channel_cross) {
+							const auto text = read_line("directional_gate_limits");
+							if (text.size() < 7 || text.front() != '{' || text.back() != '}' ||
+							    std::count(text.begin(),text.end(),',') != 2)
+								ERROR("Expected directional_gate_limits = {Jmax,Hmax,lambda_max}");
+							const auto limits = sus2::directional::Limits::Parse(text.substr(1,text.size()-2));
+							limits.CheckModel(sh_l_max_);
+							if (limits.order() != directional_gate_l_max_)
+								ERROR("directional_gate_limits and directional_gate_l_max disagree");
+							directional_gate_limits_ = limits.text();
+							directional_channel_width_ = limits.CrossWidth(two_layer_gate_k_rank_);
+						}
 						const int count = read_positive("directional_gate_weight_count");
 						if (count != DirectionalGateWeightCount())
 							ERROR("Invalid directional gate weight count");
@@ -7423,7 +7445,7 @@ void MLMTPR::Save(const string& filename)
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
 	ofs << "version = "
-	    << (DirectionalGateJoint() ? (AdaptiveUsesMixBasis() ? "1.23.0" : "1.22.0") :
+	    << (DirectionalChannelsCross() ? "1.24.0" : DirectionalGateJoint() ? (AdaptiveUsesMixBasis() ? "1.23.0" : "1.22.0") :
 	        DirectionalGateCross() ? (AdaptiveUsesMixBasis() ? "1.21.0" : "1.20.0") :
 	        DirectionalGateAzimuth() ? (AdaptiveUsesMixBasis() ? "1.19.0" : "1.18.0") : DirectionalGateTransverse() ? (AdaptiveUsesMixBasis() ? "1.17.0" : "1.16.0") : DirectionalGateLMax() ? (AdaptiveUsesMixBasis() ? "1.15.0" : "1.14.0") : AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
 	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
@@ -7842,8 +7864,10 @@ void MLMTPR::Save(const string& filename)
 				ofs << "}\n";
 			}
 				if (DirectionalGateLMax()) {
-					ofs << "directional_gate_l_max = " << DirectionalGateLMax() << '\n'
-					    << "directional_gate_weight_count = " << DirectionalGateWeightCount() << '\n'
+					ofs << "directional_gate_l_max = " << DirectionalGateLMax() << '\n';
+					if (DirectionalChannelsCross())
+						ofs << "directional_gate_limits = {" << DirectionalGateLimits() << "}\n";
+					ofs << "directional_gate_weight_count = " << DirectionalGateWeightCount() << '\n'
 					    << "directional_gate_weights = {";
 					for (int i=0; i<DirectionalGateWeightCount(); ++i)
 						ofs << (i ? ", " : "") << regression_coeffs[DirectionalGateWeightOffset()+i];

@@ -260,6 +260,67 @@ output:
     assert "directional_limits=2,3,3 columns=36" in cmd("train", "limits.yaml")
     print("limits=2,7,14,26 asymmetric=ok continuation=ok grouped=ok")
 
+    # 1.24 uses direct [ell,k,column] coordinates. Repeating the selector
+    # is optional for a saved checkpoint, but cannot change its meaning.
+    cross = "--directional-channels=cross"
+    cmd("init-sh", "same.sus2", *shape, "--directional-limits=3", "--directional-channels=same")
+    assert (root / "same.sus2").read_bytes() == (root / "P.sus2").read_bytes()
+    for s, width in ((2,64), (3,152), (4,302)):
+        dest = f"wide{s}.sus2"
+        cmd("init-sh", dest, "--l-max=4", "--k-max=8", "--two-layer-gate-k-rank=4",
+            "--outer-k-rank=8", "--body-order=3", "--two-layer-gate-body-order=3",
+            "--sh-factor-pruning=same-k", cross, f"--directional-limits={s}")
+        text = (root / dest).read_text()
+        assert "version = 1.24.0" in text and f"directional_gate_limits = {{{s},{s},{s}}}" in text
+        assert len(weights(root / dest)) == 40*width and not any(weights(root / dest))
+    for bad in ([cross], [cross,"--directional-gate=P"], [cross,"--directional-terms=DX"],
+                ["--directional-limits=2","--directional-channels=bad"],
+                ["--directional-limits=2",cross,"--superlinear-mode=radial-coefficient-gate"]):
+        cmd("init-sh", "bad.sus2", *shape, *bad, reject=True)
+    cmd("train", "zero.sus2", "t.cfg", *fixed, cross, "--directional-limits=3", reject=True)
+    cmd("train", "t.cfg", *shape, "--directional-limits=3", "--directional-channels", "cross",
+        "--init-params=random", "--init-random-seed=2316", "--skip-preinit", "--max-iter=2",
+        "--optimizer=lbfgs", "--trained-pot-name=cross.sus2")
+    bank = weights(root / "cross.sus2")
+    assert len(bank) == 8*90 and all(map(math.isfinite,bank)) and any(bank)
+    cmd("train", "cross.sus2", "t.cfg", "--max-iter=0", "--trained-pot-name=copy.sus2")
+    assert weights(root / "copy.sus2") == bank
+    info = cmd("train", "cross.sus2", "t.cfg", *fixed, "--optimizer=bfgs", "--trained-pot-name=re.sus2")
+    assert "directional_channels=cross directional_limits=3,3,3 columns=90 active_weights=720 stored_weights=720" in info
+    assert f"active_coordinates={other+720}\n" in info
+    assert weights(root / "re.sus2") != bank
+    for incompatible in ("--directional-limits=3,3,2", "--directional-channels=same", "--directional-gate=P",
+                         "--directional-gate-joint", "--directional-gate-l-max=2", "--directional-terms=P"):
+        cmd("train", "cross.sus2", "t.cfg", *fixed, incompatible, "--trained-pot-name=drop.sus2", reject=True)
+    assert weights(root / "cross.sus2") == bank and not (root / "drop.sus2").exists()
+
+    original = (root / "cross.sus2").read_text()
+    field = "directional_gate_limits = {3,3,3}\n"
+    for malformed in [original.replace(field,replacement) for replacement in
+                      ("", field*2, field.replace("3,3,3","3"), field.replace("3,3,3","2,2,2"),
+                       field.replace("3,3,3","3,3,4"), field.replace("3,3,3","3,0,1"),
+                       field.replace("3,3,3","1,3,2"), field.replace("3,3,3","3,3,3,3"))] + [
+            original.replace("1.24.0","1.22.0"), original.replace("1.24.0","1.23.0"),
+            original.replace("directional_gate_weight_count = 720","directional_gate_weight_count = 719"),
+            original.replace("directional_gate_weights = {", "directional_gate_weights = {nan,")]:
+        (root / "malformed.sus2").write_text(malformed)
+        cmd("roundtrip-model-dev", "malformed.sus2", "forbidden.sus2", reject=True)
+    (root / "channels.yaml").write_text(config + """training:
+  directional_channels: cross
+  directional_limits: "2,3,3"
+  iterations: 2
+data:
+  train: t.cfg
+output:
+  directory: crossdir
+""")
+    cmd("train", "channels.yaml", "--check-config")
+    cmd("train", "channels.yaml")
+    (root / "channels.yaml").write_text(resume.replace("fitlimits","crossdir")
+                                      .replace("resumelimits","resumechannels").replace('  directional_limits: "2,3,3"\n',""))
+    assert "directional_channels=cross directional_limits=2,3,3" in cmd("train", "channels.yaml")
+    print("cross_channels=64,152,302 direct_weights=2560,6080,12080 reload=ok malformed=ok")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

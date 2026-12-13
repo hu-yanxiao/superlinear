@@ -35,7 +35,7 @@ exactly (1,1,0), (2,2,0) and (3,3,0) per radial channel.
 * For equal limits s = 1, 2, 3, 4, the optimizer uses 2, 7, 14, 26
   columns per channel. The dense file stores 3, 9, 19, 34 respectively.
 
-The one-sided map is the identity. For each positive pair, the physical
+For the default same-channel basis the one-sided map is the identity. For each positive pair, the physical
 m=0 slot is the axial product, and positive m slots are the resolved
 transverse products. The native trainer maps coupled coordinates B to
 these weights by b = M B, with the Condon–Shortley convention
@@ -54,6 +54,63 @@ coupled span before optimization. Omitted blocks must be exactly zero.
 Within a selected pair, the projection residual may only be roundoff
 relative to that pair in the same row and radial channel. To change s
 or convert an earlier layout, first prepare a separate joint model.
+
+### Independent endpoint radial channels
+
+With angular limits, the default `--directional-channels=same` uses the
+1.22.0 rule above. To couple distinct endpoint channels in native Effect
+mix-basis training, add `--directional-channels=cross`. For example,
+
+```sh
+bin/mlp-sus2 init-sh cross.sus2 --l-max=4 --k-max=8 --two-layer-gate-k-rank=4 \
+    --directional-limits=2,3,4 --directional-channels=cross
+bin/mlp-sus2 train cross.sus2 train.cfg --optimizer=lbfgs
+```
+
+In a grouped Effect fit set `training.directional_channels: cross` and
+`training.directional_limits: "2,3,4"` with L=4. The word `cross` here
+selects radial channels. The existing `--directional-gate-cross` selects
+a different angular topology and cannot be combined with limits.
+
+After ordering the triples (J,H,λ) as above, use the following columns
+for each triple at inner rank R, with channels numbered from zero.
+
+* J=0 has only g3, in increasing order, using the original directed D.
+  The constant (0,0,0) remains part of the original gate.
+* J>0 uses increasing g1 then increasing g3. For J=H keep g1 ≤ g3.
+  For J<H keep all R² pairs. Reversing the two factors swaps both
+  degrees and channels. Write u=(J,g1), v=(H,g3).
+
+```text
+q0 = (di[u] dj[v] + di[v] dj[u]) / 2
+qm = (ai[u,m] · bj[v,m] + (-1)^(H-J) ai[v,m] · bj[u,m]) / 2   (m>0)
+feature[J,H,λ,g1,g3] = sum_m M[m,λ] qm
+```
+
+The axial terms retain the ordered self-image subtraction. The
+transverse terms are two-component real harmonics in a common frame.
+Each (ell,k) row maps these features to the existing additive response
+before the unchanged distance mixer. At R=4 the common limits 2, 3, 4
+give 64, 152, 302 columns. At L=4 and K=8 these add 2,560, 6,080,
+12,080 weights respectively.
+
+Only 1.24.0 stores the independent cross-channel coefficients directly,
+in C order [ell,k,column]. Its directional fields are contiguous.
+
+```text
+directional_gate_l_max = 3
+directional_gate_limits = {2,3,4}
+directional_gate_weight_count = ...
+directional_gate_weights = {...}
+```
+
+A continuation inherits these limits. Repeated settings must agree,
+including the ordered endpoint limits. A 1.22.0 file cannot be relabeled
+as 1.24.0. Native CPU E/F/virial prediction uses a common-axis rotation
+and analytical torque pullback. The independent reference and training
+use degree lowering, generator powers and the local derivative tape,
+including the force and virial loss tangents. Deployment requires a
+reader that explicitly implements 1.24.0.
 
 ### Existing level and subset selectors
 

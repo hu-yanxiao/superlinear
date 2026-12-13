@@ -49,8 +49,11 @@ mixed in the training file. See the [molecular CFG example](docs/boxless-cfg.md)
 
 For an Effect fit, `--directional-limits=3` sets both endpoint angular
 limits and their coupled limit to 3. Set them separately with
-`--directional-limits=2,3,4` at L=4. The trainer stores a joint 1.22.0
-potential. Repeat the limits on continuation.
+`--directional-limits=2,3,4` at L=4. The default uses equal radial channels
+and a joint 1.22.0 potential. Repeat the limits on continuation.
+Use [`--directional-channels=cross`](docs/directional-gate.md#independent-endpoint-radial-channels)
+to train independent endpoint radial pairs. The resulting 1.24.0
+potential stores its own angular limits.
 
 For existing commands, `--directional-gate` enables the cumulative D, T, A and X
 terms. Use `--directional-gate=P` to add P. To fit a particular subset use

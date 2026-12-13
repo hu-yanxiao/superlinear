@@ -44,7 +44,7 @@ bool HasSphericalHarmonicInitOptions(const map<string, string>& opts)
 		"body5-l-max",
 		"body6-l-max",
 		"sh-factor-pruning",
-		"directional-gate", "directional-terms", "directional-limits",
+		"directional-gate", "directional-terms", "directional-limits", "directional-channels",
 		"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 		"write-sh-scalar-info",
 		"cutoff",
@@ -748,7 +748,8 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
 			"    --stage-c-steps=<int>: BFGS steps for residual stage C. Default=0\n"
 			"    --shift: disable internal shift correction in trainer.\n"
 		"    --directional-gate[=X]   enable Effect through D,T,A,X (P is optional)\n"
-		"    --directional-limits=s|J,H,lambda  Effect endpoint and coupling limits (1.22.0)\n"
+		"    --directional-channels=same|cross  same-channel (1.22) or cross-channel (1.24) with limits\n"
+		"    --directional-limits=s|J,H,lambda  Effect endpoint and coupling limits\n"
 		"    --directional-terms=D,X  fit a specific subset of directional terms\n"
 		"    --skip-preinit: skip the 75 iterations done when parameters are not given\n"
 		"    --update-mindist: updating the mindist parameter with actual \n"

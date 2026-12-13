@@ -167,6 +167,17 @@ public:
         g_ = model.TwoLayerGateKRank();
         start_ = model.DirectionalGateWeightOffset();
         count_ = model.DirectionalGateWeightCount();
+        if (model.DirectionalChannelsCross()) {
+            if (terms != model.DirectionalGateLimits())
+                throw std::invalid_argument("Cannot reinterpret the stored cross-channel coupling limits");
+            // The physical and optimizer coordinates are identical in 1.24.
+            row_ = width_ = model.DirectionalChannelWidth();
+            if (row_ <= 0 || count_ <= 0 || count_ % row_ || start_ < 0)
+                throw std::invalid_argument("Inconsistent cross-channel gate layout");
+            mode_.assign(1,kept);
+            g_ = row_;
+            return;
+        }
         if (UsesLimits(terms)) {
             if (!model.DirectionalGateJoint())
                 throw std::invalid_argument("--directional-limits requires a joint Effect 1.22.0 model. Upgrade a copy before training");

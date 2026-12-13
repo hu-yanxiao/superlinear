@@ -18,6 +18,119 @@ void reverse_graph(const std::vector<Term>& terms,int first,int end,const double
         d[t.left]+=d[t.target]*(t.coeff*x[t.right]);
     }
 }
+// The 1.24 bank stores [l,k,column]. Each pair starts a lambda-major
+// group of channel pairs. Exchange always swaps rank AND radial channel.
+struct CrossPlan {
+    struct Pair {
+        int j,h,begin,stride;
+        sus2::directional::CoupledBlock block;
+        Pair(int s,int a,int b,int cap,int offset,int span)
+            : j(a),h(b),begin(offset),stride(span),block(s,a,b,cap) {}
+    };
+    std::vector<Pair> pairs;
+    int rank,one=0;
+    CrossPlan(const std::string& text,int G) : rank(G) {
+        if (text.empty()) return;
+        const auto limits=sus2::directional::Limits::Parse(text);
+        int index=one=limits.one_sided()*G;
+        for (int j=1;j<=limits.smaller();++j)
+            for (int h=j;h<=limits.order() && h-j<=limits.lambda;++h) {
+                int span=j==h ? int(1LL*G*(G+1LL)/2) : G*G;
+                pairs.emplace_back(limits.order(),j,h,limits.lambda,index,span);
+                index+=span*pairs.back().block.width;
+            }
+        if (index!=limits.CrossWidth(G)) ERROR("Inconsistent directional channel width");
+    }
+    template<class Fn>
+    void visit(const Fn& f) const {
+        for (const auto& d:pairs) {
+            int idx=d.begin;
+            for (int a=0;a<rank;++a)
+                for (int b=d.j==d.h ? a : 0;b<rank;++b) f(d,a,b,idx++);
+        }
+    }
+};
+
+// Independent CPU prediction. Rotate each endpoint once per (j,g).
+// The derivative of a change of bond direction is the two endpoint
+// torques in the common frame. No derivative of a roll convention.
+struct ChannelResponse {
+    CrossPlan plan;
+    using Row=std::array<double,25>;
+    std::vector<Row> i,j,di,dj;
+    ChannelResponse(const std::string& text,int G)
+        : plan(text,G),i(text.empty()?0:G),j(i.size()),di(i.size()),dj(i.size()) {}
+
+    template<bool Back>
+    double evaluate(const sus2_azimuth::Response& view,const double* center,const double* source,
+                    const double* self,const double* y,double* f,double* polar,
+                    const double* forward=nullptr,const double* dy=nullptr,
+                    double* dc=nullptr,double* ds=nullptr,std::array<double,3>* grad=nullptr) {
+        const int s=view.dir_lmax_,G=plan.rank,N=s*G;
+        double* send=polar;
+        double* recv=polar+N;
+        sus2_azimuth::BondFrame frame(y);
+        for (int l=1;l<=s;++l) frame.degree(l,y,view.factor(l));
+        for (int g=0;g<G;++g) {
+            auto a=i[g].data(), b=j[g].data();
+            const int p=view.offset(1,g);
+            frame.rotate<1>(center+p,source+p,a,b);
+            if (s>=2) frame.rotate<2>(center+view.offset(2,g),source+view.offset(2,g),a,b);
+            if (s>=3) frame.rotate<3>(center+view.offset(3,g),source+view.offset(3,g),a,b);
+            if (s>=4) frame.rotate<4>(center+view.offset(4,g),source+view.offset(4,g),a,b);
+            if (Back) { di[g].fill(0.); dj[g].fill(0.); }
+            for (int l=1;l<=s;++l) {
+                const int k=l*(l+1),u=(l-1)*G+g;
+                if (!Back) {
+                    send[u]=(l%2 ? -b[k] : b[k])-self[u];
+                    recv[u]=a[k]-forward[u];
+                    if (u<plan.one) f[u]=send[u];
+                } else if (u<plan.one) dj[g][k]=f[u];
+            }
+        }
+        plan.visit([&](const CrossPlan::Pair& d,int a,int b,int idx) {
+            const int x=d.j*(d.j+1),z=d.h*(d.h+1),u=(d.j-1)*G+a,v=(d.h-1)*G+b;
+            const double sign=(d.h-d.j)%2 ? -1. : 1.;
+            double q[5]={};
+            if (Back) {
+                for (int m=0;m<=d.j;++m)
+                    for (int t=0;t<d.block.width;++t)
+                        q[m]+=d.block.matrix[m][t]*f[idx+t*d.stride];
+                di[a][x]+=.5*q[0]*send[v]; dj[b][z]+=.5*q[0]*recv[u];
+                di[b][z]+=.5*q[0]*send[u]; dj[a][x]+=.5*q[0]*recv[v];
+            } else q[0]=.5*(recv[u]*send[v]+recv[v]*send[u]);
+            for (int m=1;m<=d.j;++m) for (int delta=-m;delta<=m;delta+=2*m) {
+                const int p=x+delta,r=z+delta;
+                if (Back) {
+                    di[a][p]+=.5*q[m]*j[b][r]; dj[b][r]+=.5*q[m]*i[a][p];
+                    di[b][r]+=.5*sign*q[m]*j[a][p]; dj[a][p]+=.5*sign*q[m]*i[b][r];
+                } else q[m]+=.5*(i[a][p]*j[b][r]+sign*i[b][r]*j[a][p]);
+            }
+            if (!Back) {
+                double columns[5];
+                d.block.reduce(q,columns,false);
+                for (int t=0;t<d.block.width;++t) f[idx+t*d.stride]=columns[t];
+            }
+        });
+        if (!Back) return 0.;
+        double dr=0.,torque[2]={};
+        for (int g=0;g<G;++g) {
+            for (int l=1;l<=s;++l) {
+                const int k=l*(l+1),u=(l-1)*G+g;
+                dr-=di[g][k]*polar[2*N+u]+dj[g][k]*self[u];
+                if (l%2) dj[g][k]*=-1.;
+            }
+            const double* a=i[g].data(), *b=j[g].data(), *da=di[g].data(), *db=dj[g].data();
+            int p=view.offset(1,g);
+            frame.back<1>(a,b,da,db,dc+p,ds+p,torque);
+            if (s>=2) {p=view.offset(2,g); frame.back<2>(a,b,da,db,dc+p,ds+p,torque);}
+            if (s>=3) {p=view.offset(3,g); frame.back<3>(a,b,da,db,dc+p,ds+p,torque);}
+            if (s>=4) {p=view.offset(4,g); frame.back<4>(a,b,da,db,dc+p,ds+p,torque);}
+        }
+        frame.pull_axis(torque,dy,*grad);
+        return dr;
+    }
+};
 } // namespace directional_gate
 
 void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
@@ -68,7 +181,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     for (int q=0;q<Q;++q) scalar[q]=TwoLayerGateScalarMomentIndexUnchecked(q);
     for (int a=0;a<P;++a) slot[a]=adaptive ? a : mu[a];
     for (int b=0;b<blocks;++b) cutoff[b]=RadialCutoffForEval(b);
-    const size_t F=size_t(G)*(DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())
+    const bool cross_channels=DirectionalChannelsCross();
+    ChannelResponse cross_response(DirectionalGateLimits(),G);
+    const size_t F=cross_channels ? size_t(DirectionalChannelWidth()) : size_t(G)*(DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())
                                        : J*(DirectionalGateTransverse() ? 2 : 1));
     const sus2_azimuth::Response response{J,G,DirectionalGateTransverse(),DirectionalGateAzimuth(),
         DirectionalGateCross(),DirectionalGateJoint(),
@@ -258,8 +373,16 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                     forward_self=forward_value.data();
                 }
             }
-            response.forward(local+dir_begin,src+dir_begin,self,edge,features.data(),signal.data(),
-                             forward_self,polar);
+            if (cross_channels) {
+                cross_response.evaluate<false>(response,local+dir_begin,src+dir_begin,self,edge,
+                                               features.data(),polar,forward_self);
+                for (int row=0;row<P;++row) {
+                    double v=0.;
+                    for (size_t u=0;u<F;++u) v+=response.weights[row*F+u]*features[u];
+                    signal[row]=v;
+                }
+            } else response.forward(local+dir_begin,src+dir_begin,self,edge,features.data(),signal.data(),
+                                    forward_self,polar);
             for (int row=0;row<P;++row) signal[row]+=src[signal_begin+slot[row]];
             basis(a,b,false,nb.dists[e],derive);
             if (derive) std::fill_n(jac,size_t(L)*O*C,0.);
@@ -385,7 +508,13 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 for (int c=0;c<C;++c) seed[first[u]+c]+=weight*jac[u*C+c];
             }
             for (int row=0;row<P;++row) src_adj[signal_begin+slot[row]]+=seed[row];
-            dr+=response.reverse(local+dir_begin,src+dir_begin,dself,edge,angular,seed.data(),
+            if (cross_channels) {
+                std::fill(features.begin(),features.end(),0.);
+                for (int row=0;row<P;++row)
+                    for (size_t u=0;u<F;++u) features[u]+=seed[row]*response.weights[row*F+u];
+                dr+=cross_response.evaluate<true>(response,local+dir_begin,src+dir_begin,dself,edge,
+                    features.data(),scratch.data()+stride*(e+1)-polar_width,nullptr,angular,local_adj+dir_begin,src_adj+dir_begin,&grad);
+            } else dr+=response.reverse(local+dir_begin,src+dir_begin,dself,edge,angular,seed.data(),
                                  features.data(),local_adj+dir_begin,src_adj+dir_begin,grad,edge+stride-polar_width);
             scatter(i,nb,e,dr,grad);
         }

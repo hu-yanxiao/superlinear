@@ -53,6 +53,8 @@ class MLMTPR : public AnyLocalMLIP
 {
 protected:
 	int directional_gate_l_max_ = 0;
+	std::string directional_gate_limits_; // 1.24 only, canonical J,H,lambda
+	int directional_channel_width_ = 0;
 	bool directional_gate_transverse_ = false;
 	bool directional_gate_azimuth_ = false;
 	bool directional_gate_cross_ = false;
@@ -1074,6 +1076,9 @@ public:
 						int AdaptiveInputWidth() const { return AdaptiveUsesMixBasis() ? sh_k_max_ : 1; }
 						bool EffectUsesMixBasis() const { return outer_radial_mode_ == "effect-mix-basis" || AdaptiveUsesMixBasis(); }
 						int EffectInnerMixCoeffCount() const;
+	bool DirectionalChannelsCross() const { return directional_channel_width_ != 0; }
+	int DirectionalChannelWidth() const { return directional_channel_width_; }
+	const std::string& DirectionalGateLimits() const { return directional_gate_limits_; }
 	int DirectionalGateLMax() const { return directional_gate_l_max_; }
 	bool DirectionalGateJoint() const { return directional_gate_joint_; }
 	bool DirectionalGateCross() const { return directional_gate_cross_; }

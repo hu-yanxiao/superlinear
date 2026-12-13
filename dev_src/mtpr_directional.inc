@@ -28,7 +28,35 @@ struct Program {
     std::vector<std::pair<int,State*> > sources;
     std::vector<std::pair<int,int> > parameters;
 
+    // Record a single dense projection per edge rather than a separate
+    // product, addition and parameter leaf for every matrix element.
+    // Inputs are already on the tape, and each output is bound directly
+    // to the unchanged unit-Jacobian source signal.
+    struct Projection {
+        size_t barrier,begin;
+        int count,first,rows,offset;
+        const double* weights;
+    };
+    std::vector<Projection> projections;
+    std::vector<int> columns;
+    void project(int first,int rows,const int* features,int count,const double* coeff,int offset) {
+        if (record) {
+            projections.push_back({links.size(),columns.size(),count,first,rows,offset,coeff+offset});
+            columns.insert(columns.end(),features,features+count);
+        }
+        for (int r=0;r<rows;++r) {
+            Dual& out=nodes[first+r].x;
+            const auto w=coeff+offset+r*count;
+            for (int u=0;u<count;++u) {
+                const auto x=nodes[features[u]].x;
+                out.value+=w[u]*x.value;
+                out.dot+=w[u]*x.dot;
+            }
+        }
+    }
+
     void reset(bool enabled) {
+        projections.clear(); columns.clear();
         record=enabled;
         links.clear(); nodes.clear(); sources.clear(); parameters.clear();
         leaf(0); // A dedicated zero, shared by untouched moments.
@@ -78,10 +106,30 @@ struct Program {
         nodes[x].adj.dot+=a.dot;
     }
     void reverse(Array1D* gradient) {
-        for (auto it=links.rbegin();it!=links.rend();++it) {
-            const Dual a=nodes[it->dst].adj;
-            seed(it->src,{a.value*it->partial+a.dot*it->dot_partial,a.dot*it->partial});
+        size_t pos=links.size();
+        auto replay=[&](size_t barrier) {
+            while (pos>barrier) {
+                const auto& link=links[--pos];
+                const Dual a=nodes[link.dst].adj;
+                seed(link.src,{a.value*link.partial+a.dot*link.dot_partial,a.dot*link.partial});
+            }
+        };
+        for (auto it=projections.rbegin();it!=projections.rend();++it) {
+            replay(it->barrier);
+            for (int r=0;r<it->rows;++r) {
+                const Dual a=nodes[it->first+r].adj;
+                for (int u=0;u<it->count;++u) {
+                    const int k=r*it->count+u,node=columns[it->begin+u];
+                    const double w=it->weights[k];
+                    seed(node,{a.value*w,a.dot*w});
+                    if (gradient) {
+                        const Dual x=nodes[node].x;
+                        (*gradient)[it->offset+k]+=a.value*x.value+a.dot*x.dot;
+                    }
+                }
+            }
         }
+        replay(0);
         for (const auto& src:sources) {
             const Dual a=nodes[src.first].adj;
             src.second->adj.value+=a.value;
@@ -121,6 +169,94 @@ void resolve(Program& p, int order, const int axis[3], int aggregate,
         output[m*stride]=value;
     }
 }
+// Independent reference for the coupled channels: lower the higher
+// angular rank to the lower one, then resolve powers of the bond-axis
+// generator. Reuse these powers across *all* partners of an endpoint.
+struct ChannelTape {
+    using Moment=std::array<int,9>;
+    struct Arm {
+        Moment power[4];
+        int axial;
+    };
+    CrossPlan plan;
+    int s;
+    std::vector<Arm> left,right;
+    std::vector<int> send;
+    ChannelTape(const std::string& text,int order,int G)
+        : plan(text,G),s(order),left(text.empty()?0:size_t(s)*s*G),right(left.size()),
+          send(text.empty()?0:s*G) {}
+
+    int id(int j,int h,int g) const { return ((h-1)*s+j-1)*plan.rank+g; }
+    void prepare(Program& p,const int axis[3],const int* y,
+                 const std::vector<Moment>& z,std::vector<Arm>& arms) {
+        const int G=plan.rank;
+        for (int h=1;h<=s;++h) for (int g=0;g<G;++g) {
+            for (int j=h;j>=1;--j) {
+                Arm& arm=arms[id(j,h,g)];
+                if (j==h) arm.power[0]=z[(h-1)*G+g];
+                else {
+                    const auto& upper=arms[id(j+1,h,g)].power[0];
+                    const auto& map=sus2_azimuth::lowering(j+1);
+                    arm.power[0].fill(0);
+                    for (int t=0;t<map.count;++t) {
+                        const auto& r=map.terms[t];
+                        int& v=arm.power[0][r.to];
+                        v=p.add(v,p.product(upper[r.from],axis[r.axis],r.weight));
+                    }
+                }
+                arm.axial=0;
+                for (int k=0;k<=2*j;++k)
+                    arm.axial=p.add(arm.axial,p.product(arm.power[0][k],y[j*j+k]));
+                const auto& table=sus2_azimuth::table(j);
+                for (int t=1;t<j;++t) {
+                    arm.power[t].fill(0);
+                    for (int l=0;l<table.count;++l) {
+                        const auto& r=table.terms[l];
+                        int& v=arm.power[t][r.to];
+                        v=p.add(v,p.product(arm.power[t-1][r.from],axis[r.axis],r.weight));
+                    }
+                }
+            }
+        }
+    }
+    void apply(Program& p,const int axis[3],const int* y,const std::vector<Moment>& zi,
+               const std::vector<Moment>& zj,const int* recv,int* f) {
+        if (plan.pairs.empty()) return;
+        std::copy_n(f,s*plan.rank,send.begin());
+        prepare(p,axis,y,zi,left);
+        prepare(p,axis,y,zj,right);
+        plan.visit([&](const CrossPlan::Pair& d,int a,int b,int idx) {
+            const int j=d.j,h=d.h,u=(j-1)*plan.rank+a,v=(h-1)*plan.rank+b;
+            const auto& table=sus2_azimuth::table(j);
+            const double pole=RDM0Angular::PoleValue(j),norm=1./(pole*pole);
+            const auto& low_i=left[id(j,j,a)];
+            const auto& low_j=right[id(j,j,a)];
+            const auto& high_i=left[id(j,h,b)];
+            const auto& high_j=right[id(j,h,b)];
+            int q[5]={p.add(p.product(recv[u],send[v],.5),p.product(recv[v],send[u],.5))};
+            for (int t=0;t<j;++t) {
+                auto dot = [&](const Arm& x,const Arm& z) {
+                    int sum=0;
+                    for (int m=0;m<=2*j;++m)
+                        sum=p.add(sum,p.product(x.power[t][m],z.power[t][m]));
+                    return t ? p.scale(sum,norm)
+                             : p.add(p.scale(sum,norm),p.product(x.axial,z.axial,-norm*norm));
+                };
+                const int both=p.add(dot(low_i,high_j),p.scale(dot(high_i,low_j),(h-j)%2 ? -1. : 1.));
+                for (int m=1;m<=j;++m) {
+                    const double c=.5*table.inverse[t][m-1]*sus2_azimuth::strength(j,h,m);
+                    if (c!=0.) q[m]=p.add(q[m],p.scale(both,c));
+                }
+            }
+            for (int k=0;k<d.block.width;++k) {
+                int value=0;
+                for (int m=0;m<=j;++m) if (d.block.matrix[m][k]!=0.)
+                    value=p.add(value,p.scale(q[m],d.block.matrix[m][k]));
+                f[idx+k*d.stride]=value;
+            }
+        });
+    }
+};
 } // namespace directional_gate
 
 void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
@@ -178,12 +314,14 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     };
     std::vector<int> moment(alpha_moments_count), raw, y(H), radial(L*G);
     const int axial_width=J*G;
-    const int response_width=DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())*G
+    const bool cross_channels=DirectionalChannelsCross();
+    ChannelTape channel_tape(DirectionalGateLimits(),J,G);
+    const int response_width=cross_channels ? DirectionalChannelWidth() : DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())*G
         : axial_width*(DirectionalGateTransverse() ? 2 : 1);
     using Moment=std::array<int,9>;
     std::vector<Moment> endpoint_i(DirectionalGateCross() ? axial_width : 0),endpoint_j(endpoint_i.size());
     std::vector<int> recv(DirectionalGateJoint() ? axial_width : 0);
-    std::vector<int> signal(P), direction(response_width), hidden(K), joint(joint_readout_graph_.moments_count);
+    std::vector<int> signal(P), direction(std::max(response_width,axial_width)), hidden(K), joint(joint_readout_graph_.moments_count);
     std::vector<std::array<int,3> > coords;
     auto accumulate = [&](int& sum,int a,int b,double scale) {
         sum=p.add(sum,p.product(a,b,scale));
@@ -358,7 +496,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                             source_z[h-l*l]=zj;
                         }
                         accumulate(local_dot,zi,y[h],1);
-                        accumulate(pair_dot,zi,zj,1);
+                        if (!cross_channels) accumulate(pair_dot,zi,zj,1);
                     }
                 }
                 const int f=(l-1)*G+g;
@@ -373,6 +511,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                         endpoint_j[f]=source_z;
                     }
                     if (DirectionalGateJoint()) recv[f]=p.scale(local_dot,c);
+                    if (cross_channels) continue;
                     const int aggregate=p.add(p.scale(pair_dot,c),p.product(local_dot,response,-c*c));
                     if (DirectionalGateAzimuth() && l>1)
                         resolve(p,l,axis,aggregate,local_z,source_z,c,G,
@@ -381,7 +520,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                 }
             }
         }
-        if (DirectionalGateCross()) {
+        if (DirectionalGateCross() && !cross_channels) {
             // Lower the higher degree through each intermediate degree on
             // the same axis. Both the angular and moment inputs stay on the
             // local tape, including their force/virial loss tangents.
@@ -427,7 +566,9 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             inner_radial(first,second,1,J+1);
             for (int f=0;f<axial_width;++f)
                 recv[f]=p.add(recv[f],p.scale(radial[G+f],-1.));
-            for (int j=1;j<=J;++j) for (int h=j;h<=J;++h) for (int g=0;g<G;++g) {
+            if (cross_channels)
+                channel_tape.apply(p,axis,y.data(),endpoint_i,endpoint_j,recv.data(),direction.data());
+            else for (int j=1;j<=J;++j) for (int h=j;h<=J;++h) for (int g=0;g<G;++g) {
                 const int a=(j-1)*G+g,b=(h-1)*G+g;
                 direction[sus2_azimuth::first_polar(J,j,h)*G+g]=p.add(
                     p.product(direction[a],recv[b],.5),p.product(direction[b],recv[a],.5));
@@ -438,10 +579,12 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             // matrix and every Adaptive projected layout are ell-major.
             const int slot=adaptive ? row : (row%K)*L+row/K;
             int response=p.bind(source[G*H+slot]);
-            for (int u=0;u<response_width;++u)
+            if (!cross_channels) for (int u=0;u<response_width;++u)
                 accumulate(response,param(DirectionalGateWeightOffset()+row*response_width+u),direction[u],1);
             signal[row]=response;
         }
+        if (cross_channels)
+            p.project(signal[0],P,direction.data(),response_width,regression_coeffs.data(),DirectionalGateWeightOffset());
         if (request.penalty) {
             const double norm=(*request.penalty_weights)[second];
             for (int l=0;l<L;++l) for (int k=0;k<K;++k) {

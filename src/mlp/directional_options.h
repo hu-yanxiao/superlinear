@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +19,23 @@ struct Limits {
     int order() const { return std::max(j,h); }
     int smaller() const { return std::min(j,h); }
     int one_sided() const { return std::min(h,lambda); }
+    // 1.24 stores the independent columns directly. Each lambda
+    // uses an upper triangle on the diagonal and all ordered channels
+    // on distinct ranks. The directed constant has only a sender index.
+    int CrossWidth(int channels) const {
+        if (channels < 1) throw std::invalid_argument("Cross-channel gate requires positive rank");
+        const long long g = channels;
+        const auto max = std::numeric_limits<int>::max();
+        long long width = one_sided()*g;
+        for (int a = 1; a <= smaller(); ++a)
+            for (int b = a; b <= order() && b-a <= lambda; ++b) {
+                const long long pairs = a == b ? g*(g+1)/2 : g*g;
+                if (pairs > max) throw std::invalid_argument("Too many directional channel pairs");
+                width += pairs * (1+(std::min(lambda,a+b)-(b-a))/2);
+            }
+        if (width <= 0 || width > max) throw std::invalid_argument("Invalid cross-channel gate width");
+        return static_cast<int>(width);
+    }
     std::string text() const {
         return std::to_string(j) + "," + std::to_string(h) + "," + std::to_string(lambda);
     }
@@ -56,10 +74,15 @@ inline bool UsesLimits(const std::string& terms) { return terms.find(',') != std
 // One canonical string for both native entry points. The sparse subset is an
 // optimizer constraint. A potential continues to store its physical weights.
 inline std::string Selection(const Options& opts) {
+    const auto channels = opts.find("directional-channels");
+    if (channels != opts.end() && channels->second != "cross" && channels->second != "same")
+        throw std::invalid_argument("--directional-channels expects same or cross");
     const auto level = opts.find("directional-gate");
     const auto exact = opts.find("directional-terms");
     const auto limits = opts.find("directional-limits");
     const int count = (level != opts.end()) + (exact != opts.end()) + (limits != opts.end());
+    if (channels != opts.end() && limits == opts.end() && count)
+        throw std::invalid_argument("--directional-channels requires the angular limits selector");
     if (!count) return {};
     if (count != 1)
         throw std::invalid_argument("Choose one of --directional-limits, --directional-gate and --directional-terms");
@@ -114,6 +137,8 @@ inline void CheckWidth(const std::string& terms, int s) {
 }
 
 inline void PrepareNew(Options& opts, const std::string& terms, int lmax) {
+    if (opts.count("directional-channels") && !UsesLimits(terms))
+        throw std::invalid_argument("--directional-channels requires --directional-limits on initialization");
     if (terms.empty()) return;
     const auto mode = opts.find("superlinear-mode");
     const auto mix = opts.find("effect-radial-layout");

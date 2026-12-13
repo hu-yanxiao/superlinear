@@ -294,3 +294,37 @@ with TemporaryDirectory() as temp:
               "--inner-readout"], 2, **mode)
         check(tmp, suffix+"-shared-n", adaptive+["--adaptive-radial-projection=shared-n",
               "--adaptive-radial-shared-n-rank=2", "--tensor-message-lmax=2", "--joint-readout"], 4, **mode)
+
+    # 1.24 optimizes coupled columns directly. Check nonzero channels on
+    # both ends, mixed force/stress derivatives, short shells and self images.
+    for limits, width, projection in [("1,2,2", 14, "linear"), ("2,2,0", 6, "tanh-gate"),
+                                      ("0,2,1", 2, "linear"), ("2,1,3", 16, "tanh-gate")]:
+        base = tmp / ("channels"+limits+".sus2")
+        seeded = tmp / "seeded-channels.sus2"
+        old = tmp / "channels-base.sus2"
+        restored = tmp / "channels-copy.sus2"
+        invoke(args.binary, "init-sh", base, "--directional-limits="+limits,
+               "--directional-channels=cross", "--species-count=2", "--l-max=3", "--k-max=2",
+               "--effect-gate-projection="+projection, "--readout-mode=species",
+               "--two-layer-gate-k-rank=2", "--outer-k-rank=2", "--radial-basis-size=3",
+               "--two-layer-gate-body-order=3", "--body-order=3", "--cutoff=4.4",
+               "--angular-cutoff=2.1", "--scaling=0.5")
+        invoke(args.seed, base, seeded)
+        text = seeded.read_text()
+        assert f"directional_gate_weight_count = {8*width}\n" in text
+        old.write_text(re.sub(r"(?m)^directional_gate_.*\n", "", text)
+                       .replace("version = 1.24.0", "version = 1.12.0"))
+        invoke(args.binary, "roundtrip-model-dev", seeded, restored)
+        assert compare(predict(seeded,tmp/"dimer.cfg"), predict(old,tmp/"dimer.cfg")) < 1.e-10
+        active = predict(seeded,tmp/"periodic.cfg")
+        assert compare(active, predict(restored,tmp/"periodic.cfg")) < 1.e-10
+        assert compare(active, predict(old,tmp/"periodic.cfg")) > 1.e-12
+        if args.probe:
+            invoke(args.probe, seeded, tmp/"periodic.cfg")
+        flags = ["--energy-weight=1", "--force-weight=0.5", "--stress-weight=0.4",
+                 "--gate-x-l2=0.5", "--displacement=2e-6", "--abs-tolerance=1e-7", "--rel-tolerance=1e-5"]
+        report = invoke(args.binary, "check-loss-gradient-direction-dev", seeded, tmp/"cluster.cfg", *flags)
+        start = int(re.search(r"directional_gate_begin=(\d+)", report)[1])
+        invoke(args.binary,"check-loss-gradient-dev",seeded,tmp/"cluster.cfg",*flags,
+               f"--coeff-start={start}",f"--coeff-end={start+8*width}")
+        print("channel-pairs",limits,"B count",8*width,report.split("abs_err=")[-1].strip())

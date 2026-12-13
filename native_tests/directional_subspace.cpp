@@ -12,6 +12,9 @@ struct Layout {
     int s, g, rows;
     static const int L = 5; // native L includes l=0
     int TwoLayerGateKRank() const { return g; }
+    bool DirectionalChannelsCross() const { return false; }
+    int DirectionalChannelWidth() const { return 0; }
+    std::string DirectionalGateLimits() const { return {}; }
     int DirectionalGateLMax() const { return s; }
     bool EffectUsesMixBasis() const { return true; }
     bool AdaptiveUsesMixBasis() const { return false; }
@@ -121,6 +124,13 @@ static int test(Layout model, const std::string& terms) {
 
 static void limits() {
     using namespace sus2::directional;
+    for (int s = 2; s <= 4; ++s) {
+        const int width[] = {0,0,64,152,302};
+        const int count[] = {0,0,2560,6080,12080};
+        const Limits common{s,s,s};
+        assert(common.CrossWidth(4) == width[s]);
+        assert(common.CrossWidth(4)*5*8 == count[s]);
+    }
     int count = 0;
     for (int a = 0; a <= 4; ++a) for (int b = 1; b <= 4; ++b)
         for (int l = 0; l <= 4; ++l) {
