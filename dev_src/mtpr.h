@@ -71,6 +71,8 @@ protected:
 		double* penalty = nullptr;
 		const std::vector<double>* penalty_weights = nullptr;
 	};
+	void AccumulateDirectionalCrossGrad(const Neighborhoods& neighbors,
+	                                    const DirectionalRequest& request);
 	void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
 	                            bool forces, bool stress);
 	void EvaluateDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,

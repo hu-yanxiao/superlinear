@@ -106,27 +106,86 @@ directional_gate_weights = {...}
 
 A continuation inherits these limits. Repeated settings must agree,
 including the ordered endpoint limits. A 1.22.0 file cannot be relabeled
-as 1.24.0. Native CPU E/F/virial prediction uses a common-axis rotation
-and analytical torque pullback. The independent reference and training
-use degree lowering, generator powers and the local derivative tape,
-including the force and virial loss tangents. Deployment requires a
-reader that explicitly implements 1.24.0.
+as 1.24.0. Deployment requires a reader that implements 1.24.0.
 
-For native 1.24 CPU training the default performs dense radial and gate
-projections and shares the bilateral contraction on matched reverse
-images. It also reuses the exact two ordered inner radial values. The
-source atom, D response, chemical factors and outer distance mixer stay
-directed. Both losses seed a single bilateral derivative. This includes
-the mixed derivatives of forces and virials.
+### Native CPU execution of 1.24.0
 
-Set `SUS2_SL_CROSS_TRAIN=off` for the independent reference. The options
-`pair` and `dense` isolate each change and `both` restores the default.
-Pairs require matching types, exactly opposite vectors and equal distances.
-Unmatched edges and self images remain independent. Pair reuse is disabled
-for the gate penalty and when the estimated value and adjoint payload
-would exceed 32 MiB per configuration. Indices are extra. The dense
-projection remains available in those cases. This setting has no effect
-on older models, inference or model files. Summation order can differ.
+The predictor and the training derivative share the real bond frame,
+the channel order and the same map from axial and transverse products
+to allowed lambda columns. They build their views from the current
+physical coefficients on each call. The changes below affect neither
+the optimizer coordinates nor the file format.
+
+For an exactly matched image pair, write the directional signals as
+
+```text
+s(i <- j) = h(j) + W_D D(j) + W_B B(i,j)
+s(j <- i) = h(i) + W_D D(i) + W_B B(i,j)
+```
+
+Swapping endpoints swaps both angular ranks and their radial channels.
+The transverse phase cancels the axis reversal in the symmetrized B.
+Only B and its projection can use the same value on both edges. If
+the two signals have adjoints a and b, their contribution to the B
+adjoint is W_B^T (a+b). The two direct adjoints are W_D^T a and
+W_D^T b. Both ordered exclusions, chemical factors and outer radial
+mixers remain distinct. Matching is one-to-one with transposed types,
+equal distances and exactly opposite vectors. A missing or mismatched
+reverse and a periodic self image take the independent path.
+
+The mixed parameter derivative is implemented in
+`dev_src/mtpr_directional_train.inc`. For a force/virial loss direction
+v, each primal carries (x, D_v x). The reverse stores the adjoints in
+the order (dL/d(D_v x), dL/dx). For u=R z in a moving bond frame,
+
+```text
+du = R dz + S u
+bar_z  = R^T (bar_u + S^T bar_du)
+bar_dz = R^T bar_du
+```
+
+S uses the same two skew generators as the prediction torque. Rotation
+around the axis drops out because the two real components of each
+nonzero azimuthal order are contracted together. The scalar gate is
+differentiated once per atom after collecting seeds from all neighbors.
+With tied radial scaling, the inner and outer stages can share one
+ordered radial evaluation and accumulate their adjoints before the
+slope and shift pullback. Decoupled scaling uses separate banks.
+
+The default `SUS2_SL_CROSS_TRAIN=analytic` applies to ordinary 1.24
+Effect energy, force and virial objectives. The independent local tape
+remains the oracle for `off`. On that tape, `dense` and `pair` enable the
+respective projections and matched bonds, and `both` selects the earlier
+combined path. Penalty derivatives, component matrices and extended
+readout or tensor-message requests use the tape. `SUS2_SL_DIRECTIONAL_REFERENCE=1`
+selects the tape for prediction. The order of floating-point addition may
+differ across these paths.
+
+The following optional controls help reproduce and diagnose performance.
+
+- `SUS2_SL_CROSS_BATCH=0` disables batched BLAS for the scalar gate and
+  bilateral projections. The compact matrix path uses at least four
+  input rows and 512 weights. Each input/output buffer pair is bounded
+  by 16 MiB. Training packs the value and tangent as separate rows.
+  The streamed path handles any larger workspace requirement.
+- `SUS2_SL_CROSS_PREDICT=off` disables matched bonds in prediction.
+  `SUS2_SL_CROSS_PAIR_CACHE_MB` can reduce the per-configuration 32 MiB
+  pair payload budget in prediction and training. Pair indices are extra.
+  Over-budget configurations use independent edges.
+- `SUS2_SL_STEP_RADIAL_CACHE_MB` can reduce the 64 MiB per-call radial
+  budget. `SUS2_SL_STEP_RADIAL_CACHE=0` disables radial caching. The
+  uncached tail recomputes its ordered values and derivatives.
+
+Build `two_cutoff_seed_model.cpp` and `directional_pair_training.cpp`
+from `native_tests` against the same development objects as the main
+binary. To compare all valid ordered caps at each L from 1 through 4,
+including cache fallbacks, axis ties, periodic images and imperfect
+neighbor lists, run
+
+```sh
+python3 native_tests/directional_analytic_check.py bin/mlp-sus2 \
+    bin/two_cutoff_seed_model bin/directional_pair_training --all-limits --wide
+```
 
 ### Existing level and subset selectors
 
@@ -418,11 +477,12 @@ layouts. Existing executables may predate the new file versions.
 
 ## Native prediction and verification
 
-For 1.14–1.23, ordinary configuration-level predictions use
+For 1.14–1.24, ordinary configuration-level predictions use
 `dev_src/mtpr_directional_fast.inc`. The native predictor reads current
-coefficients at each call, including unsaved updates. It shares the analytical
+coefficients at each call, including unsaved updates. For versions through 1.23 it shares the analytical
 edge projection and its reverse pass with the embedded CPU kernel through
-`dev_src/sus2_sl_azimuth.h`. Energy-only calls skip the reverse pass.
+`dev_src/sus2_sl_azimuth.h`. Version 1.24 adds the cross-channel projection
+described above. Energy-only calls skip the reverse pass.
 Force and virial calls accumulate the seeds of both endpoints before
 differentiating the inner gate. Per-edge outer derivatives are retained for
 one neighborhood. A call-local cache stores up to 64 MiB of inner radial
@@ -434,8 +494,8 @@ Set `SUS2_SL_STEP_RADIAL_CACHE=0` to disable this cache or
 `SUS2_SL_STEP_RADIAL_CACHE_MB` to a smaller nonnegative integer budget.
 Set `SUS2_SL_DIRECTIONAL_REFERENCE=1` to compare native predictions to
 the training reference. The latter switch does not affect the embedded CPU
-solver. Descriptors, component matrices, penalty evaluation and parameter
-derivatives use the reference irrespective of either setting.
+solver. Descriptors, component matrices and penalty evaluation use the
+reference. Parameter derivatives for 1.24 use the selection described above.
 
 Build `native_tests/directional_prediction.cpp` against the native objects
 on POSIX and run `directional_prediction MODEL.sus2 DATA.cfg` to compare

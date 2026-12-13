@@ -13,48 +13,18 @@ struct Dual {
 struct State {
     Dual x, adj;
 };
-// An adjoint from an earlier center is consumed when its exact reverse
-// image is reached. No tape is kept across centers. Only bilateral terms
-// can share a value. A self image, a missing reverse, or even a one-ulp
-// geometric mismatch stays on the independent path.
-struct MatchedBonds {
-    std::vector<size_t> start;
-    std::vector<int> index;
+// A tape only lives on a single center. Save values and the first adjoint
+// for the exact opposite image until the second center is visited.
+struct MatchedBonds : ReverseIndex {
     std::vector<State> cache;
     std::vector<Dual> features;
     int rows, axial, stride, width;
     MatchedBonds(const Neighborhoods& nb,int P,int A,int W,bool enabled)
-        : rows(P),axial(A),stride(P+2*A),width(W) {
-        if (!enabled) return;
-        const size_t limit=size_t(32)*1024*1024;
-        const int n=nb.size();
-        size_t edges=0;
-        for (int i=0;i<n;++i) edges+=nb[i].count;
-        const size_t bytes=sizeof(State)*stride+sizeof(Dual)*width;
-        if (edges/2>limit/bytes) return;
-        start.resize(n+1);
-        index.assign(edges,0);
-        for (int i=0;i<n;++i) start[i+1]=start[i]+nb[i].count;
-        int count=0;
-        for (int i=0;i<n;++i) for (int e=0;e<nb[i].count;++e) {
-            const int j=nb[i].inds[e];
-            if (j<=i || j>=n || nb[i].types[e]!=nb[j].my_type) continue;
-            const auto& u=nb[i].vecs[e];
-            for (int b=0;b<nb[j].count;++b) {
-                int& reverse=index[start[j]+b];
-                if (reverse || nb[j].inds[b]!=i || nb[j].types[b]!=nb[i].my_type ||
-                    nb[j].dists[b]!=nb[i].dists[e]) continue;
-                const auto& v=nb[j].vecs[b];
-                if (v[0]!=-u[0] || v[1]!=-u[1] || v[2]!=-u[2]) continue;
-                index[start[i]+e]=++count;
-                reverse=-count;
-                break;
-            }
-        }
+        : ReverseIndex(nb,sizeof(State)*(P+2*A)+sizeof(Dual)*W,enabled ? pair_cache_budget() : 0),
+          rows(P),axial(A),stride(P+2*A),width(W) {
         cache.resize(size_t(count)*stride);
         features.resize(size_t(count)*width);
     }
-    int key(int i,int e) const { return index.empty()?0:index[start[i]+e]; }
     Dual* values(int key) { return key ? features.data()+size_t(std::abs(key)-1)*width : nullptr; }
     State* entry(int key) { return cache.data()+size_t(std::abs(key)-1)*stride; }
     State* radial(int key) { return entry(key)+rows+(key<0 ? axial : 0); }
@@ -357,6 +327,8 @@ struct ChannelTape {
 };
 } // namespace directional_gate
 
+#include "mtpr_directional_train.inc"
+
 void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
     const DirectionalRequest& request)
 {
@@ -386,6 +358,14 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             (force_weights && !force_weights->empty() && int(force_weights->size())!=atoms))
             ERROR("Invalid directional gate energy/force weights");
         gradient->resize(CoeffCount());
+        if (DirectionalChannelsCross() && !adaptive && !request.penalty &&
+            !tensor_message_lmax_ && !JointReadoutEnabled() && !TwoLayerGateReadoutEnabled()) {
+            const char* mode=std::getenv("SUS2_SL_CROSS_TRAIN");
+            if (!mode || !*mode || !std::strcmp(mode,"analytic")) {
+                AccumulateDirectionalCrossGrad(neighborhoods,request);
+                return;
+            }
+        }
     } else if (components) {
         std::fill(energy_cmpnts,energy_cmpnts+cols,0.0);
         if (forces) { forces_cmpnts.resize(atoms,cols,3); forces_cmpnts.set(0); }
