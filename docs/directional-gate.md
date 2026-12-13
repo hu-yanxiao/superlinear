@@ -112,6 +112,22 @@ use degree lowering, generator powers and the local derivative tape,
 including the force and virial loss tangents. Deployment requires a
 reader that explicitly implements 1.24.0.
 
+For native 1.24 CPU training the default performs dense radial and gate
+projections and shares the bilateral contraction on matched reverse
+images. It also reuses the exact two ordered inner radial values. The
+source atom, D response, chemical factors and outer distance mixer stay
+directed. Both losses seed a single bilateral derivative. This includes
+the mixed derivatives of forces and virials.
+
+Set `SUS2_SL_CROSS_TRAIN=off` for the independent reference. The options
+`pair` and `dense` isolate each change and `both` restores the default.
+Pairs require matching types, exactly opposite vectors and equal distances.
+Unmatched edges and self images remain independent. Pair reuse is disabled
+for the gate penalty and when the estimated value and adjoint payload
+would exceed 32 MiB per configuration. Indices are extra. The dense
+projection remains available in those cases. This setting has no effect
+on older models, inference or model files. Summation order can differ.
+
 ### Existing level and subset selectors
 
 A fresh native Effect fit with `--directional-gate` uses D, T, A and X.

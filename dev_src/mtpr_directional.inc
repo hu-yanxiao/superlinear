@@ -1,7 +1,7 @@
-// Exact native reference for the directional mix-basis formats. Keep the
-// existing model execution paths untouched. Only source moments and projected
-// responses survive across sites. The gate is replayed for its pullback, so
-// storage for the local differentiation program scales with one neighborhood.
+// Exact native derivatives for the directional mix-basis formats. The gate
+// is replayed for its pullback, keeping the derivative program local to a
+// single neighborhood. Effect 1.24 may cache a bounded set of paired values
+// and adjoints across centers. No local derivative tape survives a center.
 #include "rd_m0_angular.h"
 #include "mtpr_directional_fast.inc"
 
@@ -13,6 +13,53 @@ struct Dual {
 struct State {
     Dual x, adj;
 };
+// An adjoint from an earlier center is consumed when its exact reverse
+// image is reached. No tape is kept across centers. Only bilateral terms
+// can share a value. A self image, a missing reverse, or even a one-ulp
+// geometric mismatch stays on the independent path.
+struct MatchedBonds {
+    std::vector<size_t> start;
+    std::vector<int> index;
+    std::vector<State> cache;
+    std::vector<Dual> features;
+    int rows, axial, stride, width;
+    MatchedBonds(const Neighborhoods& nb,int P,int A,int W,bool enabled)
+        : rows(P),axial(A),stride(P+2*A),width(W) {
+        if (!enabled) return;
+        const size_t limit=size_t(32)*1024*1024;
+        const int n=nb.size();
+        size_t edges=0;
+        for (int i=0;i<n;++i) edges+=nb[i].count;
+        const size_t bytes=sizeof(State)*stride+sizeof(Dual)*width;
+        if (edges/2>limit/bytes) return;
+        start.resize(n+1);
+        index.assign(edges,0);
+        for (int i=0;i<n;++i) start[i+1]=start[i]+nb[i].count;
+        int count=0;
+        for (int i=0;i<n;++i) for (int e=0;e<nb[i].count;++e) {
+            const int j=nb[i].inds[e];
+            if (j<=i || j>=n || nb[i].types[e]!=nb[j].my_type) continue;
+            const auto& u=nb[i].vecs[e];
+            for (int b=0;b<nb[j].count;++b) {
+                int& reverse=index[start[j]+b];
+                if (reverse || nb[j].inds[b]!=i || nb[j].types[b]!=nb[i].my_type ||
+                    nb[j].dists[b]!=nb[i].dists[e]) continue;
+                const auto& v=nb[j].vecs[b];
+                if (v[0]!=-u[0] || v[1]!=-u[1] || v[2]!=-u[2]) continue;
+                index[start[i]+e]=++count;
+                reverse=-count;
+                break;
+            }
+        }
+        cache.resize(size_t(count)*stride);
+        features.resize(size_t(count)*width);
+    }
+    int key(int i,int e) const { return index.empty()?0:index[start[i]+e]; }
+    Dual* values(int key) { return key ? features.data()+size_t(std::abs(key)-1)*width : nullptr; }
+    State* entry(int key) { return cache.data()+size_t(std::abs(key)-1)*stride; }
+    State* radial(int key) { return entry(key)+rows+(key<0 ? axial : 0); }
+};
+
 struct Link {
     int dst, src;
     double partial, dot_partial;
@@ -36,21 +83,32 @@ struct Program {
         size_t barrier,begin;
         int count,first,rows,offset;
         const double* weights;
+        const State* paired;
+        int one,period;
     };
     std::vector<Projection> projections;
     std::vector<int> columns;
-    void project(int first,int rows,const int* features,int count,const double* coeff,int offset) {
+    void contract(Dual& out,const int* features,const double* w,int count) const {
+        for (int u=0;u<count;++u) {
+            const auto x=nodes[features[u]].x;
+            out.value+=w[u]*x.value;
+            out.dot+=w[u]*x.dot;
+        }
+    }
+    void project(int first,int rows,const int* features,int count,const double* coeff,int offset,
+                 const State* paired=nullptr,int one=0,const int* reverse_d=nullptr,int period=1) {
         if (record) {
-            projections.push_back({links.size(),columns.size(),count,first,rows,offset,coeff+offset});
-            columns.insert(columns.end(),features,features+count);
+            projections.push_back({links.size(),columns.size(),count,first,rows,offset,coeff+offset,paired,one,period});
+            columns.insert(columns.end(),features,features+count*period);
+            if (one) columns.insert(columns.end(),reverse_d,reverse_d+one);
         }
         for (int r=0;r<rows;++r) {
             Dual& out=nodes[first+r].x;
             const auto w=coeff+offset+r*count;
-            for (int u=0;u<count;++u) {
-                const auto x=nodes[features[u]].x;
-                out.value+=w[u]*x.value;
-                out.dot+=w[u]*x.dot;
+            contract(out,features+(r%period)*count,w,paired?one:count);
+            if (paired) {
+                out.value+=paired[r].x.value;
+                out.dot+=paired[r].x.dot;
             }
         }
     }
@@ -118,15 +176,28 @@ struct Program {
             replay(it->barrier);
             for (int r=0;r<it->rows;++r) {
                 const Dual a=nodes[it->first+r].adj;
-                for (int u=0;u<it->count;++u) {
-                    const int k=r*it->count+u,node=columns[it->begin+u];
+                auto propagate=[&](int u,int node,Dual z) {
+                    const int k=r*it->count+u;
                     const double w=it->weights[k];
-                    seed(node,{a.value*w,a.dot*w});
+                    seed(node,{z.value*w,z.dot*w});
                     if (gradient) {
                         const Dual x=nodes[node].x;
-                        (*gradient)[it->offset+k]+=a.value*x.value+a.dot*x.dot;
+                        (*gradient)[it->offset+k]+=z.value*x.value+z.dot*x.dot;
                     }
+                };
+                Dual both=a;
+                if (it->paired) {
+                    const Dual previous=it->paired[r].adj;
+                    for (int u=0;u<it->one;++u) {
+                        propagate(u,columns[it->begin+u],a);
+                        propagate(u,columns[it->begin+it->count+u],previous);
+                    }
+                    both.value+=previous.value;
+                    both.dot+=previous.dot;
                 }
+                const auto begin=it->begin+(r%it->period)*it->count;
+                for (int u=it->one;u<it->count;++u)
+                    propagate(u,columns[begin+u],both);
             }
         }
         replay(0);
@@ -220,11 +291,30 @@ struct ChannelTape {
         }
     }
     void apply(Program& p,const int axis[3],const int* y,const std::vector<Moment>& zi,
-               const std::vector<Moment>& zj,const int* recv,int* f) {
+               const std::vector<Moment>& zj,const int* recv,int* f,Dual* shared) {
         if (plan.pairs.empty()) return;
         std::copy_n(f,s*plan.rank,send.begin());
         prepare(p,axis,y,zi,left);
         prepare(p,axis,y,zj,right);
+        // For a paired bond the first visit evaluates the bilinear forms
+        // and caches their coupled columns. The reverse visit needs only
+        // the two endpoint partials. All operations between each product
+        // and the restored column are linear, so no product replay is needed.
+        auto add_term=[&](int& sum,int a,int b,double w) {
+            if (!shared) {
+                sum=p.add(sum,p.product(a,b,w));
+                return;
+            }
+            if (!sum) sum=p.leaf(0.);
+            const auto x=p.nodes[a].x,z=p.nodes[b].x;
+            if (p.record) {
+                p.link(sum,a,w*z.value,w*z.dot);
+                p.link(sum,b,w*x.value,w*x.dot);
+            } else {
+                p.nodes[sum].x.value+=w*x.value*z.value;
+                p.nodes[sum].x.dot+=w*(x.dot*z.value+x.value*z.dot);
+            }
+        };
         plan.visit([&](const CrossPlan::Pair& d,int a,int b,int idx) {
             const int j=d.j,h=d.h,u=(j-1)*plan.rank+a,v=(h-1)*plan.rank+b;
             const auto& table=sus2_azimuth::table(j);
@@ -233,14 +323,17 @@ struct ChannelTape {
             const auto& low_j=right[id(j,j,a)];
             const auto& high_i=left[id(j,h,b)];
             const auto& high_j=right[id(j,h,b)];
-            int q[5]={p.add(p.product(recv[u],send[v],.5),p.product(recv[v],send[u],.5))};
+            int q[5]={};
+            add_term(q[0],recv[u],send[v],.5);
+            add_term(q[0],recv[v],send[u],.5);
             for (int t=0;t<j;++t) {
                 auto dot = [&](const Arm& x,const Arm& z) {
                     int sum=0;
                     for (int m=0;m<=2*j;++m)
-                        sum=p.add(sum,p.product(x.power[t][m],z.power[t][m]));
-                    return t ? p.scale(sum,norm)
-                             : p.add(p.scale(sum,norm),p.product(x.axial,z.axial,-norm*norm));
+                        add_term(sum,x.power[t][m],z.power[t][m],1.);
+                    sum=p.scale(sum,norm);
+                    if (!t) add_term(sum,x.axial,z.axial,-norm*norm);
+                    return sum;
                 };
                 const int both=p.add(dot(low_i,high_j),p.scale(dot(high_i,low_j),(h-j)%2 ? -1. : 1.));
                 for (int m=1;m<=j;++m) {
@@ -252,7 +345,12 @@ struct ChannelTape {
                 int value=0;
                 for (int m=0;m<=j;++m) if (d.block.matrix[m][k]!=0.)
                     value=p.add(value,p.scale(q[m],d.block.matrix[m][k]));
-                f[idx+k*d.stride]=value;
+                const int col=idx+k*d.stride;
+                f[col]=value;
+                if (shared) {
+                    if (p.record) p.nodes[value].x=shared[col];
+                    else shared[col]=p.nodes[value].x;
+                }
             }
         });
     }
@@ -316,8 +414,16 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     const int axial_width=J*G;
     const bool cross_channels=DirectionalChannelsCross();
     ChannelTape channel_tape(DirectionalGateLimits(),J,G);
+    const bool cross_training=cross_channels && gradient;
+    const char* option=cross_training ? std::getenv("SUS2_SL_CROSS_TRAIN") : nullptr;
+    const bool both=cross_training && (!option || !*option || !std::strcmp(option,"both"));
+    const bool fused_dense=both || (option && !std::strcmp(option,"dense"));
+    const bool paired=both || (option && !std::strcmp(option,"pair"));
     const int response_width=cross_channels ? DirectionalChannelWidth() : DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())*G
         : axial_width*(DirectionalGateTransverse() ? 2 : 1);
+    MatchedBonds bonds(neighborhoods,P,axial_width,response_width,paired && !request.penalty && !channel_tape.plan.pairs.empty());
+    std::vector<Dual> first_signal(bonds.cache.empty()?0:P);
+    std::vector<int> scalar_nodes(fused_dense?Q:0);
     using Moment=std::array<int,9>;
     std::vector<Moment> endpoint_i(DirectionalGateCross() ? axial_width : 0),endpoint_j(endpoint_i.size());
     std::vector<int> recv(DirectionalGateJoint() ? axial_width : 0);
@@ -360,18 +466,36 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             }
         }
     };
+    // Each radial bank is a [output,k,n] tensor applied to [k,n].
+    // Use one rectangular primitive per l and bank with k-periodic inputs.
+    std::vector<int> bank(fused_dense?K*N:0);
+    auto mix_basis=[&](int l,int rows,int offset) {
+        if (!fused_dense) return 0;
+        for (int k=0;k<K;++k) {
+            const int start=mu_to_radial_eval_block_[k*L+l]*N;
+            std::copy_n(raw.data()+start,N,bank.data()+k*N);
+        }
+        const int first=p.leaf(0.);
+        for (int i=1;i<rows*K;++i) p.leaf(0.);
+        p.project(first,rows*K,bank.data(),N,regression_coeffs.data(),offset+l*rows*K*N,
+                  nullptr,0,nullptr,K);
+        return first;
+    };
     auto inner_radial = [&](int first,int second,int begin,int end) {
-        for (int l=begin;l<end;++l) for (int g=0;g<G;++g) {
-            int s=0;
-            for (int k=0;k<K;++k) {
-                const int mu=k*L+l, offset=mu_to_radial_eval_block_[mu]*N;
-                int row=0;
-                for (int n=0;n<N;++n)
-                    accumulate(row,param(EffectInnerMixCoeffOffset()+((l*G+g)*K+k)*N+n),raw[offset+n],1);
-                accumulate(s,row,p.product(param(TwoLayerGateTypeCoeffIndex(first,mu)),
-                                           param(TwoLayerGateTypeCoeffIndex(second,mu))),1);
+        for (int l=begin;l<end;++l) {
+            const int first_row=mix_basis(l,G,EffectInnerMixCoeffOffset());
+            for (int g=0;g<G;++g) {
+                int s=0;
+                for (int k=0;k<K;++k) {
+                    const int mu=k*L+l, offset=mu_to_radial_eval_block_[mu]*N;
+                    int row=first_row ? first_row+g*K+k : 0;
+                    if (!first_row) for (int n=0;n<N;++n)
+                        accumulate(row,param(EffectInnerMixCoeffOffset()+((l*G+g)*K+k)*N+n),raw[offset+n],1);
+                    accumulate(s,row,p.product(param(TwoLayerGateTypeCoeffIndex(first,mu)),
+                                               param(TwoLayerGateTypeCoeffIndex(second,mu))),1);
+                }
+                radial[l*G+g]=s;
             }
-            radial[l*G+g]=s;
         }
     };
     auto geometry = [&](int i,const Neighborhood& nb,int e) {
@@ -435,22 +559,48 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             const int radius=geometry(i,nb,e);
             basis(nb.my_type,nb.types[e],true,nb.dists[e],radius);
             inner_radial(nb.my_type,nb.types[e],0,L);
+            // Each ordered exclusion already exists in the inner gate.
+            // Seed its two-end contribution here on the usual gate replay.
+            if (const int match=bonds.key(i,e)) {
+                State* saved=bonds.radial(match);
+                for (int f=0;f<axial_width;++f) {
+                    const int id=radial[G+f];
+                    if (replay) p.seed(id,saved[f].adj);
+                    else saved[f].x=p.nodes[id].x;
+                }
+            }
             for (int l=0;l<L;++l) for (int g=0;g<G;++g) for (int m=-l;m<=l;++m)
                 accumulate(moment[TwoLayerGateKRankBasicIndex(g,l,m)],radial[l*G+g],y[l*l+l+m],1);
         }
         products(sh_products_,two_layer_gate_k_rank_product_begin_,two_layer_gate_k_rank_product_end_);
         const int start=adaptive ? AdaptiveRadialWeightOffset() : TwoLayerGateWeightOffset();
         const bool bottleneck=EffectGateTanhProjection();
-        for (int row=0;row<(bottleneck ? K : P);++row) {
-            int acc=0;
-            for (int q=0;q<Q;++q)
-                accumulate(acc,param(start+row*Q+q),moment[TwoLayerGateScalarMomentIndexUnchecked(q)],1);
-            if (bottleneck) hidden[row]=p.activate(acc);
-            else signal[row]=adaptive && AdaptiveRadialTanh() ? p.activate(acc) : acc;
-        }
-        if (bottleneck) for (int mu=0;mu<P;++mu) {
-            signal[mu]=0;
-            for (int k=0;k<K;++k) accumulate(signal[mu],param(start+K*Q+mu*K+k),hidden[k],1);
+        if (fused_dense) {
+            // Keep the existing order of physical rows and the original
+            // scalar-vector activation. Record one rectangular map instead
+            // of a parameter leaf, product and sum for every coefficient.
+            for (int q=0;q<Q;++q) scalar_nodes[q]=moment[TwoLayerGateScalarMomentIndexUnchecked(q)];
+            auto dense=[&](int offset,int rows,int cols,const int* input,std::vector<int>& output) {
+                for (int a=0;a<rows;++a) output[a]=p.leaf(0.);
+                p.project(output.front(),rows,input,cols,regression_coeffs.data(),offset);
+            };
+            if (bottleneck) {
+                dense(start,K,Q,scalar_nodes.data(),hidden);
+                for (int k=0;k<K;++k) hidden[k]=p.activate(hidden[k]);
+                dense(start+K*Q,P,K,hidden.data(),signal);
+            } else dense(start,P,Q,scalar_nodes.data(),signal);
+        } else {
+            for (int row=0;row<(bottleneck ? K : P);++row) {
+                int acc=0;
+                for (int q=0;q<Q;++q)
+                    accumulate(acc,param(start+row*Q+q),moment[TwoLayerGateScalarMomentIndexUnchecked(q)],1);
+                if (bottleneck) hidden[row]=p.activate(acc);
+                else signal[row]=adaptive && AdaptiveRadialTanh() ? p.activate(acc) : acc;
+            }
+            if (bottleneck) for (int mu=0;mu<P;++mu) {
+                signal[mu]=0;
+                for (int k=0;k<K;++k) accumulate(signal[mu],param(start+K*Q+mu*K+k),hidden[k],1);
+            }
         }
         State* local=state.data()+size_t(i)*width;
         auto publish = [&](int offset,int node) {
@@ -469,10 +619,21 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         const int first=nb.my_type, second=nb.types[e];
         const int radius=geometry(i,nb,e);
         const double r=nb.dists[e];
-        // Re-evaluate the reverse ordered pair. Index-based removal would
-        // also remove other images of the same atom in periodic cells.
-        basis(second,first,true,r,radius);
-        inner_radial(second,first,1,J+1);
+        const int match=bonds.key(i,e);
+        const size_t mark=p.nodes.size();
+        if (match>0) p.record=false;
+        // Reuse the specific image already used in the node gate. If no
+        // exact reverse is certified, evaluate its ordered radial directly.
+        auto exclusion=[&](int key,int a,int b) {
+            if (key) {
+                State* saved=bonds.radial(key);
+                for (int f=0;f<axial_width;++f) radial[G+f]=p.bind(saved[f]);
+            } else {
+                basis(a,b,true,r,radius);
+                inner_radial(a,b,1,J+1);
+            }
+        };
+        exclusion(-match,second,first);
         int axis[3]={};
         if (DirectionalGateAzimuth() && J>1) {
             const double scale=1.0/RDM0Angular::PoleValue(1);
@@ -562,29 +723,54 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         if (DirectionalGateJoint()) {
             // The receiver uses +n and the forward ordered pair, even when
             // the other endpoint is a periodic image of the same atom.
-            basis(first,second,true,r,radius);
-            inner_radial(first,second,1,J+1);
+            exclusion(match,first,second);
             for (int f=0;f<axial_width;++f)
                 recv[f]=p.add(recv[f],p.scale(radial[G+f],-1.));
             if (cross_channels)
-                channel_tape.apply(p,axis,y.data(),endpoint_i,endpoint_j,recv.data(),direction.data());
+                channel_tape.apply(p,axis,y.data(),endpoint_i,endpoint_j,recv.data(),direction.data(),bonds.values(match));
             else for (int j=1;j<=J;++j) for (int h=j;h<=J;++h) for (int g=0;g<G;++g) {
                 const int a=(j-1)*G+g,b=(h-1)*G+g;
                 direction[sus2_azimuth::first_polar(J,j,h)*G+g]=p.add(
                     p.product(direction[a],recv[b],.5),p.product(direction[b],recv[a],.5));
             }
         }
-        for (int row=0;row<P;++row) {
-            // Effect node signals are k-major. Its serialized directional
-            // matrix and every Adaptive projected layout are ell-major.
-            const int slot=adaptive ? row : (row%K)*L+row/K;
-            int response=p.bind(source[G*H+slot]);
-            if (!cross_channels) for (int u=0;u<response_width;++u)
-                accumulate(response,param(DirectionalGateWeightOffset()+row*response_width+u),direction[u],1);
-            signal[row]=response;
+        if (match>0) {
+            State* saved=bonds.entry(match);
+            const int one=channel_tape.plan.one;
+            for (int row=0;row<P;++row) {
+                const int slot=(row%K)*L+row/K;
+                Dual out=source[G*H+slot].x;
+                const double* w=regression_coeffs.data()+DirectionalGateWeightOffset()+row*response_width;
+                p.contract(out,direction.data(),w,one);
+                p.contract(saved[row].x,direction.data()+one,w+one,response_width-one);
+                out.value+=saved[row].x.value;
+                out.dot+=saved[row].x.dot;
+                first_signal[row]=out;
+            }
+            // Primal-only angular nodes are dead. Reverse will differentiate
+            // the opposite representation of this bond once for both seeds.
+            p.nodes.resize(mark);
+            p.record=true;
+            for (int row=0;row<P;++row) {
+                const int slot=(row%K)*L+row/K;
+                const int node=signal[row]=p.bind(source[G*H+slot]);
+                p.nodes[node].x=first_signal[row];
+                p.sources.emplace_back(node,saved+row);
+            }
+        } else {
+            for (int row=0;row<P;++row) {
+                // Effect node signals are k-major. Its serialized directional
+                // matrix and every Adaptive projected layout are ell-major.
+                const int slot=adaptive ? row : (row%K)*L+row/K;
+                int response=p.bind(source[G*H+slot]);
+                if (!cross_channels) for (int u=0;u<response_width;++u)
+                    accumulate(response,param(DirectionalGateWeightOffset()+row*response_width+u),direction[u],1);
+                signal[row]=response;
+            }
+            if (cross_channels)
+                p.project(signal[0],P,direction.data(),response_width,regression_coeffs.data(),DirectionalGateWeightOffset(),
+                          match<0?bonds.entry(match):nullptr,match<0?channel_tape.plan.one:0,recv.data());
         }
-        if (cross_channels)
-            p.project(signal[0],P,direction.data(),response_width,regression_coeffs.data(),DirectionalGateWeightOffset());
         if (request.penalty) {
             const double norm=(*request.penalty_weights)[second];
             for (int l=0;l<L;++l) for (int k=0;k<K;++k) {
@@ -596,31 +782,34 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             return;
         }
         basis(first,second,false,r,radius);
-        for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
-            int total=0;
-            for (int k=0;k<K;++k) {
-                const int mu=k*L+l, offset=mu_to_radial_eval_block_[mu]*N;
-                int row=0;
-                for (int n=0;n<N;++n) {
-                    const int idx=((l*O+o)*K+k)*N+n;
-                    int w=param(TwoLayerGateRadialMixingCoeffOffset()+idx);
-                    if (adaptive) for (int t=0;t<AdaptiveRadialLatentCount();++t) {
-                        const int amplitude=AdaptiveRadialAmplitudeOffset()+AdaptiveRadialAmplitudeLocal(second,idx,t);
-                        accumulate(w,param(amplitude),signal[AdaptiveRadialProjectionRow(idx,t)],1);
+        for (int l=0;l<L;++l) {
+            const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset());
+            for (int o=0;o<O;++o) {
+                int total=0;
+                for (int k=0;k<K;++k) {
+                    const int mu=k*L+l, offset=mu_to_radial_eval_block_[mu]*N;
+                    int row=first_row ? first_row+o*K+k : 0;
+                    if (!first_row) for (int n=0;n<N;++n) {
+                        const int idx=((l*O+o)*K+k)*N+n;
+                        int w=param(TwoLayerGateRadialMixingCoeffOffset()+idx);
+                        if (adaptive) for (int t=0;t<AdaptiveRadialLatentCount();++t) {
+                            const int amplitude=AdaptiveRadialAmplitudeOffset()+AdaptiveRadialAmplitudeLocal(second,idx,t);
+                            accumulate(w,param(amplitude),signal[AdaptiveRadialProjectionRow(idx,t)],1);
+                        }
+                        accumulate(row,raw[offset+n],w,1);
                     }
-                    accumulate(row,raw[offset+n],w,1);
+                    int neighbor=param(OuterTypeCoeffIndex(second,mu));
+                    if (!adaptive)
+                        accumulate(neighbor,param(TwoLayerGateAdditiveCoeffIndex(second,mu)),signal[l*K+k],1);
+                    accumulate(total,row,p.product(param(OuterTypeCoeffIndex(first,mu)),neighbor),1);
                 }
-                int neighbor=param(OuterTypeCoeffIndex(second,mu));
-                if (!adaptive)
-                    accumulate(neighbor,param(TwoLayerGateAdditiveCoeffIndex(second,mu)),signal[l*K+k],1);
-                accumulate(total,row,p.product(param(OuterTypeCoeffIndex(first,mu)),neighbor),1);
-            }
-            for (int m=-l;m<=l;++m) {
-                const int h=l*l+l+m;
-                int angular=y[h];
-                if (l>0 && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
-                    accumulate(angular,param(TensorMessageCoeffIndex(l,o,g)),p.bind(source[g*H+h]),1);
-                accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],total,angular,1);
+                for (int m=-l;m<=l;++m) {
+                    const int h=l*l+l+m;
+                    int angular=y[h];
+                    if (l>0 && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
+                        accumulate(angular,param(TensorMessageCoeffIndex(l,o,g)),p.bind(source[g*H+h]),1);
+                    accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],total,angular,1);
+                }
             }
         }
     };
