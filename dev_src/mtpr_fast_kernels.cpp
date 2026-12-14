@@ -1292,7 +1292,10 @@ const Neighborhoods::StaticSHGeomCache* MLMTPR::EnsureStaticSHGeomCache(
 // ============================================================================
 void MLMTPR::RefreshFastSHCaches()
 {
+	// The linear gate chain assumes one W(mu,q). The tanh down/up projection
+	// needs the atom-dependent Jacobian and curvature in the general path.
 	if (FastSHDisabledByEnv() || !is_sh_potential_ || p_RadialBasis == nullptr
+        || EffectGateTanhProjection()
         || OuterUsesAdaptiveRadialCoefficients() || OuterUsesPureRadialMatrix()
         || DirectionalGateLMax() || JointReadoutEnabled() || tensor_message_lmax_
         || TwoLayerGateReadoutEnabled() || TwoLayerResidualEnabled()
