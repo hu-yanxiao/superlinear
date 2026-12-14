@@ -196,13 +196,14 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     print(name, "B count", expected, "EFS change", diff, report.split("abs_err=")[-1].strip())
     if name == "full":
         # A topology with element initialization may store its metadata
-        # before the species head. Never silently substitute default weights.
+        # before either readout field. Never silently substitute default weights.
         before = predict(model, tmp / "cluster.cfg")
         metadata = "scaling_elements = {O, V}\nscaling_init = element-radii\n"
-        moved = text.replace("species_coeffs =", metadata + "species_coeffs =", 1)
-        assert moved != text
-        model.write_text(moved)
-        assert compare(predict(model, tmp / "cluster.cfg"), before) < 1e-10
+        for key in ("species_coeffs =", "moment_coeffs ="):
+            moved = text.replace(key, metadata + key, 1)
+            assert moved != text
+            model.write_text(moved)
+            assert compare(predict(model, tmp / "cluster.cfg"), before) < 1e-10
         for bad in (re.sub(r"(?m)^species_coeffs = .*$", "", moved),
                     re.sub(r"(?m)^moment_coeffs = .*$", "", moved),
                     moved + "\nspecies_coeffs = {1, 1}\n"):

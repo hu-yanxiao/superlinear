@@ -4865,6 +4865,7 @@ void MLMTPR::Load(const string& filename)
 	std::map<std::string,int> joint_fields;
 	std::string metadata_line;
 	int scaling_init_fields=0, scaling_element_fields=0;
+	bool declared_linear_readout = false;
 	int legacy_outer_channel_fields = 0, legacy_outer_radial_fields = 0, grouped_block_fields=0;
 	int directional_fields = 0;
 	const char* directional_names[] = {"directional_gate_l_max", "directional_gate_limits",
@@ -4891,6 +4892,8 @@ void MLMTPR::Load(const string& filename)
 			if (key == "species_coeffs") ++directional_species_fields;
 			if (key == "moment_coeffs") ++directional_moment_fields;
 		}
+		if (key == "species_coeffs" || key == "moment_coeffs")
+			declared_linear_readout = true;
 		if (key == "scaling_elements") {
 			if (++scaling_element_fields != 1) ERROR("Duplicate scaling_elements metadata");
 			scaling_elements_ = ScalingInitialization::Elements(metadata_line.substr(equals+1), true);
@@ -6884,13 +6887,20 @@ void MLMTPR::Load(const string& filename)
 			AbsorbOuterKRank1WeightsIntoRadialCoeffs();
 		}
 
-	if (directional_version) {
-		// Some Python exports put the optional scaling metadata immediately
-		// before the readout. Both fields have already been parsed above.
+	// The PT writer can put scaling metadata before the readout. Native
+	// files normally put it at EOF. Its contents and uniqueness were
+	// already checked in the metadata pass. Consume only these two keys.
+	auto skip_scaling_metadata = [&]() {
 		while (tmpstr == "scaling_elements" || tmpstr == "scaling_init") {
 			std::getline(ifs, metadata_line);
-			if (!(ifs >> tmpstr)) { tmpstr.clear(); break; }
+			if (!(ifs >> tmpstr)) {
+				tmpstr.clear();
+				break;
+			}
 		}
+	};
+	skip_scaling_metadata();
+	if (directional_version) {
 		const int expected = has_shift_coeffs || directional_species_fields || directional_moment_fields ? 1 : 0;
 		if (directional_species_fields != expected || directional_moment_fields != expected ||
 		    (expected && tmpstr != "species_coeffs"))
@@ -6898,6 +6908,8 @@ void MLMTPR::Load(const string& filename)
 	}
 	if (tmpstr != "species_coeffs")
 	{
+		if (declared_linear_readout)
+			ERROR("Cannot reach declared species_coeffs and moment_coeffs in model");
 		inited = false;
 		//cout << "Linear coeffs not found, initializing defaults, species_count = " << species_count << endl;
 		linear_coeffs.resize(LinearCoeffCount());
@@ -6921,7 +6933,7 @@ void MLMTPR::Load(const string& filename)
 
 
 		ifs >> tmpstr;
-
+		skip_scaling_metadata();
 		if (tmpstr != "moment_coeffs")
 			ERROR("Cannot read linear coeffs");
 
