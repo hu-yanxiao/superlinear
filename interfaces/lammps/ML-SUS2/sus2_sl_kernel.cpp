@@ -70,6 +70,10 @@ template<bool Derivatives>
 void low_harmonics(const std::array<double,3>& edge,double r,int L,std::vector<double>& v,std::vector<double>& d) {
  const int count=(L+1)*(L+1); v.resize(count); if(Derivatives)d.resize(3*count);
  const double ir=1.0/r,x=edge[0]*ir,y=edge[1]*ir,z=edge[2]*ir;
+ if(L>=4) {
+   fast_ops::eval_real_sh_scalar<Derivatives>(x,y,z,ir,L,v.data(),d.data());
+   return;
+ }
  {
   v[0]=0.28209479177387814;
   if(Derivatives){
@@ -258,6 +262,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
     channel_response_.reset(new directional_gate::ChannelResponse(limits.text(),gate_rank_));
     dir_features_.resize(limits.CrossWidth(gate_rank_));
     pair_cross_=effect_option("SUS2_SL_CPU_FAST") && effect_option("SUS2_SL_PAIR_CROSS");
+    project_cross_=effect_option("SUS2_SL_CROSS_PROJECTION");
     dir_opposite_.resize(channel_response_->plan.one);
    } else dir_features_.resize(blocks*gate_rank_);
    dir_signal_.resize(adaptive_mix?adaptive_->projection_width():m.radial_funcs);
@@ -327,7 +332,15 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
  if(mix_) {
    mix_->configure(m,s,n);
    const auto option=std::getenv("SUS2_SL_CPU_FAST");
-   mix_->enable_fusion(!blocked_ && (!option || std::string(option)=="1") && m==RadialTableMode::Direct);
+   bool pack=false;
+#if defined(SUS2_SL_MKL_ILP64) || defined(SUS2_SL_CBLAS)
+   const char* use=std::getenv("SUS2_SL_CROSS_BATCH");
+   if(use && std::strcmp(use,"0") && std::strcmp(use,"1"))
+     throw std::runtime_error("SUS2_SL_CROSS_BATCH must be 0 or 1");
+   pack=channel_response_ && step_radial_cache_enabled_ && step_radial_budget_ &&
+        (!use || std::strcmp(use,"0"));
+#endif
+   mix_->enable_fusion(!blocked_ && (!option || std::string(option)=="1") && m==RadialTableMode::Direct,pack);
    fuse_mix_=m==RadialTableMode::Direct && mix_->can_fuse();
  }
  if(mix_){
@@ -500,7 +513,7 @@ void Kernel::pair_local_images(){
 // available i -> j harmonics (and their derivatives) to the opposite ray.
 // The self term uses the ordered reverse pair, even for periodic self images.
 void Kernel::directional_forward(const Edge&e,double r,const double* y,bool derivatives,
-                                 const double* direct,const double* opposite,double* mirrored){
+                                 const double* direct,const double* opposite,double* mirrored,bool features_only){
  const auto count=std::size_t(dir_lmax_)*gate_rank_;
  // The current edge's inner response has already been evaluated. Only
  // equal species are guaranteed to share the ordered reverse warp.
@@ -525,7 +538,7 @@ void Kernel::directional_forward(const Edge&e,double r,const double* y,bool deri
       dir_self_.data(),y,dir_features_.data(),dir_polar_.data(),dir_forward_.data());
   const int width=static_cast<int>(dir_features_.size());
   const int one=channel_response_->plan.one;
-  for(std::size_t row=0;row<dir_signal_.size();++row){
+  if(!features_only)for(std::size_t row=0;row<dir_signal_.size();++row){
     const double* w=dir_weights_.data()+row*width;
     const double common=directional_gate::project_row(w+one,dir_features_.data()+one,width-one);
     dir_signal_[row]=common+directional_gate::project_row(w,dir_features_.data(),one);
@@ -547,21 +560,25 @@ void Kernel::directional_forward(const Edge&e,double r,const double* y,bool deri
 }
 
 void Kernel::directional_reverse(const Edge&e,double r,const double* y,const double* dy,
-                                 std::array<double,3>& gradient,const double* first_seed){
+                                 std::array<double,3>& gradient,const double* first_seed,const double* projected){
  const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
         dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr,dir_frame_};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
  double dr;
  if(channel_response_){
   const auto width=dir_features_.size();
-  std::fill(dir_features_.begin(),dir_features_.end(),0.);
   const auto one=dir_opposite_.size();
+  if(projected){
+   std::copy_n(projected,width,dir_features_.data());
+   if(first_seed)std::fill_n(dir_features_.data(),one,0.);
+  }else std::fill(dir_features_.begin(),dir_features_.end(),0.);
   if(first_seed)std::fill(dir_opposite_.begin(),dir_opposite_.end(),0.);
-  for(std::size_t row=0;row<dir_seed_.size();++row){
+  if(!projected || first_seed)for(std::size_t row=0;row<dir_seed_.size();++row){
    const double* w=dir_weights_.data()+row*width;
    const double z=dir_seed_[row];
    for(std::size_t k=0;k<one;++k)dir_features_[k]+=z*w[k];
    if(first_seed)for(std::size_t k=0;k<one;++k)dir_opposite_[k]+=first_seed[row]*w[k];
+   if(projected)continue;
    const double sum=z+(first_seed?first_seed[row]:0.);
    for(std::size_t k=one;k<width;++k)dir_features_[k]+=sum*w[k];
   }
@@ -572,6 +589,8 @@ void Kernel::directional_reverse(const Edge&e,double r,const double* y,const dou
          y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient,dir_polar_.data());
  for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
 }
+
+#include "sus2_sl_cross_batch.inc"
 
 template<bool Gate,bool Reverse,bool AdaptiveMix>
 void Kernel::mix_edges(){
@@ -585,22 +604,28 @@ void Kernel::mix_edges(){
  const int pw=AdaptiveMix?adaptive_->projection_width():0;
  const bool tensor=AdaptiveMix && adaptive_->has_tensor();
  auto& array=Gate?(Reverse?gate_moment_adj_:gate_moments_):(Reverse?outer_adj_:outer_moments_);
- for(const auto&e:edges_){
+ const std::size_t cached=!Gate && mix_cache_stride_?mix_edge_cache_.size()/mix_cache_stride_:0;
+ const int tile=cached && project_cross_ ? dense::tile(static_cast<int>(std::min<std::size_t>(128,cached)),
+                    dir_features_.size(),dir_signal_.size(),projection_batch_) : 0;
+ if(!Reverse && tile)batch_cross_signals<false>(cached,tile);
+ const auto first_edge=!AdaptiveMix && mix_->cross_packed()?cached:0;
+ if(first_edge)batch_cross_outer<Reverse>(first_edge,tile!=0);
+ for(std::size_t ei=first_edge;ei<edges_.size();++ei){
+  const auto& e=edges_[ei];
   const double r=std::sqrt(e.d[0]*e.d[0]+e.d[1]*e.d[1]+e.d[2]*e.d[2]);
   if(r>=m.max_dist)continue;
   const int active=r<m.angular_max_dist?L:1;
-  const auto ei=static_cast<std::size_t>(&e-edges_.data());
   double *cache=mix_cache_stride_ && ei<mix_edge_cache_.size()/mix_cache_stride_
       ? mix_edge_cache_.data()+ei*mix_cache_stride_ : nullptr;
   // Long l=0 edges still query all directional orders of the source.
   const int angular=std::max(active,dir_lmax_+1);
   if(cache && Gate && !Reverse){
-   if(!adaptive_mode_ && angular<=4)low_harmonics<true>(e.d,r,angular-1,y_scratch_,dy_scratch_);
+   if(angular<=fast_ops::kMaxFastL+1)low_harmonics<true>(e.d,r,angular-1,y_scratch_,dy_scratch_);
    else harmonics<true>(e.d,angular-1,y_scratch_,dy_scratch_);
    std::copy_n(y_scratch_.data(),angular*angular,cache);
    std::copy_n(dy_scratch_.data(),3*angular*angular,cache+H);
   }else if(!cache){
-   if(!adaptive_mode_ && angular<=4)low_harmonics<Reverse>(e.d,r,angular-1,y_scratch_,dy_scratch_);
+   if(angular<=fast_ops::kMaxFastL+1)low_harmonics<Reverse>(e.d,r,angular-1,y_scratch_,dy_scratch_);
    else harmonics<Reverse>(e.d,angular-1,y_scratch_,dy_scratch_);
   }
   const double *y=cache?cache:y_scratch_.data(),*dy=cache?cache+H:dy_scratch_.data();
@@ -618,7 +643,9 @@ void Kernel::mix_edges(){
    saved=cache?cache+tail:nullptr;
    double* other=partner?mix_edge_cache_.data()+std::size_t(std::abs(partner)-1)*mix_cache_stride_:nullptr;
    if(partner<0)first_seed=other+tail;
-   if((Reverse || partner<0) && saved){
+   if(tile && saved){
+    std::copy_n(saved,ns,dir_signal_.data());
+   }else if((Reverse || partner<0) && saved){
     std::copy_n(saved,ns,dir_signal_.data());
     std::copy_n(saved+ns,nf,dir_self_dr_.data());
     if(dir_joint_)std::copy_n(saved+ns+nf,dir_polar_.size(),dir_polar_.data());
@@ -748,11 +775,12 @@ void Kernel::mix_edges(){
   if(!Gate && Reverse && dir_lmax_){
    // The first signal has been consumed. Its old storage can now hold
    // the seed needed at the second visit, with no second per-edge array.
-   if(partner>0)std::copy(dir_seed_.begin(),dir_seed_.end(),saved);
+   if(partner>0 || (tile && saved))std::copy(dir_seed_.begin(),dir_seed_.end(),saved);
    else directional_reverse(e,r,y,dy,gradient,first_seed);
   }
   if(Reverse)add_force(partial_,e,gradient);
  }
+ if(Reverse && tile)batch_cross_signals<true>(cached,tile);
 }
 // Project a tile of centers together. The product graph and readout
 // keep their own native indexing, even when graph nodes are repeated.
@@ -916,7 +944,9 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
 #endif
  if(mix_cache_enabled_){
   const std::size_t L=model_.lmax+1;
-  mix_cache_stride_=4*L*L+2*L*(gate_rank_+std::size_t(mix_->outer_stride())*outer_rank_);
+  mix_cache_stride_=4*L*L+2*L*gate_rank_;
+  mix_cache_stride_+=mix_->cross_packed() ? mix_->cross_basis_width()+L*outer_rank_
+                                          : 2*L*std::size_t(mix_->outer_stride())*outer_rank_;
   mix_cache_stride_+=dir_polar_.size()+dir_signal_.size()+std::size_t(dir_lmax_)*gate_rank_;
   const auto count=std::min(e.size(),step_radial_budget_/sizeof(double)/mix_cache_stride_);
   try{

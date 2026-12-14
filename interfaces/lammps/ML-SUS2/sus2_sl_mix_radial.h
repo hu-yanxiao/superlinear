@@ -6,6 +6,7 @@
 #include "sus2_sl_radial.h"
 #include "sus2_sl_model.h"
 #include <algorithm>
+#include <new>
 #include <cmath>
 #include <limits>
 #if __has_include("sus2_sl_warp.h")
@@ -140,12 +141,27 @@ class MixRadial {
   }
 
   void fused(double r,int ti,int tj,double* curves) {
-    if (!adaptive_) fused_impl<false,false>(r,ti,tj,curves);
+    if (cross_packed()) fused_impl<false,false,true>(r,ti,tj,curves);
+    else if (!adaptive_) fused_impl<false,false>(r,ti,tj,curves);
     else if (shared_n_) fused_impl<true,true>(r,ti,tj,curves);
     else fused_impl<true,false>(r,ti,tj,curves);
   }
 
-  template<bool Adaptive,bool SharedN>
+  // When each k uses the same warp across l, a split cutoff needs just
+  // two copies of the basis. LK retains independent values for each l.
+  int cross_shell(int l) const {
+    return by_k_ ? int(l && model_.max_dist!=model_.angular_max_dist) : l;
+  }
+  std::size_t cross_basis_width() const {
+    return 2*std::size_t(K_)*model_.radial_size*(1+cross_shell(L_-1));
+  }
+  bool cross_packed() const { return can_fuse() && cross_tile_!=0; }
+  int cross_tile() const { return cross_tile_; }
+  double* cross_buffer() { return cross_buffer_.data(); }
+  const double* cross_weights(int l) const {
+    return outer_by_o_.data()+std::size_t(l)*O_*K_*model_.radial_size;
+  }
+  template<bool Adaptive,bool SharedN,bool Packed=false>
   void fused_impl(double r,int ti,int tj,double* curves) {
     const int B=model_.radial_size,C=model_.species_count,F=K_*L_;
     const int nw=by_k_?K_:F;
@@ -169,7 +185,7 @@ class MixRadial {
       for(int w=0;w<nw;++w)x[w]=std::tanh(x[w]);
       for(int w=0;w<nw;++w)dx[w]*=1.-x[w]*x[w];
     }
-    std::fill_n(curves,2*(ng+width*L_),0.);
+    std::fill_n(curves,Packed?2*ng:2*(ng+width*L_),0.);
     for(int k=0;k<K_;++k)for(int l=0;l<L_;++l) {
       const int mu=k*L_+l,w=by_k_?k:mu;
       const double cutoff=l?model_.angular_max_dist:model_.max_dist;
@@ -190,6 +206,14 @@ class MixRadial {
       const auto a=std::size_t(l*K_+k)*B;
       double* g=curves+head*G_;
       contract_effect<true>((Adaptive ? inner4_ : inner_).data()+a*((G_+3)/4)*4,G_,gate_factor(ti,tj,mu),true,g,g+rows*G_);
+      if(Packed) {
+        if(!l || cross_shell(l)!=cross_shell(l-1)) {
+          auto* dest=curves+2*ng+2*std::size_t(B)*(cross_shell(l)*K_+k);
+          std::copy_n(rb_.data(),B,dest);
+          std::copy_n(dr_.data(),B,dest+B);
+        }
+        continue;
+      }
       double* v=curves+2*ng+head*width;
       double* d=v+rows*width;
       if(!Adaptive){
@@ -214,12 +238,35 @@ class MixRadial {
       }
     }
   }
-  void enable_fusion(bool enabled) {
+  void enable_fusion(bool enabled,bool pack=false) {
     enabled_=enabled;
+    cross_tile_=0;
     if(!can_fuse())return;
     const int B=model_.radial_size;
     warp_.resize(2*L_*K_); rb_.resize(B); dr_.resize(B); eta_.resize(K_);
     for(int k=0;k<K_;++k)eta_[k]=sus2_sl_warp::channel_eta(k,K_);
+    // Repacking a direct Effect outer layer adds a gather and a scatter.
+    // Reserve a tile only when at least eight rows fit in 1 MiB and the
+    // packed edge record uses at most 3/8 of the former outer storage
+    // (two arrays of L*K*O values). The ordinary path remains available.
+    if(pack && !adaptive_) {
+      const std::size_t w=std::size_t(B)*K_, row=w+O_+2*std::size_t(K_)*L_;
+      const auto tile=std::min<std::size_t>(128,1024*1024/sizeof(double)/row);
+      if(tile>=8 && 4*(cross_basis_width()+std::size_t(L_)*O_) <= 3*std::size_t(L_)*K_*O_) {
+        try {
+          cross_buffer_.resize(tile*row);
+          if(outer_by_o_.empty()) {
+            outer_by_o_.resize(std::size_t(L_)*O_*w);
+            for(int l=0;l<L_;++l)for(int a=0;a<O_;++a)
+              for(int k=0;k<K_;++k)for(int n=0;n<B;++n)
+                outer_by_o_[(std::size_t(l)*O_+a)*w+k*B+n]=packed_weight(false,l,k,n,a);
+          }
+          cross_tile_=static_cast<int>(tile);
+        } catch(const std::bad_alloc&) {
+          std::vector<double>().swap(cross_buffer_);
+        }
+      }
+    }
     if(!adaptive_ || !inner4_.empty())return;
     inner4_=inner_;
     transpose(inner4_,G_);
@@ -237,12 +284,13 @@ class MixRadial {
 
   std::size_t fusion_bytes() const {
     return sizeof(double)*(inner4_.capacity()+outer_by_o_.capacity()+amp_by_o_.capacity()+
-                          warp_.capacity()+eta_.capacity());
+                          warp_.capacity()+eta_.capacity()+cross_buffer_.capacity());
   }
  private:
   const Model &model_;
   bool enabled_=false,chebyshev_=false,asymmetric_=false;
-  std::vector<double> inner4_,outer_by_o_,amp_by_o_,warp_,eta_;
+  int cross_tile_=0;
+  std::vector<double> inner4_,outer_by_o_,amp_by_o_,warp_,eta_,cross_buffer_;
   const double* packed_inner()const {return adaptive_?inner4_.data():inner_.data();}
   void accumulate(double* __restrict v,double* __restrict d,
                   const double* __restrict src,double factor,int basis,int channels) const {

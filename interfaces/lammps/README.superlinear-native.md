@@ -96,9 +96,20 @@ error check. A zero table budget selects direct fallback behavior.
   On CPU a verified reverse image can share a two-endpoint contraction.
   One-sided signals, ordered type factors and edge exclusions retain their
   orientation. Missing reverse images and exhausted caches have a direct
-  path. The CUDA implementation resolves angular components about the
+  path. The CPU BLAS implementation projects batches of independent
+  or paired edges. A pair shares the symmetric columns and the sum of
+  their two seeds. The one-sided columns still have separate seeds.
+  For direct Effect with matching gate and outer warps, the outer pass
+  can retain basis values, slopes and projected rows instead of both
+  full radial tensors. This is selected when those arrays use at most
+  3/8 of the corresponding full tensors and at least eight rows fit
+  the 1 MiB tile. An uncached suffix follows the ordinary edge path.
+  The CUDA implementation resolves angular components about the
   edge axis, propagating both endpoint adjoints and the derivative of the
-  axis. The Kokkos backend rejects directional models.
+  axis. Equal cutoffs and a shared scaling map (K or pair) allow
+  CUDA to form the warp and envelope once per k. With split cutoffs
+  or independent angular scales it keeps the full bank. The Kokkos
+  backend rejects directional models.
 * **Asymmetric warp.** The channel index `k` selects the fixed asymmetry.
   Even when two channels have the same fitted slope and shift, their
   evaluation blocks may differ. Contributions are summed into the original
@@ -141,7 +152,9 @@ list, MPI buffers and other working storage. Each process has its own budget.
 | Native | `SUS2_SL_CROSS_PAIR_CACHE_MB=32` | Bound paired responses and adjoints |
 | LAMMPS CPU | `SUS2_SL_CPU_FAST=0` | Disable packed and fused CPU paths |
 | LAMMPS CPU | `SUS2_SL_PAIR_CROSS=0` | Evaluate each directed edge independently |
-| LAMMPS CPU | `SUS2_SL_GATE_BATCH=0` | Disable tiled projection GEMMs |
+| LAMMPS CPU | `SUS2_SL_CROSS_PROJECTION=0` | Disable the tiled 1.24 directional projection |
+| LAMMPS CPU | `SUS2_SL_CROSS_BATCH=0` | Retain full 1.24 Effect outer radial curves when caching |
+| LAMMPS CPU | `SUS2_SL_GATE_BATCH=0` | Disable both the scalar and directional tiled projections |
 | LAMMPS CPU | `SUS2_SL_STEP_RADIAL_CACHE_MB=128` | Bound the per-step cache. Zero recomputes radial work |
 | LAMMPS CUDA | `SUS2_SL_CUDA_STEP_MB=128` | Cap cached directional edge data. Zero recomputes. Values up to 128 are accepted |
 | LAMMPS CUDA | `SUS2_SL_CUDA_GRAPH_ROWS=0` | Disable grouped product rows |

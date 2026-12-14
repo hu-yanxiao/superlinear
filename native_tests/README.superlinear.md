@@ -151,3 +151,24 @@ python interfaces/lammps/tests/embedded_md_compare.py "$before_lmp" "$lmp" \
 For unusually stiff potentials, use `--lbfgs-initial-step` with
 `superlinear_mpi_train_check.py` to set the same first trial step in both
 executables. The test requires the requested number of accepted updates.
+
+To exercise the two CPU cross-channel contractions independently, choose
+a 1.24 Effect potential with direct K scaling, a common cutoff and enough
+cached neighbors for a tile. Repeat with LK and a split cutoff. Include
+a rank with unpaired ghost edges. The 1 MiB run should straddle the
+cache boundary for a large input. The same oracle checks all runs.
+
+```bash
+for setting in SUS2_SL_CROSS_PROJECTION=0 SUS2_SL_CROSS_BATCH=0 \
+               SUS2_SL_PAIR_CROSS=0 SUS2_SL_STEP_RADIAL_CACHE_MB=1 \
+               SUS2_SL_STEP_RADIAL_CACHE_MB=0 SUS2_SL_CPU_FAST=0
+do
+    env "$setting" python interfaces/lammps/tests/embedded_fast_check.py \
+      "$scratch/oracle" "$lmp" --device cpu --out "$scratch/$setting" \
+      --ranks 2 --redistribute --reload --case cross "$model" "$frame"
+done
+```
+
+For CUDA, compare both common and split cutoffs, then repeat the direct
+test with `SUS2_SL_CUDA_STEP_MB=0` and with a basis size not divisible
+by eight to reach the polynomial remainder.

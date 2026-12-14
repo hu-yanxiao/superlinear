@@ -4,7 +4,7 @@
 namespace {
 __host__ __device__ inline int mix_workspace(const DevModel& m,bool gate,bool back,bool include_panel=true) {
   const int rank=gate ? m.gate_rank : m.outer_rank;
-  int size=50+rank*m.H+4*m.F;
+  int size=50+rank*m.H+4*m.bank_width;
   if (!gate) {
     if (back) size+=m.mix.outputs;
     if (m.mix.j) {
@@ -151,14 +151,16 @@ void project_gate(CudaContext* c,int first,int stop) {
   }
 }
 
-// Form x, dx/dr, envelope and envelope slope once per (l,k). All rows
+// Form x, dx/dr, envelope and envelope slope once per shared k or (l,k). All rows
 // read the same bank. An angular cutoff never truncates the l=0 graph.
 template<bool Back>
 __device__ inline void mix_bank(double r,int ti,int tj,bool inner,double* bank) {
   const auto& m=c_dm;
   const bool separate=inner && m.gate_scal_size;
-  for(int mu=threadIdx.x;mu<m.F;mu+=32) {
-    const int k=mu/m.L,l=mu%m.L;
+  const int width=m.bank_width;
+  const bool shared=width==m.K;
+  for(int mu=threadIdx.x;mu<width;mu+=32) {
+    const int k=shared?mu:mu/m.L,l=shared?0:mu%m.L;
     const int block=m.scaling_mode==0 ? 0 : m.scaling_mode==1 ? l : m.scaling_mode==2 ? k : mu;
     const double rc=l ? m.mix.rc_angular : m.rc;
     double slope,shift,cf=0.,cd=0.;
@@ -175,16 +177,17 @@ __device__ inline void mix_bank(double r,int ti,int tj,bool inner,double* bank) 
       x=w.x; dx=w.first;
     }
     if(r<rc) eval_cutoff_dev(r,rc,m.cutoff_type,m.cutoff_p,cf,cd);
-    bank[mu]=x; bank[mu+m.F]=Back ? .5*dx*slope : 0.;
-    bank[mu+2*m.F]=cf*m.scaling; bank[mu+3*m.F]=Back ? cd*m.scaling : 0.;
+    bank[mu]=x; bank[mu+width]=Back ? .5*dx*slope : 0.;
+    bank[mu+2*width]=cf*m.scaling; bank[mu+3*width]=Back ? cd*m.scaling : 0.;
   }
   __syncwarp();
 }
 
 struct MixRecurrence {
   double x,dx,b,d,last,prev;
-  __device__ MixRecurrence(const double* bank,int mu) {
-    const int n=c_dm.F;
+  __device__ MixRecurrence(const double* bank,int mu,int k) {
+    const int n=c_dm.bank_width;
+    if (n==c_dm.K) mu=k;
     x=bank[mu]; dx=bank[mu+n];
     b=bank[mu+2*n]; d=bank[mu+3*n];
     last=prev=0.;
@@ -201,6 +204,32 @@ struct MixRecurrence {
   }
 };
 
+// Prefetch short runs of adjacent basis orders before the polynomial
+// recurrence consumes them. There is no restriction on R or on k, l,
+// and the final partial group follows exactly the same recurrence.
+template<bool Back>
+__device__ __forceinline__ void mix_weighted(MixRecurrence& b,
+    const double* w,int pitch,double& v,double& d) {
+  int n=0;
+  const int R=c_dm.R;
+  for(;n<=R-8;n+=8) {
+    double c[8];
+    #pragma unroll
+    for(int a=0;a<8;++a)c[a]=w[(n+a)*pitch];
+    #pragma unroll
+    for(int a=0;a<8;++a) {
+      v+=c[a]*b.b;
+      if(Back)d+=c[a]*b.d;
+      b.next<Back>(n+a);
+    }
+  }
+  for(;n<R;++n) {
+    v+=w[n*pitch]*b.b;
+    if(Back)d+=w[n*pitch]*b.d;
+    b.next<Back>(n);
+  }
+}
+
 template<bool Back>
 __device__ inline void mix_inner(int l,int g,int ti,int tj,const double* bank,double& v,double& d) {
   const auto& m=c_dm;
@@ -210,13 +239,9 @@ __device__ inline void mix_inner(int l,int g,int ti,int tj,const double* bank,do
     const double factor=m.effect_gate_type[ti*m.F+mu]*m.effect_gate_type[tj*m.F+mu];
     const int pitch=m.L*m.gate_rank;
     const double* w=m.mix_inner_c+l*m.gate_rank+g+std::size_t(k)*m.R*pitch;
-    MixRecurrence b(bank,mu);
+    MixRecurrence b(bank,mu,k);
     double r=0.,dr=0.;
-    for(int n=0;n<m.R;++n) {
-      r+=w[n*pitch]*b.b;
-      if(Back) dr+=w[n*pitch]*b.d;
-      b.next<Back>(n);
-    }
+    mix_weighted<Back>(b,w,pitch,r,dr);
     v+=factor*r;
     if(Back) d+=factor*dr;
   }
@@ -240,13 +265,15 @@ __device__ inline void mix_outer(int l,int o,int ti,int tj,const double* bank,
     const double a=m.effect_outer_type[ti*m.F+mu],b=m.effect_outer_type[tj*m.F+mu];
     const double add=(Adaptive || !m.gated) ? 0. : m.effect_gate_add[tj*m.F+mu];
     const double fac=(Adaptive || !m.gated) ? a*b : a*(b+add*(message[mu]+(delta?delta[l*m.K+k]:0.)));
-    MixRecurrence poly(bank,mu);
+    MixRecurrence poly(bank,mu,k);
     const int T=x.shared_n?x.lanes:1;
     const std::size_t bias=x.source_species?std::size_t(tj)*count:0;
     double value=0.,slope=0.;
-    for(int n=0;n<m.R;++n) {
-      double c=w[n*pitch];
-      if(Adaptive) {
+    if constexpr(!Adaptive) {
+      mix_weighted<Back>(poly,w,pitch,value,slope);
+    } else {
+      for(int n=0;n<m.R;++n) {
+        double c=w[n*pitch];
         const double* amp=x.amp+((bias+p)*m.R+n)*T*pitch+row;
         for(int t=0;t<T;++t) {
           const int idx=base+(x.shared_n?t:n);
@@ -259,10 +286,10 @@ __device__ inline void mix_outer(int l,int o,int ti,int tj,const double* bank,
             else dsignal[idx]+=z;
           }
         }
+        value+=c*poly.b;
+        if(Back) slope+=c*poly.d;
+        poly.next<Back>(n);
       }
-      value+=c*poly.b;
-      if(Back) slope+=c*poly.d;
-      poly.next<Back>(n);
     }
     v+=fac*value;
     if(Back) {
@@ -292,7 +319,7 @@ __device__ inline void adaptive_panel(const double* bank,int ti,int tj,
   for(int mu=threadIdx.x;mu<F;mu+=32) {
     const int k=mu/L,l=mu%L;
     const double scale=m.effect_outer_type[ti*F+mu]*m.effect_outer_type[tj*F+mu];
-    MixRecurrence poly(bank,mu);
+    MixRecurrence poly(bank,mu,k);
     for(int n=0;n<R;++n) {
       const int index=(k*R+n)*L+l;
       buf[index]=scale*poly.b;
@@ -610,7 +637,7 @@ __global__ void k_cooperative_mix(int nlocal,std::size_t ns,const int* type,cons
   constexpr bool directional=Directional;
   extern __shared__ double work[];
   double *y=work,*dy=y+25,*local=dy+25,*bank=local+width;
-  double *seed=bank+4*m.F,*delta=seed+(Back && !Gate ? x.outputs:0);
+  double *seed=bank+4*m.bank_width,*delta=seed+(Back && !Gate ? x.outputs:0);
   const bool gather=Back && x.gather;
   double* radial=gather ? delta+(directional?x.outputs:0) : nullptr;
   double* partial=gather && !Gate && !Adaptive && m.gated ? radial+rank*m.L : nullptr;

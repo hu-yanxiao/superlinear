@@ -61,7 +61,7 @@ constexpr double kPi = 3.141592653589793238462643383279502884;
 struct DevModel {
   CudaMixPlan mix;
   int C, lmax, L, H, K, F, R, M, nb, S;
-  int rb_type, cutoff_type, cutoff_p, scaling_mode;
+  int rb_type, cutoff_type, cutoff_p, scaling_mode, bank_width;
   double rc, rc2, scaling;
   bool gated, mix_basis, mix_tanh, species_readout, gate_readout_enabled, zbl_enabled;
   bool rank_fused_gate, rank_fused_outer, gate_type_all_ones, single_species_static;
@@ -3222,6 +3222,10 @@ CudaContext* cuda_create(const CudaModelDesc& desc, int device_id,
   dm.scaling_mode = desc.scaling_mode;
   dm.rc = desc.max_dist;
   dm.rc2 = desc.max_dist * desc.max_dist;
+  // Sharing over l is exact only for k-dependent (or global) scaling
+  // and a common envelope. The asymmetric warp still depends on k.
+  dm.bank_width = (dm.scaling_mode==2 || dm.scaling_mode==0)
+                  && dm.mix.rc_angular==dm.rc ? dm.K : dm.F;
   dm.scaling = desc.scaling;
   dm.gated = desc.gated;
   dm.mix_basis = desc.mix_basis;

@@ -91,8 +91,11 @@ class Kernel {
   std::vector<double> dir_opposite_;
   bool pair_cross_=false;
   void pair_local_images();
-  void directional_forward(const Edge&,double,const double*,bool,const double*,const double*,double*);
-  void directional_reverse(const Edge&,double,const double*,const double*,std::array<double,3>&,const double*);
+  template<bool Reverse> void batch_cross_outer(std::size_t,bool);
+  template<bool Reverse> void batch_cross_signals(std::size_t,int);
+  bool project_cross_=false;
+  void directional_forward(const Edge&,double,const double*,bool,const double*,const double*,double*,bool=false);
+  void directional_reverse(const Edge&,double,const double*,const double*,std::array<double,3>&,const double*,const double* = nullptr);
   // A bounded prefix of the directed edges shares Y, dY and radial curves
   // across gate/outer forward and reverse in a single MD force call.
   std::vector<double> mix_edge_cache_;
