@@ -358,6 +358,8 @@ void Neighborhoods::InitNbhs_RemoveGhostAtoms()
 void Neighborhoods::InitNbhs(const Configuration& cfg, const double _cutoff)
 {
 	const auto start_time = std::chrono::steady_clock::now();
+	sh_geom_cache_.Clear();
+	geom_uid_ = NextGeomUid();
 	if (nbhs.size() != 0)
 		nbhs.clear();
 
@@ -421,6 +423,7 @@ Neighborhoods::Neighborhoods(const Configuration& cfg, const double _cutoff)
 
 Neighborhoods::~Neighborhoods()
 {
+	sh_geom_cache_.Clear();
 	nbhs.clear();
 }
 

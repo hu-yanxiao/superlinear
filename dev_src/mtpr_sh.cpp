@@ -1866,11 +1866,15 @@ void MLMTPR::ContractEffectInnerBasis(int center, int neighbor,
 			const double* row = weights + ell*channels*k_stride + k*n_size;
 			for (int channel = 0; channel < channels; ++channel, row += k_stride) {
 				double value = 0.0, der = 0.0;
-				for (int n = 0; n < n_size; ++n)
-					value += row[n] * rb_vals[base + n];
-				if (ders != nullptr)
-					for (int n = 0; n < n_size; ++n)
+				if (ders != nullptr) {
+					for (int n = 0; n < n_size; ++n) {
+						value += row[n] * rb_vals[base + n];
 						der += row[n] * rb_ders[5*base + n];
+					}
+				} else {
+					for (int n = 0; n < n_size; ++n)
+						value += row[n] * rb_vals[base + n];
+				}
 				const int out = ell*channels + channel;
 				values[out] += scale * value;
 				if (ders != nullptr)
@@ -2024,6 +2028,11 @@ void MLMTPR::AccumulateEffectInnerParamGrad(const Neighborhood& nbh, int cache_a
 	const bool use_cache = HasTwoLayerEdgePrimitiveCache(cache_atom, true, true);
 	const bool decoupled = TwoLayerGateUsesDecoupledScaling();
 	std::vector<double> value_seed(channels), radial_seed(channels);
+	// A single derivative row for all compressed gate channels at fixed
+	// (ell,k). Accumulate coefficients in the same contiguous n loop.
+	std::vector<double> pull(2*n_size);
+	double* pv = pull.data();
+	double* pr = pv + n_size;
 	for (int j = 0; j < nbh.count; ++j) {
 		const int center = nbh.my_type, neighbor = nbh.types[j];
 		const Vector3& rvec = nbh.vecs[j];
@@ -2085,18 +2094,22 @@ void MLMTPR::AccumulateEffectInnerParamGrad(const Neighborhood& nbh, int cache_a
 				const double scale = center_coeff * neighbor_coeff;
 				double type_grad = 0.0, slope_grad = 0.0, shift_grad = 0.0;
 				int row = mix_offset + ell*channels*k_stride + k*n_size;
-				for (int channel = 0; channel < channels; ++channel, row += k_stride) {
-					const double av = value_seed[channel], ar = radial_seed[channel];
-					if (av == 0.0 && ar == 0.0)
-						continue;
-					for (int n = 0; n < n_size; ++n) {
-						const double vj = av*v[n] + ar*d[n];
-						const double w = regression_coeffs[row + n];
-						gradient[row + n] += scale * vj;
-						type_grad += w * vj;
-						slope_grad += w * (av*d[n_size + n] + ar*d[2*n_size + n]);
-						shift_grad += w * (av*d[3*n_size + n] + ar*d[4*n_size + n]);
+				std::fill(pull.begin(),pull.end(),0.);
+				for (int channel=0; channel<channels; ++channel,row+=k_stride) {
+					const double av=value_seed[channel],ar=radial_seed[channel];
+					if (av==0. && ar==0.) continue;
+					const double* w=regression_coeffs.data()+row;
+					double* dw=gradient+row;
+					for (int n=0;n<n_size;++n) {
+						pv[n]+=av*w[n];
+						pr[n]+=ar*w[n];
+						dw[n]+=scale*(av*v[n]+ar*d[n]);
 					}
+				}
+				for (int n=0;n<n_size;++n) {
+					type_grad+=pv[n]*v[n]+pr[n]*d[n];
+					slope_grad+=pv[n]*d[n_size+n]+pr[n]*d[2*n_size+n];
+					shift_grad+=pv[n]*d[3*n_size+n]+pr[n]*d[4*n_size+n];
 				}
 				gradient[center_index] += neighbor_coeff * type_grad;
 				gradient[neighbor_index] += center_coeff * type_grad;
@@ -2446,8 +2459,16 @@ void MLMTPR::BackpropSHProductRows(std::vector<double>& adjoints) const
 	}
 }
 
+void EvalRealSH_Export(const Vector3& rvec, double r, int lmax, double* values, double* ders)
+{
+	EvalRealSH(rvec, r, lmax, values, ders);
+}
+
 void MLMTPR::ClearTwoLayerEdgePrimitiveCache()
 {
+	fast_sh_.active_geom_cache = nullptr;
+	fast_sh_.static_cache_ready = false;
+	fast_sh_.basis_adj_valid = false;
 	pure_w_execution_.basis = false;
 	pure_w_execution_.edge_force = false;
 	pure_w_execution_.packed = false;
@@ -2656,6 +2677,8 @@ void MLMTPR::BuildTwoLayerEdgePrimitiveCache(const Neighborhoods& neighborhoods,
 	if (DisableTwoLayerEdgePrimitiveCache())
 		return;
 	if (!is_sh_potential_ || !two_layer_gate_enabled_)
+		return;
+	if (BuildTwoLayerEdgePrimitiveCacheFast(neighborhoods, need_derivatives, need_param_derivatives, inference_only))
 		return;
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	if (use_lmp_table && need_param_derivatives)
@@ -4735,12 +4758,13 @@ double MLMTPR::CalcSHDirectedEffectivePairEnergy(
 	CalcSHEdgeBasicValues(nbh, neighbor_index, edge_basic_values);
 	const double center_linear = UsesSpeciesReadout() ? 1.0 : linear_coeffs[nbh.my_type];
 	double energy = 0.0;
+	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
 		const double scalar_projection =
 			CalcSHScalarFirstFactorProjection(sh_scalar_info_[i],
 			                                  edge_basic_values);
 		energy += center_linear
-			* linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()]
+			* linear_coeffs[readout_base + i]
 			* linear_mults[i]
 			* scalar_projection;
 	}
@@ -4911,6 +4935,10 @@ void MLMTPR::CalcSHMomentValuesWithSiteDerivativeCache(const Neighborhood& nbh)
 
 void MLMTPR::CalcSHMomentValuesWithGradientCache(const Neighborhood& nbh)
 {
+	// A user may request a force-weighted gradient before the first EFS.
+	// The center loop below also writes the scaled radial derivatives.
+	if (static_cast<int>(two_layer_gate_scaled_mu_ders_buffer_.size()) != radial_func_count)
+		two_layer_gate_scaled_mu_ders_buffer_.resize(radial_func_count);
 	// Keep the feature test outside both specialized hot kernels.
 	if (TwoLayerGateRadialMixingEnabled()) {
 		CalcSHMomentValuesWithGradientCacheRadialMixing(nbh);
@@ -5339,6 +5367,8 @@ void MLMTPR::CalcSHMomentValuesWithGradientCacheRadialMixing(const Neighborhood&
 
 void MLMTPR::CalcSHBasisFuncsDers(const Neighborhood& nbh)
 {
+	if (CalcSHBasisFuncsDersFast(nbh))
+		return;
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	const bool pure_matrix = OuterUsesPureRadialMatrix();
 	if (pure_matrix && use_lmp_table)
@@ -7883,6 +7913,9 @@ void MLMTPR::CalcTwoLayerGateWeightedScalarDersForScalarSeeds(
 	const double* scalar_seeds,
 	const double* raw_moment_seeds)
 {
+	if (CalcTwoLayerGateWeightedScalarDersForScalarSeedsFast(
+		nbh, gate_scalar_ders, cache_atom_index, scalar_seeds, raw_moment_seeds))
+		return;
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	if (sh_l_max_ < 0 || sh_l_max_ > kMaxSHL)
 		ERROR("SUS2-SH evaluator currently supports sh_l_max in [0,6].");
@@ -8939,6 +8972,11 @@ void MLMTPR::AccumulateTwoLayerGateScalarParamGradForScalarSeeds(
 	const double* raw_energy_moment_seeds,
 	const double* raw_value_moment_seeds)
 {
+	if (AccumulateTwoLayerGateScalarParamGradForScalarSeedsFast(
+		nbh, out_grad_accumulator, gate_scalar_seeds, gate_der_weights,
+		cache_atom_index, gate_moment_tangents, energy_scalar_seeds,
+		second_gate_directional_values, raw_energy_moment_seeds, raw_value_moment_seeds))
+		return;
 	if (gate_scalar_seeds == nullptr)
 		ERROR("SUS2-SH two-layer gate scalar seeds are missing");
 	if (TwoLayerGateScalarCount() == 0)
@@ -10215,6 +10253,10 @@ void MLMTPR::AccumulateSHBasisGateDers(
 	std::vector<double>& gate_linear_adjoints,
 	std::vector<double>& edge_l1_projection_linear_adjoints, double center_scale)
 {
+	if (center_scale == 1.0 && AccumulateSHBasisGateDersFast(
+		nbh, center_atom_index, need_forces, need_stress,
+		gate_linear_adjoints, edge_l1_projection_linear_adjoints))
+		return;
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	const bool pure_matrix = OuterUsesPureRadialMatrix();
 	if (sh_l_max_ < 0 || sh_l_max_ > kMaxSHL)
@@ -10628,6 +10670,10 @@ void MLMTPR::CalcTwoLayerGateScalarDirectionalDerivatives(
 	int cache_atom_index,
 	const std::vector<double>* second_gate_directional_values)
 {
+	if (CalcTwoLayerGateScalarDirectionalDerivativesFast(
+		nbh, direction_weights, gate_scalar_tangents, gate_moment_tangents,
+		cache_atom_index, second_gate_directional_values))
+		return;
 	if (SHUsesPrecomputedLmpTable(p_RadialBasis))
 		ERROR("SUS2-SH does not use precomputed LAMMPS radial tables in training.");
 	if (static_cast<int>(direction_weights.size()) != nbh.count)
@@ -11054,6 +11100,8 @@ void MLMTPR::CalcSHSiteEnergyDers(const Neighborhood& nbh)
 
 void MLMTPR::CalcSHSiteEnergyDersLegacy(const Neighborhood& nbh)
 {
+	if (CalcSHSiteEnergyDersLegacyFast(nbh))
+		return;
 	if (TwoLayerResidualEnabled()) {
 		CalcSHResidualSiteEnergyDers(nbh);
 		return;
@@ -11083,13 +11131,14 @@ void MLMTPR::CalcSHSiteEnergyDersLegacy(const Neighborhood& nbh)
 	site_energy_ders_wrt_moments_.resize(alpha_moments_count);
 	std::fill(site_energy_ders_wrt_moments_.begin(), site_energy_ders_wrt_moments_.end(), 0.0);
 	buff_site_energy_ += regression_coeffs[nbh.my_type] + linear_coeffs[nbh.my_type];
+	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
-		const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+		const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 		const double coeff = center_linear * moment_coeff;
 		const double scalar_value = moment_vals[alpha_moment_mapping[i]];
 		buff_site_energy_ += coeff * scalar_value;
 		buff_site_energy_0 += coeff * scalar_value;
-		max_linear[i] = std::max(max_linear[i], std::abs(linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * scalar_value));
+		max_linear[i] = std::max(max_linear[i], std::abs(linear_coeffs[readout_base + i] * scalar_value));
 		site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] += moment_coeff;
 	}
 
@@ -11580,13 +11629,14 @@ void MLMTPR::CalcSHSiteEnergyDersRadialMixing(const Neighborhood& nbh)
 	site_energy_ders_wrt_moments_.resize(alpha_moments_count);
 	std::fill(site_energy_ders_wrt_moments_.begin(), site_energy_ders_wrt_moments_.end(), 0.0);
 	buff_site_energy_ += regression_coeffs[nbh.my_type] + linear_coeffs[nbh.my_type];
+	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
-		const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+		const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 		const double coeff = center_linear * moment_coeff;
 		const double scalar_value = moment_vals[alpha_moment_mapping[i]];
 		buff_site_energy_ += coeff * scalar_value;
 		buff_site_energy_0 += coeff * scalar_value;
-		max_linear[i] = std::max(max_linear[i], std::abs(linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * scalar_value));
+		max_linear[i] = std::max(max_linear[i], std::abs(linear_coeffs[readout_base + i] * scalar_value));
 		site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] += moment_coeff;
 	}
 
@@ -12426,6 +12476,9 @@ void MLMTPR::AccumulateSHGateTangentGradImpl(
 	const double* center_gate_tangent,
 	int cache_atom_index)
 {
+	if (!RadialMixingEnabled && AccumulateSHGateTangentGradFast(
+		nbh, out_grad_accumulator, neighbor_gate_tangent, center_gate_tangent, cache_atom_index))
+		return;
 	const bool pure_matrix = RadialMixingEnabled && OuterUsesPureRadialMatrix();
 	if (SHUsesPrecomputedLmpTable(p_RadialBasis))
 		ERROR("SUS2-SH coefficient gradients require direct radial basis evaluation.");
@@ -12492,9 +12545,10 @@ void MLMTPR::AccumulateSHGateTangentGradImpl(
 			site_energy_ders_wrt_moments_.resize(alpha_moments_count);
 			std::fill(site_energy_ders_wrt_moments_.begin(),
 		          site_energy_ders_wrt_moments_.end(), 0.0);
+		const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 		for (int i = 0; i < alpha_scalar_moments; ++i) {
 			const int node = alpha_moment_mapping[i];
-			const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+			const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 			site_energy_ders_wrt_moments_[node] += moment_coeff;
 		}
 		if (UseSHProductRows()) {
@@ -12885,11 +12939,13 @@ void MLMTPR::AccumulateSHGateTangentGradImpl(
 	}
 
 	double center_linear_grad = 0.0;
+	const int readout_index = alpha_scalar_moments ? ScalarReadoutCoeffIndex(type_central, 0) : 0;
+	const int readout_base = readout_index - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
 		const int node = alpha_moment_mapping[i];
-		const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+		const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 		center_linear_grad += moment_coeff * grad_dloss_dsenders_[node];
-		out_grad_accumulator[ScalarReadoutCoeffIndex(type_central, i)] +=
+		out_grad_accumulator[readout_index + i] +=
 			center_linear * linear_mults[i] * grad_dloss_dsenders_[node];
 	}
 	out_grad_accumulator[coeff_count + type_central] += UsesSpeciesReadout() ? 0.0 : center_linear_grad;
@@ -13498,6 +13554,9 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 	const double se_weight,
 	const Vector3* se_ders_weights)
 {
+	if (!RadialMixingEnabled && AccumulateSHCombinationGradFast(
+		nbh, out_grad_accumulator, se_weight, se_ders_weights))
+		return;
 	const bool pure_matrix = RadialMixingEnabled && OuterUsesPureRadialMatrix();
 	if (SHUsesPrecomputedLmpTable(p_RadialBasis))
 		ERROR("SUS2-SH coefficient gradients require direct radial basis evaluation.");
@@ -13616,9 +13675,10 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 		const double profile_after_moment = profile_accum ? SHAccumProfileNow() : 0.0;
 
 			double scalar_sum = 0.0;
+			const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 			for (int i = 0; i < alpha_scalar_moments; ++i) {
 				const int node = alpha_moment_mapping[i];
-				const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+				const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 				scalar_sum += moment_coeff * moment_vals[node];
 				site_energy_ders_wrt_moments_[node] += moment_coeff;
 			}
@@ -14029,18 +14089,20 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 
 		double center_linear_force_grad = 0.0;
 		if (se_ders_weights != nullptr) {
+			const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 			for (int i = 0; i < alpha_scalar_moments; ++i) {
 				const int node = alpha_moment_mapping[i];
-				const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+				const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 				center_linear_force_grad += moment_coeff * grad_dloss_dsenders_[node];
 			}
 		}
 		grad_out[coeff_count + type_central] +=
 			(UsesSpeciesReadout() ? se_weight : se_weight * (1.0 + scalar_sum) + center_linear_force_grad);
+		const int readout_index = alpha_scalar_moments ? ScalarReadoutCoeffIndex(type_central, 0) : 0;
 		for (int i = 0; i < alpha_scalar_moments; ++i) {
 			const int node = alpha_moment_mapping[i];
 			const double sender = (se_ders_weights == nullptr) ? 0.0 : grad_dloss_dsenders_[node];
-			grad_out[ScalarReadoutCoeffIndex(type_central, i)] +=
+			grad_out[readout_index + i] +=
 				center_linear * linear_mults[i] * (se_weight * moment_vals[node] + sender);
 		}
 		const double profile_after_scalar_grad = profile_accum ? SHAccumProfileNow() : 0.0;
@@ -14674,9 +14736,10 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 
 	double scalar_sum = 0.0;
 	double center_linear_force_grad = 0.0;
+	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
 		const int node = alpha_moment_mapping[i];
-		const double moment_coeff = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+		const double moment_coeff = linear_coeffs[readout_base + i] * linear_mults[i];
 		scalar_sum += moment_coeff * moment_vals[node];
 		sh_adj_vals_[node] += se_weight * center_linear * moment_coeff;
 		if (se_ders_weights != nullptr) {
@@ -14692,7 +14755,7 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 	buff_site_energy_ += regression_coeffs[type_central] + linear_coeffs[type_central] + center_linear * scalar_sum;
 	buff_site_energy_0 += center_linear * scalar_sum;
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
-		const double coeff = center_linear * linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()] * linear_mults[i];
+		const double coeff = center_linear * linear_coeffs[readout_base + i] * linear_mults[i];
 		const int node = alpha_moment_mapping[i];
 		for (int j = 0; j < nbh.count; ++j)
 			for (int a = 0; a < 3; ++a)
@@ -14723,6 +14786,7 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 	if (shift_)
 		grad_out[type_central] += se_weight;
 	grad_out[coeff_count + type_central] += (UsesSpeciesReadout() ? se_weight : se_weight * (1.0 + scalar_sum) + center_linear_force_grad);
+	const int readout_index = alpha_scalar_moments ? ScalarReadoutCoeffIndex(type_central, 0) : 0;
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
 		const int node = alpha_moment_mapping[i];
 		double grad = se_weight * center_linear * linear_mults[i] * moment_vals[node];
@@ -14731,7 +14795,7 @@ void MLMTPR::AccumulateSHCombinationGradImpl(
 				for (int a = 0; a < 3; ++a)
 					grad += center_linear * linear_mults[i] * se_ders_weights[j][a] * moment_ders(node, j, a);
 		}
-		grad_out[ScalarReadoutCoeffIndex(type_central, i)] += grad;
+		grad_out[readout_index + i] += grad;
 	}
 
 		double sh_values[kMaxSHComponents];

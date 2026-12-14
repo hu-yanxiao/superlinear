@@ -10,6 +10,7 @@
 #include <random>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #ifndef MLIP_MTPR_H
 #define MLIP_MTPR_H
 #include "pure_w_execution.h"
@@ -71,6 +72,9 @@ protected:
 			return 2. * weight[type] * x;
 		}
 	};
+	struct DirectionalScratch;
+	std::shared_ptr<std::vector<double>> predict_scratch_;
+	std::shared_ptr<DirectionalScratch> directional_scratch_;
 	struct DirectionalRequest {
 		bool forces = false, stress = false, components = false, fixed_center = false;
 		Array1D* gradient = nullptr;
@@ -84,8 +88,10 @@ protected:
 		DirectionalGateX* fused_gate_x = nullptr;
 	};
 	bool UseAnalyticDirectionalGradient() const;
+	bool UseStreamedMix(bool training) const;
 	void AddDirectionalMatrixSmoothness(double coeff, int grid_size, double& loss,
-	                                    Array1D* grad);
+	                                    Array1D* grad,
+	                                    int rank = 0, int ranks = 1);
 	void AccumulateDirectionalCrossGrad(const Neighborhoods& neighbors,
 	                                    const DirectionalRequest& request);
 	void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
@@ -826,6 +832,18 @@ public:
 		bool two_layer_edge_cache_has_derivatives_ = false;
 		bool two_layer_edge_cache_has_param_derivatives_ = false;
 		bool two_layer_full_edge_cache_for_next_calc_ = false;
+		// A full edge cache is consumed by the next adjoint only for the
+		// same immutable geometry and the same physical coefficients.
+		uint64_t cached_edge_uid_=0;
+		std::vector<double> cached_edge_coefficients_;
+		void SaveEdgeCacheKey(const Neighborhoods& neighborhoods) {
+			cached_edge_uid_=neighborhoods.geom_uid_;
+			if (cached_edge_uid_) cached_edge_coefficients_=regression_coeffs;
+		}
+		bool EdgeCacheMatches(const Neighborhoods& neighborhoods) const {
+			return cached_edge_uid_ && cached_edge_uid_==neighborhoods.geom_uid_
+			       && cached_edge_coefficients_==regression_coeffs;
+		}
 		bool two_layer_reuse_full_edge_cache_once_ = false;
 		int two_layer_edge_cache_atom_count_ = 0;
 		int two_layer_edge_cache_eval_block_count_ = 0;
@@ -927,7 +945,9 @@ public:
 	                           const std::vector<double>* energy = nullptr,
 	                           const std::vector<Vector3>* forces = nullptr,
 	                           const Matrix3* stress = nullptr);
-		void AddTwoLayerGateX2Penalty(Configuration& cfg,
+		void BeginFusedGateX2Penalty(double coeff, double* loss_acc);
+	bool EndFusedGateX2Penalty();
+	void AddTwoLayerGateX2Penalty(Configuration& cfg,
 		                              const Neighborhoods& neighborhoods,
 		                              double coeff,
 		                              double& out_penalty_accumulator,
@@ -935,7 +955,8 @@ public:
 		void AddAdaptiveRadialSmoothnessPenalty(double coeff,
 		                                        int grid_size,
 		                                        double& out_penalty_accumulator,
-		                                        Array1D* out_penalty_grad_accumulator);
+		                                        Array1D* out_penalty_grad_accumulator,
+	                                    int rank = 0, int ranks = 1);
 		void PrepareTwoLayerGateValues(Configuration& cfg, const Neighborhoods& neighborhoods);
 		void PrepareSecondLayerGateValues(Configuration& cfg, const Neighborhoods& neighborhoods);
 		void AccumulateTwoLayerGateForceChain(Configuration& cfg, const Neighborhoods& neighborhoods);
@@ -2125,6 +2146,12 @@ public:
 						const int grid_size,
 						double& out_penalty_accumulator,
 						Array1D* out_penalty_grad_accumulator) override;
+	void AddRadialSmoothnessPenaltySharded(const double coeff,
+	                                       const int grid_size,
+	                                       double& out_penalty_accumulator,
+	                                       Array1D* out_penalty_grad_accumulator,
+	                                       int shard_rank,
+	                                       int shard_size);
 	void AddFixedAtomicEnergyPenalty(const std::vector<double>& atomic_energies,
 						const double coeff,
 						double& out_penalty_accumulator,
@@ -2158,8 +2185,177 @@ protected:
 	// unchanged. This is not part of the physical model or serialization.
 	PureWExecution pure_w_execution_;
 	AdaptiveRadialExecution adaptive_radial_execution_;
+
+	struct CompactSHProduct {
+		uint16_t left;
+		uint16_t right;
+		uint16_t target;
+		uint16_t pad;
+		double coeff;
+	};
+
+	struct FastSHAux;
+	struct FastSHExecution {
+		std::shared_ptr<FastSHAux> aux;
+		bool caches_built = false;
+		bool is_chebyshev_sss = false;
+		bool is_chebyshev_sss_rational = false;
+		bool full_klm_layout = false;
+		int cached_sh_l_max = -1;
+		int cached_sh_k_max = -1;
+		int cached_alpha_moments = -1;
+		int cached_alpha_basic = -1;
+		int cached_radial_func_count = -1;
+		int cached_species_count = -1;
+		int cached_rb_size = -1;
+		size_t cached_outer_prod_count = 0;
+		size_t cached_gate_prod_count = 0;
+
+		std::vector<CompactSHProduct> compact_outer_products;
+		std::vector<CompactSHProduct> compact_gate_products;
+		// Dense (k, h) -> basic index (-1 if absent)
+		std::vector<int> outer_basic_of_kh;
+		std::vector<int> gate_basic_of_kh;
+		// Grouped by mu for gate
+		std::vector<int> gate_mu_offsets;
+		std::vector<int> gate_mu_basic_indices;
+		std::vector<int> gate_mu_sh_indices;
+		std::vector<int> gate_mu_dense_of_mu;
+		// Pre-transposed [species * radial_func_count + mu] coefficient tables
+		std::vector<double> outer_type_coeff_t;
+		std::vector<double> gate_type_coeff_t;
+		std::vector<double> gate_additive_coeff_t;
+		// Pre-packed [mu * R + xi] radial coefficient tables
+		std::vector<double> outer_radial_coeffs;
+		std::vector<double> gate_radial_coeffs;
+
+		const Neighborhoods::StaticSHGeomCache* active_geom_cache = nullptr;
+
+		// Static-radial forward->backward cache (per config)
+		bool static_cache_ready = false;
+		bool static_cache_has_param_ders = false;
+		int static_cache_atom_count = 0;
+		std::vector<double> static_moment_vals;
+		std::vector<double> static_moment_ders;
+		std::vector<double> static_edge_rb_vals;
+		std::vector<double> static_edge_rb_ders;
+		std::vector<double> static_edge_mu_vals;
+		std::vector<double> static_edge_mu_ders;
+		std::vector<double> static_edge_mu_ders_s;
+		std::vector<double> static_edge_mu_ders_ss;
+		std::vector<double> static_edge_mu_coord_ders_s;
+		std::vector<double> static_edge_mu_coord_ders_ss;
+
+		// Per-config precomputed edge weights & w*r_hat & w.dY (shared across backward passes)
+		bool cfg_wdy_ready = false;
+		int cfg_atom_count = 0;
+		int cfg_sh_count = 0;
+		std::vector<size_t> cfg_edge_offsets;
+		std::vector<char> cfg_atom_has_weights;
+		std::vector<char> cfg_edge_nonzero;
+		std::vector<double> cfg_edge_wx;
+		std::vector<double> cfg_edge_wy;
+		std::vector<double> cfg_edge_wz;
+		std::vector<double> cfg_edge_wr;
+		std::vector<double> cfg_edge_wdy;
+
+		// Warmup TrainLinear reverse-mode Jacobian scratch & cached B matrix for AccumulateSHBasisGateDersFast
+		bool basis_adj_valid = false;
+		int basis_adj_atom_index = -1;
+		int basis_adj_nbh_count = -1;
+		bool basis_adj_gated = false;
+		std::vector<double> basis_adj_moments;   // [alpha_moments_count * M]
+		std::vector<double> basis_edge_d;        // [basic_count * (3 * nbh.count)]
+		std::vector<double> basis_out_ders;      // [M * (3 * nbh.count)]
+		std::vector<double> gate_chain_adj;      // [alpha_moments_count * K_mu]
+
+		// Hoisted scratch buffers (zero heap allocations inside atom/edge loops)
+		std::vector<double> scratch_gate_adj_mu;
+		std::vector<double> scratch_val_accum_mu;
+		std::vector<double> scratch_coord_accum_mu;
+		std::vector<double> scratch_direct_accum_mu;
+		std::vector<double> scratch_edge_rb_vals;
+		std::vector<double> scratch_edge_rb_ders;
+		double pending_x2_coeff = 0.0;
+		double* pending_x2_loss = nullptr;
+		bool pending_x2_consumed = false;
+	};
+	FastSHExecution fast_sh_;
+
+	const Neighborhoods::StaticSHGeomCache* EnsureStaticSHGeomCache(const Neighborhoods& neighborhoods);
+	void RefreshFastSHCaches();
+	void ApplyPendingFusedGateX2PenaltyIntoAdjoints(
+		const Configuration& cfg,
+		const Neighborhoods& neighborhoods,
+		std::vector<double>& out_grad_accumulator);
+	void PrepareFastConfigEdgeWeightsAndWdy(const Configuration& cfg,
+	                                        const Neighborhoods& neighborhoods,
+	                                        const std::vector<Vector3>& frc_weights,
+	                                        const Matrix3& str_weights);
+	bool CalcStaticSHEFSFast(Configuration& cfg,
+	                         const Neighborhoods& neighborhoods,
+	                         bool build_full_edge_cache);
+	bool AccumulateStaticSHEFSCombinationGradFast(Configuration& cfg,
+	                                              std::vector<double>& ene_weight,
+	                                              const std::vector<Vector3>& frc_weights,
+	                                              const Matrix3& str_weights,
+	                                              Array1D& out_grads_accumulator,
+	                                              const Neighborhoods& neighborhoods);
+	bool BuildTwoLayerEdgePrimitiveCacheFast(const Neighborhoods& neighborhoods,
+	                                         bool need_derivatives,
+	                                         bool need_param_derivatives,
+	                                         bool inference_only);
+	bool CalcSHSiteEnergyDersLegacyFast(const Neighborhood& nbh);
+	bool CalcTwoLayerGateWeightedScalarDersForScalarSeedsFast(
+		const Neighborhood& nbh,
+		std::vector<Vector3>& gate_scalar_ders,
+		int cache_atom_index,
+		const double* scalar_seeds,
+		const double* raw_moment_seeds);
+	bool AccumulateSHCombinationGradFast(const Neighborhood& nbh,
+	                                     std::vector<double>& out_grad_accumulator,
+	                                     double se_weight,
+	                                     const Vector3* se_ders_weights);
+	bool CalcTwoLayerGateScalarDirectionalDerivativesFast(
+		const Neighborhood& nbh,
+		const std::vector<Vector3>& direction_weights,
+		std::vector<double>& gate_scalar_tangents,
+		std::vector<double>* gate_moment_tangents,
+		int cache_atom_index,
+		const std::vector<double>* second_gate_directional_values);
+	bool AccumulateSHGateTangentGradFast(const Neighborhood& nbh,
+	                                     std::vector<double>& out_grad_accumulator,
+	                                     const std::vector<double>& neighbor_gate_tangent,
+	                                     const double* center_gate_tangent,
+	                                     int cache_atom_index);
+	bool AccumulateTwoLayerGateScalarParamGradForScalarSeedsFast(
+		const Neighborhood& nbh,
+		std::vector<double>& out_grad_accumulator,
+		const double* gate_scalar_seeds,
+		const Vector3* gate_der_weights,
+		int cache_atom_index,
+		const double* gate_moment_tangents,
+		const double* energy_scalar_seeds,
+		const std::vector<double>* second_gate_directional_values,
+		const double* raw_energy_moment_seeds,
+		const double* raw_value_moment_seeds);
+	bool CalcSHBasisFuncsDersFast(const Neighborhood& nbh);
+	bool AccumulateSHBasisGateDersFast(
+		const Neighborhood& nbh,
+		int center_atom_index,
+		bool need_forces,
+		bool need_stress,
+		std::vector<double>& gate_linear_adjoints,
+		std::vector<double>& edge_l1_projection_linear_adjoints);
+	bool ApplySHGateLinearComponentChainFast(
+		Configuration& cfg,
+		const Neighborhoods& neighborhoods,
+		bool need_forces,
+		bool need_stress);
 };
 
 
+
+void EvalRealSH_Export(const Vector3& rvec, double r, int lmax, double* values, double* ders);
 
 #endif

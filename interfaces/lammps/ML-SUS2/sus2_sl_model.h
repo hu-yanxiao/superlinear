@@ -2,10 +2,10 @@
 #ifndef LMP_SUS2_SL_MODEL_H
 #define LMP_SUS2_SL_MODEL_H
 // Standalone installs copy this header next to the CPU kernel.
-#if __has_include("sus2_sl_azimuth.h")
-#include "sus2_sl_azimuth.h"
+#if __has_include("sus2_sl_cross.h")
+#include "sus2_sl_cross.h"
 #else
-#include "../../../dev_src/sus2_sl_azimuth.h"
+#include "../../../dev_src/sus2_sl_cross.h"
 #endif
 #include <array>
 #include <map>
@@ -27,9 +27,11 @@ struct Model {
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;
+  bool directional_channels_cross() const { return text("version")=="1.24.0"; }
+  sus2::directional::Limits directional_limits() const;
   bool directional_joint() const {
     const auto version=text("version");
-    return version=="1.22.0" || version=="1.23.0";
+    return version=="1.24.0" || version=="1.22.0" || version=="1.23.0";
   }
   bool directional_cross() const {
     const auto version=text("version");

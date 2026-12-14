@@ -10,6 +10,9 @@ class Adaptive {
   int cached_radial_width() const;
   int projection_width() const { if(mix_) return mix_projection_rows_; return (!shared_n_ && !tanh_ && tl_==0)?rows_:0; }
   void project(const double*, double*) const;
+  void project_cloud(int n,const unsigned char* active,const int* types,const double* raw,
+                     double* values,const double* seeds,double* adj,
+                     std::vector<double>& scratch) const;
   void prepare_coefficients(double*, int source_type) const;
   void project_reverse(const double*, double*, const double* projected=nullptr) const;
   int mix_projection_start(int l,int o) const {return (l*(shared_o_?1:o_)+(shared_o_?0:o))*mix_lanes_;}

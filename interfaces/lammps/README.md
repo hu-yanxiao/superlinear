@@ -34,6 +34,14 @@ The maintained cluster entry is `/work/phy-weigw/app/superlinear/lmp`; see
 the [build and deployment notes](README.superlinear-embedded-cpu.md#maintained-cluster-installation).
 It does not replace the historical SUS2 LAMMPS executable.
 
+## Native CUDA and directional models
+
+Use [`sus2/embedded/gpu`](README.superlinear-native.md) for direct FP64
+CUDA evaluation in the standalone executable. The CPU and native CUDA
+styles read directional files through 1.24, including independent
+endpoint channels. The installer copies the shared radial and angular
+headers from the same revision of this repository.
+
 ## Current superlinear models: Kokkos/GPU interface
 
 Use [`sus2/embedded/kk`](README.superlinear-kokkos.md) for native Static,

@@ -19,6 +19,30 @@
 #endif
 
 namespace {
+// For c = c0 + A h, the differential through h has its own coefficient
+// tangent ct. Reduce (av*c+at*ct, at*wr*c) once and project it onto the
+// value, slope and shift rows. The first and second spatial derivatives
+// of the warp remain distinct. There is no division by c, A or h.
+template<bool Tangent>
+inline void PullAdaptiveRow(int n, double species, double av, double at, double wr,
+                            const double* c, const double* ct, double* ca, double* cat,
+                            const double* v, const double* d,
+                            double& type_grad, double& slope, double& shift) {
+    const double ar=at*wr;
+    double g=0.,s=0.,h=0.;
+    for (int a=0;a<n;++a) {
+        const double q=av*c[a]+(Tangent ? at*ct[a] : 0.);
+        const double u=Tangent ? ar*c[a] : 0.;
+        g+=q*v[a]+u*d[a];
+        s+=q*d[n+a]+u*d[2*n+a];
+        h+=q*d[3*n+a]+u*d[4*n+a];
+        ca[a]+=species*(av*v[a]+ar*d[a]);
+        if (Tangent) cat[a]+=species*at*v[a];
+    }
+    type_grad=g;
+    slope=s;
+    shift=h;
+}
 void ReportRDM0Angular(int lmax) {
     static const bool reported=[lmax]() {
 #ifdef MLIP_MPI
@@ -171,6 +195,14 @@ void MLMTPR::PrepareAdaptiveRadial(const Neighborhoods& neighborhoods,
     const int R=p_RadialBasis->rb_size, B=(sh_l_max_+1)*outer_k_rank_, T=AdaptiveRadialLatentCount();
     if (two_layer_gate_scalar_values_cache_.size()!=static_cast<size_t>(atoms)*Q)
         ERROR("adaptive radial gate scalar cache has inconsistent size");
+    // Row lookups include validation of the complete model layout. Hoist
+    // those checks out of the atom, edge and output-channel loops.
+    ex.mix_offset=mix_basis ? TwoLayerGateRadialMixingCoeffOffset() : 0;
+    ex.amplitude_offset=AdaptiveRadialAmplitudeOffset();
+    ex.projection_map.resize(D);
+    for (int row=0;row<D;++row) ex.projection_map[row]=AdaptiveRadialProjectionRow(row);
+    ex.type_offset.resize(radial_func_count);
+    for (int mu=0;mu<radial_func_count;++mu) ex.type_offset[mu]=OuterTypeCoeffIndex(0,mu);
     ex.signals.resize(static_cast<size_t>(atoms)*P);
     ex.coefficients.resize(static_cast<size_t>(atoms)*D);
     ex.amplitude_offsets.resize(atoms);
@@ -188,7 +220,7 @@ void MLMTPR::PrepareAdaptiveRadial(const Neighborhoods& neighborhoods,
     // are recovered exactly from this compact cache: phi'=1-x*x.
     if (AdaptiveRadialTanh())
         for (double& x : ex.signals) x=std::tanh(x);
-    const double* amplitude=regression_coeffs.data()+AdaptiveRadialAmplitudeOffset();
+    const double* amplitude=regression_coeffs.data()+ex.amplitude_offset;
     for (int i=0; i<atoms; ++i)
         for (int l=0; l<=sh_l_max_; ++l)
             for (int o=0; o<outer_k_rank_; ++o)
@@ -196,11 +228,11 @@ void MLMTPR::PrepareAdaptiveRadial(const Neighborhoods& neighborhoods,
                 const int row=((l*outer_k_rank_+o)*input_width+k)*R;
                 const int mu=o*(sh_l_max_+1)+l;
                 const double* c=regression_coeffs.data()+(mix_basis
-                    ? TwoLayerGateRadialMixingCoeffOffset()+row
+                    ? ex.mix_offset+row
                     : RadialCoeffOffset()+mu*RadialCoeffBlockSize());
                 for (int n=0; n<R; ++n) {
                     const size_t at=static_cast<size_t>(i)*D+row+n;
-                    const int projection_row=AdaptiveRadialProjectionRow(row+n);
+                    const int projection_row=ex.projection_map[row+n];
                     double correction=0.0;
                     for (int t=0;t<T;++t)
                         correction+=amplitude[ex.amplitude_offsets[i]+(row+n)*T+t]
@@ -354,21 +386,35 @@ void MLMTPR::ForwardAdaptiveRadialSite(const Neighborhood& nbh, int atom,
                 for (int k=0; k<input_width; ++k) {
                     const int input_mu=mix_basis ? k*(sh_l_max_+1)+l : mu;
                     const double factor=mix_basis
-                        ? OuterTypeCoeff(nbh.my_type,input_mu)*OuterTypeCoeff(nbh.types[j],input_mu) : 1.0;
+                        ? regression_coeffs[ex.type_offset[input_mu]+nbh.my_type]*regression_coeffs[ex.type_offset[input_mu]+nbh.types[j]] : 1.0;
                     const int input_row=(block*input_width+k)*R;
                     const int rb_start=mu_to_radial_eval_block_[input_mu]*R;
-                    for (int n=0; n<R; ++n) {
-                        value+=factor*c[input_row+n]*rb[rb_start+n];
-                        if (ex.derivatives)
-                            radial_der+=factor*c[input_row+n]*dr[AdaptiveRadialCoordDerOffset(rb_start,n,compact_radial_ders)];
-                        if (tangent) value_t+=factor*ct[input_row+n]*rb[rb_start+n];
-                    }
+                    const double* w=c+input_row;
+                    const double* v=rb+rb_start;
+                    double sum=0.,dsum=0.,tsum=0.;
+                    if (ex.derivatives) {
+                        const double* d=dr+AdaptiveRadialCoordDerOffset(rb_start,0,compact_radial_ders);
+                        if (tangent) {
+                            const double* wt=ct+input_row;
+                            for (int n=0;n<R;++n) {
+                                sum+=w[n]*v[n];
+                                dsum+=w[n]*d[n];
+                                tsum+=wt[n]*v[n];
+                            }
+                        } else for (int n=0;n<R;++n) {
+                            sum+=w[n]*v[n];
+                            dsum+=w[n]*d[n];
+                        }
+                    } else for (int n=0;n<R;++n) sum+=w[n]*v[n];
+                    value+=factor*sum;
+                    radial_der+=factor*dsum;
+                    value_t+=factor*tsum;
                 }
                 if (tangent) value_t+=radial_der*wr;
                 ex.radial_values[edge*B+block]=value;
                 if (ex.derivatives) ex.radial_derivatives[edge*B+block]=radial_der;
                 if (tangent) ex.radial_tangents[edge*B+block]=value_t;
-                const double species=mix_basis ? 1.0 : OuterTypeCoeff(nbh.my_type,mu)*OuterTypeCoeff(nbh.types[j],mu);
+                const double species=mix_basis ? 1.0 : regression_coeffs[ex.type_offset[mu]+nbh.my_type]*regression_coeffs[ex.type_offset[mu]+nbh.types[j]];
                 for (int m=-l; m<=l; ++m) {
                     const int h=l*l+l+m,node=ex.outer_nodes[o*H+h];
                     double angular=y[h];
@@ -533,7 +579,7 @@ void MLMTPR::AccumulateAdaptiveRadialEdgeForces(Configuration& cfg,
         for (int l=0;l<=sh_l_max_;++l)
             for (int o=0;o<outer_k_rank_;++o) {
                 const int block=l*outer_k_rank_+o, row=block*R,mu=o*(sh_l_max_+1)+l;
-                const double species=mix_basis ? 1.0 : OuterTypeCoeff(nbh.my_type,mu)*OuterTypeCoeff(nbh.types[j],mu);
+                const double species=mix_basis ? 1.0 : regression_coeffs[ex.type_offset[mu]+nbh.my_type]*regression_coeffs[ex.type_offset[mu]+nbh.types[j]];
                 double radial_adjoint=0;
                 Vector3 angular_adjoint(0,0,0);
                 for (int m=-l;m<=l;++m) {
@@ -553,7 +599,7 @@ void MLMTPR::AccumulateAdaptiveRadialEdgeForces(Configuration& cfg,
                     edge_der[a]+=species*(radial_adjoint*rd*nbh.vecs[j][a]/nbh.dists[j]+r*angular_adjoint[a]);
                 for (int k=0;k<input_width;++k) {
                     const int input_mu=mix_basis ? k*(sh_l_max_+1)+l : mu;
-                    const double factor=OuterTypeCoeff(nbh.my_type,input_mu)*OuterTypeCoeff(nbh.types[j],input_mu);
+                    const double factor=regression_coeffs[ex.type_offset[input_mu]+nbh.my_type]*regression_coeffs[ex.type_offset[input_mu]+nbh.types[j]];
                     const int rb_start=mu_to_radial_eval_block_[input_mu]*R;
                     const int input_row=(block*input_width+k)*R;
                     for (int n=0;n<R;++n) ca[input_row+n]+=factor*radial_adjoint*rb[rb_start+n];
@@ -577,7 +623,7 @@ void MLMTPR::ReduceAdaptiveRadialCoefficientAdjoints(bool tangent) {
     AdaptiveRadialExecution& ex=adaptive_radial_execution_;
     const int D=ex.rows,P=ex.projection_rows,R=p_RadialBasis->rb_size,T=AdaptiveRadialLatentCount();
     const int atoms=static_cast<int>(ex.amplitude_offsets.size());
-    const double* a=regression_coeffs.data()+AdaptiveRadialAmplitudeOffset();
+    const double* a=regression_coeffs.data()+ex.amplitude_offset;
     if (!AdaptiveUsesMixBasis() && !AdaptiveRadialSharedN() && !AdaptiveRadialSharedO() && !AdaptiveRadialTanh()) {
         // Keep the original full/linear in-place pullback: no extra buffer,
         // zero-fill or copy is needed for already uncompressed rows.
@@ -593,7 +639,7 @@ void MLMTPR::ReduceAdaptiveRadialCoefficientAdjoints(bool tangent) {
     if (tangent) ex.signal_tangent_adjoints.assign(static_cast<size_t>(atoms)*P,0.0);
     for (int i=0;i<atoms;++i) for (int row=0;row<D;++row) {
         const size_t at=static_cast<size_t>(i)*D+row;
-        const int pr=AdaptiveRadialProjectionRow(row);
+        const int pr=ex.projection_map[row];
         for (int t=0;t<T;++t) {
             const double amp=a[ex.amplitude_offsets[i]+row*T+t];
             const size_t to=static_cast<size_t>(i)*P+pr+t;
@@ -902,7 +948,7 @@ void MLMTPR::FinishAdaptiveRadialGateComponents(Configuration& cfg,const Neighbo
     const int basic_count=AdaptiveUsesMixBasis() ? G*H : static_cast<int>(two_layer_gate_required_basic_indices_.size());
     const int gate_mu_count=static_cast<int>(two_layer_gate_required_mu_indices_.size());
     const int cached_moments=static_cast<int>(two_layer_gate_required_moment_indices_.size());
-    const double* amplitude=regression_coeffs.data()+AdaptiveRadialAmplitudeOffset();
+    const double* amplitude=regression_coeffs.data()+ex.amplitude_offset;
     std::vector<double> scalar_seeds(static_cast<size_t>(P)*Q);
     std::vector<double> padded_seeds(TwoLayerGateReadoutEnabled() ? static_cast<size_t>(P)*D : 0);
     const bool direct_linear=!AdaptiveUsesMixBasis() && !AdaptiveRadialSharedN() && !AdaptiveRadialSharedO() && !AdaptiveRadialTanh();
@@ -928,7 +974,7 @@ void MLMTPR::FinishAdaptiveRadialGateComponents(Configuration& cfg,const Neighbo
         std::fill(compact_seeds.begin(),compact_seeds.end(),0.0);
         for (int p=0;p<P;++p)
             for (int row=0;row<D;++row) {
-                const int pr=AdaptiveRadialProjectionRow(row);
+                const int pr=ex.projection_map[row];
                 for (int t=0;t<T;++t)
                     compact_seeds[p*projection_rows+pr+t]+=seeds[p*D+row]
                         *amplitude[ex.amplitude_offsets[atom]+row*T+t];
@@ -1055,6 +1101,7 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
     const int input_width=mix_basis ? sh_k_max_ : 1;
     if (ene_weight.size()!=static_cast<size_t>(cfg.size()) || (!frc_weights.empty() && frc_weights.size()!=static_cast<size_t>(cfg.size())))
         ERROR("adaptive radial combination weights have inconsistent sizes");
+    const bool tanh=AdaptiveRadialTanh();
     bool tangent=false;
     for (const Vector3& f:frc_weights) if (f.NormSq()!=0.0) tangent=true;
     for (int a=0;a<3;++a) for (int b=0;b<3;++b) if (str_weights[a][b]!=0.0) tangent=true;
@@ -1076,7 +1123,7 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
     if (AdaptiveRadialDersAreCompact(two_layer_edge_radial_ders_cache_.size(),
                                      edge_count, ex.radial_stride))
         ERROR("adaptive radial mixed parameter gradient requires full radial derivative cache");
-    const double* amplitude=regression_coeffs.data()+AdaptiveRadialAmplitudeOffset();
+    const double* amplitude=regression_coeffs.data()+ex.amplitude_offset;
     const double* weights=regression_coeffs.data()+AdaptiveRadialWeightOffset();
     if (tensor_enabled)
         std::fill(ex.tensor_message_adjoints.begin(),
@@ -1098,11 +1145,11 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
         if (atoms>0)
             cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasTrans,atoms,projection_rows,Q,1.0,ex.scalar_tangents.data(),Q,weights,Q,0.0,ex.signal_tangents.data(),projection_rows);
         for (int i=0;i<atoms;++i) for (int row=0;row<D;++row) {
-            const int pr=AdaptiveRadialProjectionRow(row);
+            const int pr=ex.projection_map[row];
             double value=0.0;
             for (int t=0;t<T;++t) {
                 const size_t at=static_cast<size_t>(i)*projection_rows+pr+t;
-                const double first=AdaptiveRadialTanh() ? 1.0-ex.signals[at]*ex.signals[at] : 1.0;
+                const double first=tanh ? 1.0-ex.signals[at]*ex.signals[at] : 1.0;
                 value+=amplitude[ex.amplitude_offsets[i]+row*T+t]*first*ex.signal_tangents[at];
             }
             ex.coefficient_tangents[static_cast<size_t>(i)*D+row]=value;
@@ -1246,8 +1293,8 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
                             const double radial=ex.radial_values[edge*B+block];
                             const double radial_t=tangent
                                 ? ex.radial_tangents[edge*B+block] : 0.0;
-                            const double vi=mix_basis ? 1.0 : OuterTypeCoeff(type,mu);
-                            const double vj=mix_basis ? 1.0 : OuterTypeCoeff(nbh.types[j],mu);
+                            const double vi=mix_basis ? 1.0 : regression_coeffs[ex.type_offset[mu]+type];
+                            const double vj=mix_basis ? 1.0 : regression_coeffs[ex.type_offset[mu]+nbh.types[j]];
                             ha[tc]+=vi*vj*(ex.adjoints[node]*radial
                                            + (tangent ? ex.tangent_adjoints[node]*radial_t : 0.0));
                             if (tangent)
@@ -1258,28 +1305,21 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
                     for (int k=0; k<input_width; ++k) {
                         const int input_mu=mix_basis ? k*(sh_l_max_+1)+l : mu;
                         const int input_row=(block*input_width+k)*R;
-                        const double vi=OuterTypeCoeff(type,input_mu),vj=OuterTypeCoeff(nbh.types[j],input_mu);
+                        const double vi=regression_coeffs[ex.type_offset[input_mu]+type],vj=regression_coeffs[ex.type_offset[input_mu]+nbh.types[j]];
                         const double species=vi*vj;
                         const int rb_start=mu_to_radial_eval_block_[input_mu]*R;
                         const int scaling_block=radial_eval_to_scaling_block_[mu_to_radial_eval_block_[input_mu]];
                         double species_grad=0,slope=0,shift=0;
-                        for (int n=0;n<R;++n) {
-                            const double seed=av*rb[rb_start+n]+at*wr*dr[5*rb_start+n];
-                            species_grad+=c[input_row+n]*seed;
-                            ca[input_row+n]+=species*seed;
-                            if (tangent) {
-                                species_grad+=at*ct[input_row+n]*rb[rb_start+n];
-                                cat[input_row+n]+=species*at*rb[rb_start+n];
-                            }
-                            slope+=av*c[input_row+n]*dr[5*rb_start+R+n];
-                            shift+=av*c[input_row+n]*dr[5*rb_start+3*R+n];
-                            if (tangent) {
-                                slope+=at*(ct[input_row+n]*dr[5*rb_start+R+n]+c[input_row+n]*wr*dr[5*rb_start+2*R+n]);
-                                shift+=at*(ct[input_row+n]*dr[5*rb_start+3*R+n]+c[input_row+n]*wr*dr[5*rb_start+4*R+n]);
-                            }
-                        }
-                        out[OuterTypeCoeffIndex(type,input_mu)]+=vj*species_grad;
-                        out[OuterTypeCoeffIndex(nbh.types[j],input_mu)]+=vi*species_grad;
+                        if (tangent)
+                            PullAdaptiveRow<true>(R,species,av,at,wr,c+input_row,ct+input_row,
+                                ca+input_row,cat+input_row,rb+rb_start,dr+5*rb_start,
+                                species_grad,slope,shift);
+                        else
+                            PullAdaptiveRow<false>(R,species,av,0.,0.,c+input_row,nullptr,
+                                ca+input_row,nullptr,rb+rb_start,dr+5*rb_start,
+                                species_grad,slope,shift);
+                        out[ex.type_offset[input_mu]+type]+=vj*species_grad;
+                        out[ex.type_offset[input_mu]+nbh.types[j]]+=vi*species_grad;
                         out[ScalingSlopeOffset(scaling_block,type,nbh.types[j])]+=species*slope;
                         out[ScalingShiftOffset(scaling_block,type,nbh.types[j])]+=species*shift;
                     }
@@ -1296,17 +1336,17 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
                 for (int n=0;n<R;++n) {
                     const int row=row0+n; const size_t at=static_cast<size_t>(i)*D+row;
                     const double ca=ex.coefficient_adjoints[at];
-                    out[mix_basis ? TwoLayerGateRadialMixingCoeffOffset()+row : RadialCoeffOffset()+mu*RadialCoeffBlockSize()+n]+=ca;
-                    const int pr=AdaptiveRadialProjectionRow(row);
+                    out[mix_basis ? ex.mix_offset+row : RadialCoeffOffset()+mu*RadialCoeffBlockSize()+n]+=ca;
+                    const int pr=ex.projection_map[row];
                     for (int t=0;t<T;++t) {
                         const size_t signal_at=static_cast<size_t>(i)*ex.projection_rows+pr+t;
                         const double x=ex.signals[signal_at];
                         double a_grad=ca*x;
                         if (tangent) {
-                            const double first=AdaptiveRadialTanh() ? 1.0-x*x : 1.0;
+                            const double first=tanh ? 1.0-x*x : 1.0;
                             a_grad+=ex.coefficient_tangent_adjoints[at]*first*ex.signal_tangents[signal_at];
                         }
-                        out[AdaptiveRadialAmplitudeOffset()+ex.amplitude_offsets[i]+row*T+t]+=a_grad;
+                        out[ex.amplitude_offset+ex.amplitude_offsets[i]+row*T+t]+=a_grad;
                     }
                 }
             }
@@ -1398,7 +1438,7 @@ void MLMTPR::AccumulateAdaptiveRadialCombinationGrad(Configuration& cfg,const Ne
 }
 
 void MLMTPR::AddAdaptiveRadialSmoothnessPenalty(double coeff,int grid_size,
-                                                double& penalty,Array1D* gradient) {
+                                                double& penalty,Array1D* gradient,int rank,int ranks) {
     const bool mix_basis=AdaptiveUsesMixBasis();
     const int input_width=mix_basis ? sh_k_max_ : 1;
     if (coeff==0.0) return;
@@ -1409,21 +1449,29 @@ void MLMTPR::AddAdaptiveRadialSmoothnessPenalty(double coeff,int grid_size,
     if (gradient!=nullptr) gradient->resize(CoeffCount());
     std::vector<double> inverse_scale(Q);
     for (int q=0;q<Q;++q) inverse_scale[q]=1.0/AdaptiveRadialWeightOptimizerScale(q);
-    if (AdaptiveRadialSharedN() && T>1) {
+    // Shared-n uses T latent coordinates. Full and shared-o have one
+    // independent projection per radial n, equivalent to a diagonal
+    // amplitude matrix with R latent coordinates. Contract only when the
+    // quadratic metric is smaller than the expanded feature calculation.
+    const bool shared_n=AdaptiveRadialSharedN();
+    const int D=shared_n ? T : R;
+    const char* reuse=std::getenv("SUS2_SL_SMOOTH_REUSE");
+    if ((!reuse || std::string(reuse)!="0") && (shared_n || (T==1 && R<=64 && R<=Q))) {
         // Exact latent Gram contraction: remove Q from the S^2 * grid loop.
         // G=U diag(scale^-2) U^T. This retains cross-t terms and avoids
         // expanding the low-rank response into N*Q coefficients.
-        std::vector<double> gram(T*T), u_metric(T*T), g(T), gs(T), gh(T), gg(T);
+        std::vector<double> gram(D*D), u_metric(D*D), g(D), gs(D), gh(D), gg(D);
         for (int l=0;l<=sh_l_max_;++l) for (int o=0;o<O;++o) for (int k=0;k<input_width;++k) {
             const int block=(l*O+o)*input_width+k, mu=(mix_basis ? k : o)*(sh_l_max_+1)+l;
-        const double cutoff=RadialCutoffForMu(mu);
-        const double weight=coeff*cutoff/(static_cast<double>(grid_size)*blocks*C*C);
+            if (block%ranks!=rank) continue;
+            const double cutoff=RadialCutoffForMu(mu);
+            const double weight=coeff*cutoff/(static_cast<double>(grid_size)*blocks*C*C);
             const int c0=mix_basis ? TwoLayerGateRadialMixingCoeffOffset()+block*R : RadialCoeffOffset()+mu*RadialCoeffBlockSize();
             const int u0=AdaptiveRadialWeightOffset()+AdaptiveRadialProjectionRow(block*R)*Q;
             std::fill(gram.begin(),gram.end(),0.0);
             std::fill(u_metric.begin(),u_metric.end(),0.0);
-            for (int t=0;t<T;++t) for (int u=0;u<T;++u) for (int q=0;q<Q;++q)
-                gram[t*T+u]+=regression_coeffs[u0+t*Q+q]*regression_coeffs[u0+u*Q+q]
+            for (int t=0;t<D;++t) for (int u=0;u<D;++u) for (int q=0;q<Q;++q)
+                gram[t*D+u]+=regression_coeffs[u0+t*Q+q]*regression_coeffs[u0+u*Q+q]
                     *inverse_scale[q]*inverse_scale[q];
             for (int zi=0;zi<C;++zi) for (int zj=0;zj<C;++zj) {
                 const int a0=AdaptiveRadialAmplitudeOffset()
@@ -1432,51 +1480,52 @@ void MLMTPR::AddAdaptiveRadialSmoothnessPenalty(double coeff,int grid_size,
                 const int shift=ScalingShiftOffset(mu_to_K[mu],zi,zj);
                 for (int point=0;point<grid_size;++point) {
                     p_RadialBasis->RB_CalcForCutoff(cutoff*(point+0.5)/grid_size,
-                        regression_coeffs[slope],regression_coeffs[shift],RadialBasisKForMu(mu), RadialCutoffForMu(mu), 2);
+                        regression_coeffs[slope],regression_coeffs[shift],RadialBasisKForMu(mu),cutoff,gradient?2:1);
                     std::fill(g.begin(),g.end(),0.0);
                     std::fill(gs.begin(),gs.end(),0.0);
                     std::fill(gh.begin(),gh.end(),0.0);
                     double base=0.0, base_s=0.0, base_h=0.0;
                     for (int n=0;n<R;++n) {
                         const double dr=scaling*p_RadialBasis->rb_ders[n];
-                        const double ds=scaling*p_RadialBasis->rb_ders[2*R+n];
-                        const double dh=scaling*p_RadialBasis->rb_ders[4*R+n];
+                        const double ds=gradient?scaling*p_RadialBasis->rb_ders[2*R+n]:0.0;
+                        const double dh=gradient?scaling*p_RadialBasis->rb_ders[4*R+n]:0.0;
                         base+=regression_coeffs[c0+n]*dr;
                         if (gradient) {
                             base_s+=regression_coeffs[c0+n]*ds;
                             base_h+=regression_coeffs[c0+n]*dh;
                         }
-                        for (int t=0;t<T;++t) {
-                            const double a=regression_coeffs[a0+n*T+t];
+                        for (int t=shared_n?0:n;t<(shared_n?D:n+1);++t) {
+                            const double a=regression_coeffs[a0+n*T+(shared_n?t:0)];
                             g[t]+=a*dr;
                             if (gradient) { gs[t]+=a*ds; gh[t]+=a*dh; }
                         }
                     }
                     double response_norm=0.0;
-                    for (int t=0;t<T;++t) {
+                    for (int t=0;t<D;++t) {
                         gg[t]=0.0;
-                        for (int u=0;u<T;++u) gg[t]+=gram[t*T+u]*g[u];
+                        for (int u=0;u<D;++u) gg[t]+=gram[t*D+u]*g[u];
                         response_norm+=g[t]*gg[t];
                     }
                     penalty+=weight*(base*base+response_norm);
                     if (!gradient) continue;
                     double response_s=0.0,response_h=0.0;
-                    for (int t=0;t<T;++t) {
+                    for (int t=0;t<D;++t) {
                         response_s+=gg[t]*gs[t]; response_h+=gg[t]*gh[t];
-                        for (int u=0;u<T;++u) u_metric[t*T+u]+=2.0*weight*g[t]*g[u];
+                        for (int u=0;u<D;++u) u_metric[t*D+u]+=2.0*weight*g[t]*g[u];
                     }
                     (*gradient)[slope]+=2.0*weight*(base*base_s+response_s);
                     (*gradient)[shift]+=2.0*weight*(base*base_h+response_h);
                     for (int n=0;n<R;++n) {
                         const double common=2.0*weight*scaling*p_RadialBasis->rb_ders[n];
                         (*gradient)[c0+n]+=common*base;
-                        for (int t=0;t<T;++t) (*gradient)[a0+n*T+t]+=common*gg[t];
+                        if (shared_n) for (int t=0;t<D;++t) (*gradient)[a0+n*T+t]+=common*gg[t];
+                        else (*gradient)[a0+n]+=common*gg[n];
                     }
                 }
             }
-            if (gradient) for (int t=0;t<T;++t) for (int q=0;q<Q;++q) {
+            if (gradient) for (int t=0;t<D;++t) for (int q=0;q<Q;++q) {
                 double value=0.0;
-                for (int u=0;u<T;++u) value+=u_metric[t*T+u]*regression_coeffs[u0+u*Q+q];
+                for (int u=0;u<D;++u) value+=u_metric[t*D+u]*regression_coeffs[u0+u*Q+q];
                 (*gradient)[u0+t*Q+q]+=value*inverse_scale[q]*inverse_scale[q];
             }
         }
@@ -1491,6 +1540,7 @@ void MLMTPR::AddAdaptiveRadialSmoothnessPenalty(double coeff,int grid_size,
     std::vector<double> response(static_cast<size_t>(Q+1)*R),der(Q+1),ds(Q+1),dh(Q+1);
     for (int l=0;l<=sh_l_max_;++l) for (int o=0;o<O;++o) for (int k=0;k<input_width;++k) {
         const int block=(l*O+o)*input_width+k;
+        if (block%ranks!=rank) continue;
         const int mu=(mix_basis ? k : o)*(sh_l_max_+1)+l,row0=block*R;
         const double cutoff=RadialCutoffForMu(mu);
         const double weight=coeff*cutoff/(static_cast<double>(grid_size)*blocks*C*C);

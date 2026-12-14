@@ -323,11 +323,6 @@ long long SumAtoms(const std::vector<Configuration>& configs)
 	return atoms;
 }
 
-long long EstimateConfigWork(const Configuration& cfg)
-{
-	return cfg.size();
-}
-
 void LogShardBalance(const std::string& label,
 					 const std::vector<long long>& cfg_counts,
 					 const std::vector<long long>& atom_counts,
@@ -341,12 +336,16 @@ void LogShardBalance(const std::string& label,
 	const auto cost_minmax = std::minmax_element(cost_counts.begin(), cost_counts.end());
 	const double atom_avg = std::accumulate(atom_counts.begin(), atom_counts.end(), 0.0) / atom_counts.size();
 	const double cost_avg = std::accumulate(cost_counts.begin(), cost_counts.end(), 0.0) / cost_counts.size();
+	const double atom_imbal = atom_avg > 0.0 ? static_cast<double>(*atom_minmax.second) / atom_avg : 1.0;
+	const double cost_imbal = cost_avg > 0.0 ? static_cast<double>(*cost_minmax.second) / cost_avg : 1.0;
 
 	std::cout << "[" << CurrentTimestamp() << "] "
 			  << label
 			  << " shard balance: cfg[min,max]=" << *cfg_minmax.first << "," << *cfg_minmax.second
-			  << " atoms[min,max,avg]=" << *atom_minmax.first << "," << *atom_minmax.second << "," << atom_avg
-			  << " load[min,max,avg]=" << *cost_minmax.first << "," << *cost_minmax.second << "," << cost_avg
+			  << " atoms[min,max,avg,max/avg]=" << *atom_minmax.first << "," << *atom_minmax.second
+			  << "," << atom_avg << "," << atom_imbal
+			  << " load[min,max,avg,max/avg]=" << *cost_minmax.first << "," << *cost_minmax.second
+			  << "," << cost_avg << "," << cost_imbal
 			  << std::endl;
 }
 
@@ -734,11 +733,29 @@ void BroadcastString(std::string& value)
 #endif
 }
 
+long long EstimateConfigWork(const Configuration& cfg, double cutoff)
+{
+	const long long n_atoms = static_cast<long long>(cfg.size());
+	if (n_atoms <= 0)
+		return 0;
+	const double rc = (std::isfinite(cutoff) && cutoff > 0.0) ? cutoff : 6.0;
+	const double vol = std::abs(cfg.lattice.det());
+	if (std::isfinite(vol) && vol > 1.0e-12) {
+		const double rho = static_cast<double>(n_atoms) / vol;
+		constexpr double kPi = 3.14159265358979323846;
+		const double sphere_vol = (4.0 / 3.0) * kPi * rc * rc * rc;
+		const double z_est = std::max(4.0, std::min(250.0, sphere_vol * rho));
+		return std::max<long long>(1, std::llround(static_cast<double>(n_atoms) * z_est));
+	}
+	return n_atoms * 32LL;
+}
+
 DatasetStats LoadConfigsViaRank0Shards(const std::string& cfgfnm,
 									   int proc_rank,
 									   int proc_size,
 									   std::vector<Configuration>& target,
-									   const std::string& label)
+									   const std::string& label,
+									   double cutoff = 6.0)
 {
 	if (proc_size <= 1)
 		return LoadConfigsFromFile(cfgfnm, target);
@@ -758,11 +775,17 @@ DatasetStats LoadConfigsViaRank0Shards(const std::string& cfgfnm,
 			for (; cfg.Load(ifs); )
 				all_cfgs.push_back(cfg);
 		}
+		std::vector<long long> cfg_work(all_cfgs.size(), 0);
+		for (size_t i = 0; i < all_cfgs.size(); ++i)
+			cfg_work[i] = EstimateConfigWork(all_cfgs[i], cutoff);
+
 		std::vector<size_t> order(all_cfgs.size());
 		std::iota(order.begin(), order.end(), 0);
 		std::stable_sort(order.begin(), order.end(),
 						 [&](size_t lhs, size_t rhs) {
-							 return EstimateConfigWork(all_cfgs[lhs]) > EstimateConfigWork(all_cfgs[rhs]);
+							 if (cfg_work[lhs] != cfg_work[rhs])
+								 return cfg_work[lhs] > cfg_work[rhs];
+							 return lhs < rhs;
 						 });
 
 		std::vector<std::ofstream> shard_streams(proc_size);
@@ -783,7 +806,7 @@ DatasetStats LoadConfigsViaRank0Shards(const std::string& cfgfnm,
 			cfg.SaveBin(shard_streams[owner]);
 			shard_cfg_counts[owner] += 1;
 			shard_atom_counts[owner] += cfg.size();
-			shard_costs[owner] += EstimateConfigWork(cfg);
+			shard_costs[owner] += cfg_work[idx];
 		}
 		for (std::ofstream& ofs : shard_streams)
 			ofs.close();
@@ -1216,7 +1239,7 @@ GuardCompressionBuildResult BuildGuardCompressionSamplesFromFile(
 				return;
 			const int owner = static_cast<int>(
 				std::min_element(shard_costs.begin(), shard_costs.end()) - shard_costs.begin());
-			long long group_atoms = 0;
+			long long group_work = 0;
 			if (options.block_monotonic_weight > 0.0) {
 				Configuration anchor_cfg = candidate.cfg;
 				StoreGuardFeatures(anchor_cfg,
@@ -1229,7 +1252,7 @@ GuardCompressionBuildResult BuildGuardCompressionSamplesFromFile(
 				anchor_cfg.SaveBin(shard_streams[owner]);
 				shard_cfg_counts[owner] += 1;
 				shard_atom_counts[owner] += anchor_cfg.size();
-				group_atoms += anchor_cfg.size();
+				group_work += EstimateConfigWork(anchor_cfg, cutoff);
 			}
 			for (double scale : options.scales) {
 				Configuration fake = UniformlyScaledConfiguration(candidate.cfg, scale);
@@ -1243,7 +1266,7 @@ GuardCompressionBuildResult BuildGuardCompressionSamplesFromFile(
 				fake.SaveBin(shard_streams[owner]);
 				shard_cfg_counts[owner] += 1;
 				shard_atom_counts[owner] += fake.size();
-				group_atoms += fake.size();
+				group_work += EstimateConfigWork(fake, cutoff);
 				result.global_sample_count += 1;
 			}
 			result.global_pair_count +=
@@ -1252,7 +1275,7 @@ GuardCompressionBuildResult BuildGuardCompressionSamplesFromFile(
 				result.global_triplet_count +=
 					static_cast<long long>(options.scales.size() - 1);
 			result.global_group_count += 1;
-			shard_costs[owner] += std::max<long long>(1, group_atoms);
+			shard_costs[owner] += std::max<long long>(1, group_work);
 			group_index++;
 		};
 
@@ -1496,7 +1519,7 @@ void ReportGuardCompressionStatus(
 
 } // namespace
 
-DatasetStats AddConfigs(const string cfgfnm, NonLinearRegression& dtr, int proc_rank, int proc_size)
+DatasetStats AddConfigs(const string cfgfnm, NonLinearRegression& dtr, int proc_rank, int proc_size, double cutoff = 6.0)
 {
 	(void)dtr;
 
@@ -1504,7 +1527,7 @@ DatasetStats AddConfigs(const string cfgfnm, NonLinearRegression& dtr, int proc_
 	MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
-	return LoadConfigsViaRank0Shards(cfgfnm, proc_rank, proc_size, training_set, "train");
+	return LoadConfigsViaRank0Shards(cfgfnm, proc_rank, proc_size, training_set, "train", cutoff);
 }
 
 void Rescale(MTPR_trainer& trainer, MLMTPR& mtpr, const std::vector<Neighborhoods>* training_neighborhoods)
@@ -3126,7 +3149,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	{
 		try
 		{
-			valid_stats_local = LoadConfigsViaRank0Shards(validfnm, prank, psize, validSet, "valid");
+			valid_stats_local = LoadConfigsViaRank0Shards(validfnm, prank, psize, validSet, "valid", mtpr.CutOff());
 			if (prank == 0)
 				std::cout << "validation set: " << validfnm << std::endl;
 		}
@@ -3144,7 +3167,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			MPI_Barrier(MPI_COMM_WORLD);
 #endif
 			training_set.clear();
-			train_stats_local = AddConfigs(args[1], trainer, prank, psize);
+			train_stats_local = AddConfigs(args[1], trainer, prank, psize, mtpr.CutOff());
 			end = 1;
 		}
 		catch (MlipException& exp)
@@ -3228,10 +3251,25 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 #endif
 		if (built_global) {
 			linear_training_neighborhoods_ptr = &linear_training_neighborhoods;
-			if (prank == 0)
+			long long local_edges = 0;
+			for (const Neighborhoods& nbhs : linear_training_neighborhoods)
+				for (int a = 0; a < nbhs.size(); ++a)
+					local_edges += static_cast<long long>(nbhs[a].count);
+			long long edge_min = local_edges, edge_max = local_edges, edge_sum = local_edges;
+#ifdef MLIP_MPI
+			MPI_Reduce(&local_edges, &edge_min, 1, MPI_LONG_LONG_INT, MPI_MIN, 0, MPI_COMM_WORLD);
+			MPI_Reduce(&local_edges, &edge_max, 1, MPI_LONG_LONG_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+			MPI_Reduce(&local_edges, &edge_sum, 1, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+#endif
+			if (prank == 0) {
+				const double edge_avg = static_cast<double>(edge_sum) / std::max(1, psize);
+				const double edge_imbal = edge_avg > 0.0 ? static_cast<double>(edge_max) / edge_avg : 1.0;
 				std::cout << "[" << CurrentTimestamp() << "] Linear neighborhoods ready"
 				          << " build_s[min,max]=" << nbh_build_min << "," << nbh_build_max
+				          << " actual_edges[min,max,avg,max/avg]=" << edge_min << "," << edge_max
+				          << "," << edge_avg << "," << edge_imbal
 				          << std::endl;
+			}
 		} else if (prank == 0) {
 			std::cout << "[" << CurrentTimestamp() << "] Linear neighborhood cache fallback"
 			          << " build_s[min,max]=" << nbh_build_min << "," << nbh_build_max

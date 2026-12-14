@@ -1,10 +1,19 @@
 #include "sus2_sl_radial.h"
+#if __has_include("sus2_sl_warp.h")
+#include "sus2_sl_warp.h"
+#else
+#include "../../../src/sus2_sl_warp.h"
+#endif
+#include "sus2_sl_fast_ops.h"
 #include "sus2_sl_model.h"
 #include <cmath>
 #include <algorithm>
 #include <limits>
 #include <cstring>
 #include <cstdlib>
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+#include <mpi.h>
+#endif
 namespace LAMMPS_NS { namespace SUS2SL {
 namespace {
 // Inference counterpart of RadialBasis_Chebyshev_sss_asym. The k index
@@ -14,19 +23,8 @@ class AsymmetricChebyshev final : public radial_math::AnyRadialBasis {
   template<bool Deriv> void evaluate(double r,double slope,double shift,int k) {
     if(k<0 || std::size_t(k)>=eta_.size()) throw std::out_of_range("Invalid asymmetric warp channel");
     if(TryInferenceRadialTable(r,slope,shift,k)) return;
-    const double eta=eta_[k], z=slope*(r-shift)/2;
-    double u=z, du=1.;
-    if(eta!=0.) {
-      const double a=std::abs(z);
-      if(a<.5) {
-        const double t=std::sinh(z/2);
-        u+=eta*std::log1p(2*t*t);
-      } else {
-        u+=eta*(a+std::log1p(std::exp(-2*a))-std::log(2.));
-      }
-      if(Deriv) du+=eta*std::tanh(z);
-    }
-    const double x=std::tanh(u), dx=(1-x*x)*du*slope/2;
+    const auto warp=sus2_sl_warp::evaluate<Deriv ? 1 : 0>(slope*(r-shift)/2,eta_[k]);
+    const double x=warp.x, dx=warp.first*slope/2;
     double f,df;
     CalcRadialCutoff(r,f,df);
     rb_vals[0]=scaling*f;
@@ -43,13 +41,58 @@ class AsymmetricChebyshev final : public radial_math::AnyRadialBasis {
   AsymmetricChebyshev(double lo,double hi,int n,int channels)
       : AnyRadialBasis(lo,hi,n),eta_(channels) {
     channel_dependent_warp_=true;
-    for(int k=0;k<channels;++k)eta_[k]=channels==1?0.:-.75+1.5*k/(channels-1);
+    for(int k=0;k<channels;++k)eta_[k]=sus2_sl_warp::channel_eta(k,channels);
   }
   std::string GetRBTypeString() override {return "RBChebyshev_sss_asym";}
   void RB_Calc(double r,double s,double t,int k) override {evaluate<true>(r,s,t,k);}
   void RB_CalcRDerOnly(double r,double s,double t,int k) override {evaluate<true>(r,s,t,k);}
   void RB_CalcValsOnly(double r,double s,double t,int k) override {evaluate<false>(r,s,t,k);}
 };
+}
+struct Radial::SharedState {
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  MPI_Comm comm = MPI_COMM_NULL;
+  int rank = 0;
+  int size = 1;
+  std::vector<MPI_Win> wins;
+#endif
+};
+Radial::~Radial() {
+  free_shared_windows();
+}
+void Radial::free_shared_windows() {
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  if (shared_ && !shared_->wins.empty()) {
+    int finalized = 0;
+    MPI_Finalized(&finalized);
+    if (!finalized) {
+      for (MPI_Win& w : shared_->wins) {
+        if (w != MPI_WIN_NULL) MPI_Win_free(&w);
+      }
+    }
+    shared_->wins.clear();
+  }
+#endif
+  shared_pair_built_.clear();
+  local_contig_tables_.clear();
+  for (auto& g : fast_groups_) {
+    if (g.state == 2) { g.state = 0; g.shared_knots = nullptr; }
+  }
+}
+void Radial::configure_shared_comm(void* mpi_comm_ptr) {
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  if (!mpi_comm_ptr) { free_shared_windows(); shared_.reset(); return; }
+  MPI_Comm c = *static_cast<MPI_Comm*>(mpi_comm_ptr);
+  if (c == MPI_COMM_NULL) { free_shared_windows(); shared_.reset(); return; }
+  if (shared_ && shared_->comm == c) return;
+  free_shared_windows();
+  if (!shared_) shared_.reset(new SharedState);
+  shared_->comm = c;
+  MPI_Comm_rank(c, &shared_->rank);
+  MPI_Comm_size(c, &shared_->size);
+#else
+  (void)mpi_comm_ptr;
+#endif
 }
 Radial::Radial(const std::string& type, double lo, double hi, int n,
                double scaling, const std::string& cutoff, int p, double angular, int asymmetric_channels) {
@@ -58,7 +101,7 @@ Radial::Radial(const std::string& type, double lo, double hi, int n,
     throw std::invalid_argument("Invalid angular cutoff");
   const bool asymmetric=type=="RBChebyshev_sss_asym" && asymmetric_channels>0;
   if(angular_cutoff_!=hi && !asymmetric && type!="RBChebyshev_sss" && type!="RBLaguerre_log1p")
-    throw std::invalid_argument("Two cutoffs require RBChebyshev_sss, RBLaguerre_log1p or directional RBChebyshev_sss_asym");
+    throw std::invalid_argument("Two cutoffs require RBChebyshev_sss, RBLaguerre_log1p or RBChebyshev_sss_asym");
   if (n <= 0 || !std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo) ||
       !std::isfinite(scaling)) throw std::invalid_argument("Invalid radial basis metadata");
   if (asymmetric) basis_.reset(new AsymmetricChebyshev(lo,hi,n,asymmetric_channels));
@@ -119,7 +162,8 @@ void Radial::configure(RadialTableMode mode, double spacing, std::size_t max_byt
   bulk_=!bulk||std::strcmp(bulk,"1")==0;
   for(auto& f:frozen_){f.status=0;f.packed=false;f.intervals=0;std::vector<double>().swap(f.knots);}
   for(auto& t:frozen_tiles_){t.lanes=0;std::vector<double>().swap(t.knots);}
-  frozen_tiles_.clear();
+  frozen_tiles_.clear(); fast_groups_.clear();
+  free_shared_windows();
   tile_tail_.fill(std::numeric_limits<std::size_t>::max());
 }
 void Radial::eval(double r,double slope,double shift,int k,
@@ -166,7 +210,7 @@ void Radial::freeze(const Model& m) {
 }
 void Radial::freeze(const Model& m,const std::vector<int>& used_species) {
  configure(mode_,spacing_,budget_);
- frozen_.clear();frozen_ids_.clear();frozen_tiles_.clear();frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;
+ frozen_.clear();frozen_ids_.clear();frozen_tiles_.clear(); fast_groups_.clear();frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;
  if(used_species.empty()||m.species_count<=0||m.radial_funcs<=0||m.radial_size<=0||m.lmax<0)return;
  try {
  std::vector<int> species=used_species;
@@ -205,7 +249,7 @@ void Radial::freeze(const Model& m,const std::vector<int>& used_species) {
   if(it!=unique.end())frozen_ids_.push_back(it->second);
   else {std::size_t id=frozen_.size();frozen_ids_.push_back(id);frozen_.push_back(std::move(f));if(finite)unique.emplace(std::move(key),id);}
  }
- frozen_tiles_.clear();
+ frozen_tiles_.clear(); fast_groups_.clear();
  }catch(const std::bad_alloc&){std::vector<Frozen>().swap(frozen_);std::vector<std::size_t>().swap(frozen_ids_);std::vector<Tile>().swap(frozen_tiles_);frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;}
  catch(const std::length_error&){std::vector<Frozen>().swap(frozen_);std::vector<std::size_t>().swap(frozen_ids_);std::vector<Tile>().swap(frozen_tiles_);frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;}
 }
@@ -342,4 +386,456 @@ bool Radial::eval_frozen(double r,int pair,bool gate,std::vector<double>& vals,s
  }
  return true;
 }
+
+void Radial::compile_fast_group(std::size_t gidx, const std::size_t* handles) {
+  FastGroup& g = fast_groups_[gidx];
+  g.runs.clear();
+  if (angular_cutoff_ != basis_->max_dist || frozen_funcs_ <= 0) {
+    g.state = -1;
+    return;
+  }
+  const double lo = std::max(0.0, basis_->min_dist);
+  const double hi = basis_->max_dist;
+  double step = 0.0;
+  std::size_t intervals = 0;
+  for (int mu = 0; mu < frozen_funcs_; ++mu) {
+    Frozen& f = frozen_[handles[mu]];
+    if (f.status == 0) build_frozen(f);
+    if (f.status != 1 || f.cutoff != hi) {
+      g.state = -1;
+      return;
+    }
+    if (mu == 0) {
+      step = f.step;
+      intervals = f.intervals;
+    } else if (f.step != step || f.intervals != intervals) {
+      g.state = -1;
+      return;
+    }
+  }
+  g.lo = lo; g.hi = hi; g.step = step; g.inv_step = 1.0 / step; g.intervals = intervals;
+  int mu = 0;
+  while (mu < frozen_funcs_) {
+    const Frozen& f = frozen_[handles[mu]];
+    FastRun run;
+    run.mu_start = mu;
+    run.packed = f.packed;
+    if (f.packed) {
+      run.tile = f.tile;
+      run.lane_start = f.lane;
+      int cnt = 1;
+      while (mu + cnt < frozen_funcs_) {
+        const Frozen& nxt = frozen_[handles[mu + cnt]];
+        if (!nxt.packed || nxt.tile != f.tile || nxt.lane != f.lane + static_cast<std::size_t>(cnt)) break;
+        ++cnt;
+      }
+      run.count = cnt;
+      mu += cnt;
+    } else {
+      run.scalar_id = handles[mu];
+      run.count = 1;
+      ++mu;
+    }
+    g.runs.push_back(run);
+  }
+  g.state = 1;
+}
+
+bool Radial::eval_frozen_fast(double r, int ti, int tj, bool gate,
+                              double* __restrict vals, double* __restrict ders,
+                              bool derivatives) {
+  if (mode_ == RadialTableMode::Direct || frozen_ids_.empty()) return false;
+  const int si = frozen_species_slots_[ti];
+  const int sj = frozen_species_slots_[tj];
+  if (si < 0 || sj < 0) return false;
+  const std::size_t pair_slot = static_cast<std::size_t>(si) * frozen_used_species_ + static_cast<std::size_t>(sj);
+  const std::size_t gidx = static_cast<std::size_t>(gate) * frozen_pairs_ + pair_slot;
+  if (fast_groups_.size() != 2 * frozen_pairs_) fast_groups_.resize(2 * frozen_pairs_);
+  FastGroup& g = fast_groups_[gidx];
+  if (g.state == 0) {
+    const std::size_t* handles = frozen_ids_.data() + gidx * static_cast<std::size_t>(frozen_funcs_);
+    compile_fast_group(gidx, handles);
+  }
+  if (g.state != 1 && g.state != 2) return false;
+  if (!(std::isfinite(r) && r >= g.lo && r <= g.hi && g.hi > g.lo)) return false;
+
+  const std::size_t interval = std::min(static_cast<std::size_t>((r - g.lo) * g.inv_step), g.intervals - 1);
+  const double t = (r == g.hi) ? 1.0 : (r - (g.lo + static_cast<double>(interval) * g.step)) * g.inv_step;
+  const double t2 = t * t, t3 = t2 * t;
+  const double w0 = 2.0 * t3 - 3.0 * t2 + 1.0;
+  const double w1 = (t3 - 2.0 * t2 + t) * g.step;
+  const double w2 = -2.0 * t3 + 3.0 * t2;
+  const double w3 = (t3 - t2) * g.step;
+  const double w4 = derivatives ? (6.0 * t2 - 6.0 * t) * g.inv_step : 0.0;
+  const double w5 = derivatives ? (3.0 * t2 - 4.0 * t + 1.0) : 0.0;
+  const double w6 = derivatives ? (-6.0 * t2 + 6.0 * t) * g.inv_step : 0.0;
+  const double w7 = derivatives ? (3.0 * t2 - 2.0 * t) : 0.0;
+
+  if (g.state == 2) {
+    const int F = frozen_funcs_;
+    const std::size_t stride = 2 * static_cast<std::size_t>(F);
+    const double* __restrict av = g.shared_knots + interval * stride;
+    const double* __restrict ad = av + F;
+    const double* __restrict bv = av + stride;
+    const double* __restrict bd = bv + F;
+    if (derivatives) {
+      #pragma omp simd
+      for (int mu = 0; mu < F; ++mu) {
+        const double a0 = av[mu], a1 = ad[mu], b0 = bv[mu], b1 = bd[mu];
+        vals[mu] = w0 * a0 + w1 * a1 + w2 * b0 + w3 * b1;
+        ders[mu] = w4 * a0 + w5 * a1 + w6 * b0 + w7 * b1;
+      }
+    } else {
+      #pragma omp simd
+      for (int mu = 0; mu < F; ++mu) {
+        vals[mu] = w0 * av[mu] + w1 * ad[mu] + w2 * bv[mu] + w3 * bd[mu];
+      }
+    }
+    frozen_stats_.hits += static_cast<unsigned long long>(F);
+    return true;
+  }
+
+  for (const auto& run : g.runs) {
+    if (run.packed) {
+      const Tile& tile = frozen_tiles_[run.tile];
+      const std::size_t stride = 2 * tile.lanes;
+      const double* __restrict a = tile.knots.data() + stride * interval + 2 * run.lane_start;
+      const double* __restrict b = a + stride;
+      double* __restrict vo = vals + run.mu_start;
+      if (derivatives) {
+        double* __restrict do_ = ders + run.mu_start;
+        #pragma omp simd
+        for (int lane = 0; lane < run.count; ++lane) {
+          const double a0 = a[2 * lane], a1 = a[2 * lane + 1];
+          const double b0 = b[2 * lane], b1 = b[2 * lane + 1];
+          vo[lane] = w0 * a0 + w1 * a1 + w2 * b0 + w3 * b1;
+          do_[lane] = w4 * a0 + w5 * a1 + w6 * b0 + w7 * b1;
+        }
+      } else {
+        #pragma omp simd
+        for (int lane = 0; lane < run.count; ++lane) {
+          vo[lane] = w0 * a[2 * lane] + w1 * a[2 * lane + 1] + w2 * b[2 * lane] + w3 * b[2 * lane + 1];
+        }
+      }
+    } else {
+      const double* __restrict a = frozen_[run.scalar_id].knots.data() + 2 * interval;
+      const double* __restrict b = a + 2;
+      vals[run.mu_start] = w0 * a[0] + w1 * a[1] + w2 * b[0] + w3 * b[1];
+      if (derivatives) ders[run.mu_start] = w4 * a[0] + w5 * a[1] + w6 * b[0] + w7 * b[1];
+    }
+  }
+  frozen_stats_.hits += static_cast<unsigned long long>(frozen_funcs_);
+  return true;
+}
+
+bool Radial::eval_frozen_fast_lane8(const double r[8], int ti, const int tj[8], int cnt,
+                                    bool gate, bool derivatives,
+                                    double (* __restrict dst_v)[8],
+                                    double (* __restrict dst_d)[8],
+                                    unsigned long long* hits_out) {
+  if (mode_ == RadialTableMode::Direct || frozen_ids_.empty()) return false;
+  const int F = frozen_funcs_;
+  if (F <= 0 || F > fast_ops::kMaxFastF) return false;
+  const int si = frozen_species_slots_[ti];
+  if (si < 0) return false;
+  if (fast_groups_.size() != 2 * frozen_pairs_) return false;
+
+  const std::size_t gbase = static_cast<std::size_t>(gate) * frozen_pairs_
+                          + static_cast<std::size_t>(si) * frozen_used_species_;
+  const std::size_t stride = 2 * static_cast<std::size_t>(F);
+  const double rc = basis_->max_dist;
+
+  const double* av_ptr[8];
+  double w0[8], w1[8], w2[8], w3[8], w4[8], w5[8], w6[8], w7[8];
+  unsigned char kind[8]; // 0=pad, 1=table, 2=zero(>=rc)
+
+  for (int p = 0; p < cnt; ++p) {
+    const double rp = r[p];
+    if (rp >= rc) {
+      kind[p] = 2;
+      av_ptr[p] = nullptr;
+      continue;
+    }
+    const int sj = frozen_species_slots_[tj[p]];
+    if (sj < 0) return false;
+    const FastGroup& g = fast_groups_[gbase + static_cast<std::size_t>(sj)];
+    if (g.state != 2) return false;
+    if (!(std::isfinite(rp) && rp >= g.lo && rp <= g.hi && g.hi > g.lo)) return false;
+    const std::size_t interval = std::min(static_cast<std::size_t>((rp - g.lo) * g.inv_step), g.intervals - 1);
+    const double t = (rp == g.hi) ? 1.0 : (rp - (g.lo + static_cast<double>(interval) * g.step)) * g.inv_step;
+    const double t2 = t * t, t3 = t2 * t;
+    w0[p] = 2.0 * t3 - 3.0 * t2 + 1.0;
+    w1[p] = (t3 - 2.0 * t2 + t) * g.step;
+    w2[p] = -2.0 * t3 + 3.0 * t2;
+    w3[p] = (t3 - t2) * g.step;
+    if (derivatives) {
+      w4[p] = (6.0 * t2 - 6.0 * t) * g.inv_step;
+      w5[p] = 3.0 * t2 - 4.0 * t + 1.0;
+      w6[p] = (-6.0 * t2 + 6.0 * t) * g.inv_step;
+      w7[p] = 3.0 * t2 - 2.0 * t;
+    }
+    av_ptr[p] = g.shared_knots + interval * stride;
+    kind[p] = 1;
+  }
+  for (int p = cnt; p < 8; ++p) { kind[p] = 0; av_ptr[p] = nullptr; }
+
+  auto prefetch_row = [&](const double* ap) {
+    if (!ap) return;
+    const std::size_t nlines = std::min<std::size_t>((stride * 2 + 7) >> 3, 24);
+    for (std::size_t c = 0; c < nlines; ++c) fast_ops::prefetch_t0(ap + c * 8);
+  };
+  if (cnt > 0 && kind[0] == 1) prefetch_row(av_ptr[0]);
+
+  alignas(64) double tv[8][fast_ops::kMaxFastF];
+  alignas(64) double td[8][fast_ops::kMaxFastF];
+  std::size_t hit_edges = 0;
+  for (int p = 0; p < cnt; ++p) {
+    if (p + 1 < cnt && kind[p + 1] == 1) prefetch_row(av_ptr[p + 1]);
+    if (kind[p] != 1) {
+      for (int mu = 0; mu < F; ++mu) { tv[p][mu] = 0.0; if (derivatives) td[p][mu] = 0.0; }
+      continue;
+    }
+    const double* __restrict av = av_ptr[p];
+    const double* __restrict ad = av + F;
+    const double* __restrict bv = av + stride;
+    const double* __restrict bd = bv + F;
+    const double c0 = w0[p], c1 = w1[p], c2 = w2[p], c3 = w3[p];
+    double* __restrict vp = tv[p];
+    if (derivatives) {
+      const double c4 = w4[p], c5 = w5[p], c6 = w6[p], c7 = w7[p];
+      double* __restrict dp = td[p];
+      #pragma omp simd
+      for (int mu = 0; mu < F; ++mu) {
+        const double a0 = av[mu], a1 = ad[mu], b0 = bv[mu], b1 = bd[mu];
+        vp[mu] = c0 * a0 + c1 * a1 + c2 * b0 + c3 * b1;
+        dp[mu] = c4 * a0 + c5 * a1 + c6 * b0 + c7 * b1;
+      }
+    } else {
+      #pragma omp simd
+      for (int mu = 0; mu < F; ++mu) {
+        vp[mu] = c0 * av[mu] + c1 * ad[mu] + c2 * bv[mu] + c3 * bd[mu];
+      }
+    }
+    ++hit_edges;
+  }
+  const double* tv_rows[8] = { tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7] };
+  fast_ops::transpose_8xN_to_Nx8(tv_rows, cnt, F, dst_v);
+  if (derivatives) {
+    const double* td_rows[8] = { td[0], td[1], td[2], td[3], td[4], td[5], td[6], td[7] };
+    fast_ops::transpose_8xN_to_Nx8(td_rows, cnt, F, dst_d);
+  }
+  const unsigned long long h = static_cast<unsigned long long>(hit_edges * static_cast<std::size_t>(F));
+  if (hits_out) *hits_out += h;
+  else frozen_stats_.hits += h;
+  return true;
+}
+
+void Radial::prepare_shared_tables(const std::vector<unsigned char>& active_pairs) {
+  if (mode_ == RadialTableMode::Direct || frozen_ids_.empty() || frozen_funcs_ <= 0) return;
+  if (angular_cutoff_ != basis_->max_dist) return;
+  const std::size_t C = static_cast<std::size_t>(frozen_model_species_);
+  if (active_pairs.size() != C * C) return;
+  if (shared_pair_built_.size() != C * C) shared_pair_built_.assign(C * C, 0);
+  if (fast_groups_.size() != 2 * frozen_pairs_) fast_groups_.resize(2 * frozen_pairs_);
+
+  const double lo = std::max(0.0, basis_->min_dist);
+  const double hi = basis_->max_dist;
+  if (!(hi > lo)) return;
+  const double count_d = std::ceil((hi - lo) / spacing_);
+  if (!std::isfinite(count_d) || count_d < 1.0 || count_d >= double(std::numeric_limits<std::size_t>::max())) return;
+  const std::size_t n = static_cast<std::size_t>(count_d);
+  const double step = (hi - lo) / double(n);
+  const double inv_step = 1.0 / step;
+  const int F = frozen_funcs_;
+  const int R = basis_->rb_size;
+  if(n>=(budget_-frozen_stats_.bytes)/sizeof(double)/2/std::size_t(F)) return;
+  const std::size_t table_doubles = (n + 1) * 2 * static_cast<std::size_t>(F);
+  const std::size_t table_bytes = table_doubles * sizeof(double);
+
+  // Collect newly active groups across (gate=0,1) and deduplicate identical handle vectors.
+  struct PendingGroup {
+    std::size_t gidx;
+    std::size_t unique_idx;
+  };
+  std::vector<PendingGroup> pending;
+  std::vector<std::vector<std::size_t>> unique_handles;
+  std::map<std::vector<std::size_t>, std::size_t> handle_map;
+  // Seed map with already-built shared groups to preserve dedup across rebuilds
+  for (std::size_t gidx = 0; gidx < 2 * frozen_pairs_; ++gidx) {
+    if (fast_groups_[gidx].state == 2 && fast_groups_[gidx].shared_knots) {
+      const std::size_t* h = frozen_ids_.data() + gidx * static_cast<std::size_t>(F);
+      std::vector<std::size_t> key(h, h + F);
+      handle_map.emplace(std::move(key), std::numeric_limits<std::size_t>::max() - gidx);
+    }
+  }
+
+  std::size_t new_bytes = 0;
+  for (std::size_t ti = 0; ti < C; ++ti) {
+    const int si = frozen_species_slots_[ti];
+    if (si < 0) continue;
+    for (std::size_t tj = 0; tj < C; ++tj) {
+      if (!active_pairs[ti * C + tj] || shared_pair_built_[ti * C + tj]) continue;
+      const int sj = frozen_species_slots_[tj];
+      if (sj < 0) continue;
+      shared_pair_built_[ti * C + tj] = 1;
+      const std::size_t pair_slot = static_cast<std::size_t>(si) * frozen_used_species_ + static_cast<std::size_t>(sj);
+      for (int gate = 0; gate < 2; ++gate) {
+        const std::size_t gidx = static_cast<std::size_t>(gate) * frozen_pairs_ + pair_slot;
+        if (fast_groups_[gidx].state != 0) continue;
+        const std::size_t* h = frozen_ids_.data() + gidx * static_cast<std::size_t>(F);
+        std::vector<std::size_t> key(h, h + F);
+        auto it = handle_map.find(key);
+        if (it != handle_map.end()) {
+          if (it->second > std::numeric_limits<std::size_t>::max() / 2) {
+            const std::size_t src_gidx = std::numeric_limits<std::size_t>::max() - it->second;
+            fast_groups_[gidx] = fast_groups_[src_gidx];
+          } else {
+            pending.push_back({gidx, it->second});
+          }
+        } else {
+          if (table_bytes > budget_-frozen_stats_.bytes-new_bytes) continue;
+          const std::size_t uid = unique_handles.size();
+          handle_map.emplace(key, uid);
+          unique_handles.push_back(std::move(key));
+          pending.push_back({gidx, uid});
+          new_bytes += table_bytes;
+        }
+      }
+    }
+  }
+  if (unique_handles.empty()) return;
+
+  const std::size_t n_unique = unique_handles.size();
+  const std::size_t total_doubles = n_unique * table_doubles;
+  double* base_ptr = nullptr;
+  int shm_rank = 0, shm_size = 1;
+  bool using_mpi_win = false;
+
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  MPI_Win win = MPI_WIN_NULL;
+  if (shared_ && shared_->comm != MPI_COMM_NULL && shared_->size > 1) {
+    shm_rank = shared_->rank;
+    shm_size = shared_->size;
+    MPI_Aint alloc_bytes = (shm_rank == 0) ? static_cast<MPI_Aint>(total_doubles * sizeof(double)) : 0;
+    void* local_ptr = nullptr;
+    if (MPI_Win_allocate_shared(alloc_bytes, sizeof(double), MPI_INFO_NULL, shared_->comm, &local_ptr, &win) == MPI_SUCCESS) {
+      MPI_Aint sz = 0; int disp = 0;
+      void* qptr = nullptr;
+      MPI_Win_shared_query(win, 0, &sz, &disp, &qptr);
+      base_ptr = static_cast<double*>(qptr);
+      using_mpi_win = (base_ptr != nullptr);
+      if (using_mpi_win) shared_->wins.push_back(win);
+      else MPI_Win_free(&win);
+    }
+  }
+#endif
+
+  if (!using_mpi_win) {
+    shm_rank=0; shm_size=1;
+    try {
+      local_contig_tables_.emplace_back(total_doubles);
+      base_ptr = local_contig_tables_.back().data();
+    } catch (const std::bad_alloc&) {
+      return;
+    }
+  }
+
+  const bool prev_active = basis_->SetInferenceRadialTableActive(false);
+  struct Restore { radial_math::AnyRadialBasis* b; bool a; ~Restore(){ b->SetInferenceRadialTableActive(a); } } restore{basis_.get(), prev_active};
+
+  // Sample all grid knots in parallel across shm ranks, reusing RB_CalcForCutoff across shared (slope,shift,channel)
+  std::vector<unsigned char> valid_u(n_unique, 1);
+  auto eval_point = [&](const std::vector<std::size_t>& h, double r, double* out_v, double* out_d) -> bool {
+    bool have = false;
+    int prev_ch = -1;
+    double prev_sl = 0.0, prev_sh = 0.0;
+    for (int mu = 0; mu < F; ++mu) {
+      const Frozen& f = frozen_[h[mu]];
+      if (!have || f.channel != prev_ch ||
+          std::memcmp(&prev_sl, &f.slope, sizeof(double)) != 0 ||
+          std::memcmp(&prev_sh, &f.shift, sizeof(double)) != 0) {
+        basis_->RB_CalcForCutoff(r, f.slope, f.shift, f.channel, f.cutoff, true);
+        have = true; prev_ch = f.channel; prev_sl = f.slope; prev_sh = f.shift;
+      }
+      double v = 0.0, d = 0.0;
+      for (int b = 0; b < R; ++b) {
+        const double bv = basis_->rb_vals[b], bd = basis_->rb_ders[b];
+        if (!std::isfinite(bv) || !std::isfinite(bd)) return false;
+        v += f.coeff[b] * bv;
+        d += f.coeff[b] * bd;
+      }
+      if (!std::isfinite(v) || !std::isfinite(d)) return false;
+      out_v[mu] = v;
+      out_d[mu] = d;
+    }
+    return true;
+  };
+
+  for (std::size_t u = 0; u < n_unique; ++u) {
+    double* tbl = base_ptr + u * table_doubles;
+    const auto& h = unique_handles[u];
+    const std::size_t stride = 2 * static_cast<std::size_t>(F);
+    for (std::size_t i = static_cast<std::size_t>(shm_rank); i <= n; i += static_cast<std::size_t>(shm_size)) {
+      const double r = (i == n) ? hi : (lo + static_cast<double>(i) * step);
+      double* row = tbl + i * stride;
+      if (!eval_point(h, r, row, row + F)) { valid_u[u] = 0; break; }
+    }
+  }
+
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  if (using_mpi_win) {
+    MPI_Win_fence(0, shared_->wins.back());
+  }
+#endif
+
+  // Midpoint Hermite accuracy check in parallel across shm ranks
+  std::vector<double> mid_v(F), mid_d(F);
+  for (std::size_t u = 0; u < n_unique; ++u) {
+    if (!valid_u[u]) continue;
+    const double* tbl = base_ptr + u * table_doubles;
+    const auto& h = unique_handles[u];
+    const std::size_t stride = 2 * static_cast<std::size_t>(F);
+    for (std::size_t i = static_cast<std::size_t>(shm_rank); i < n; i += static_cast<std::size_t>(shm_size)) {
+      const double rmid = lo + (static_cast<double>(i) + 0.5) * step;
+      if (!eval_point(h, rmid, mid_v.data(), mid_d.data())) { valid_u[u] = 0; break; }
+      const double* av = tbl + i * stride;
+      const double* ad = av + F;
+      const double* bv = av + stride;
+      const double* bd = bv + F;
+      for (int mu = 0; mu < F; ++mu) {
+        const double hv = 0.5 * (av[mu] + bv[mu]) + 0.125 * step * (ad[mu] - bd[mu]);
+        const double hd = 1.5 * (bv[mu] - av[mu]) * inv_step - 0.25 * (ad[mu] + bd[mu]);
+        if (!(std::abs(hv - mid_v[mu]) <= 1e-7 * (1.0 + std::abs(mid_v[mu])) &&
+              std::abs(hd - mid_d[mu]) <= 1e-4 * (1.0 + std::abs(mid_d[mu])))) {
+          valid_u[u] = 0; break;
+        }
+      }
+      if (!valid_u[u]) break;
+    }
+  }
+
+#if !defined(MPI_STUBS) && defined(SUS2_SL_USE_MPI)
+  if (using_mpi_win) {
+    MPI_Allreduce(MPI_IN_PLACE, valid_u.data(), static_cast<int>(n_unique), MPI_UNSIGNED_CHAR, MPI_BAND, shared_->comm);
+  }
+#endif
+
+  for (std::size_t u = 0; u < n_unique; ++u) {
+    if (valid_u[u]) {
+      frozen_stats_.tables += static_cast<unsigned long long>(F);
+    }
+  }
+  frozen_stats_.bytes+=new_bytes;
+  for (const auto& pg : pending) {
+    if (valid_u[pg.unique_idx]) {
+      FastGroup& g = fast_groups_[pg.gidx];
+      g.state = 2;
+      g.lo = lo; g.hi = hi; g.step = step; g.inv_step = inv_step;
+      g.intervals = n;
+      g.shared_knots = base_ptr + pg.unique_idx * table_doubles;
+    }
+  }
+  reset_generic_budget();
+}
+
 }}

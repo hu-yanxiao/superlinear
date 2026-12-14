@@ -8,6 +8,11 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#if __has_include("sus2_sl_warp.h")
+#include "sus2_sl_warp.h"
+#else
+#include "../../../src/sus2_sl_warp.h"
+#endif
 
 namespace LAMMPS_NS { namespace SUS2SL {
 class MixRadial {
@@ -15,12 +20,15 @@ class MixRadial {
   explicit MixRadial(const Model &m)
       : model_(m), basis_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,
                           m.scaling,m.text("radial_cutoff_type","legacy"),
-                          m.integer("radial_cutoff_p",5),m.angular_max_dist,m.has("directional_gate_l_max")?m.kmax:0),
+                          m.integer("radial_cutoff_p",5),m.angular_max_dist,m.kmax),
         L_(m.lmax+1), K_(m.kmax), G_(m.integer("two_layer_gate_k_rank")), O_(m.integer("outer_k_rank",1)),
         inner_(m.numbers("effect_inner_mix_coeffs")), outer_(m.numbers("two_layer_gate_radial_mixing_coeffs")),
         scales_(m.numbers("scal_coeffs")), separate_(m.numbers("two_layer_gate_scaling_coeffs")),
         type_(m.numbers("two_layer_gate_type_coeffs")), by_k_(m.text("scaling_map")=="K") {
     const int C=m.species_count, F=m.radial_funcs;
+    asymmetric_=m.text("radial_basis_type")=="RBChebyshev_sss_asym";
+    chebyshev_=(asymmetric_ || m.text("radial_basis_type")=="RBChebyshev_sss")
+              && m.text("radial_cutoff_type","legacy")=="legacy";
     adaptive_=m.text("outer_radial_mode")=="adaptive-mix-basis";
     if(adaptive_) {
       const auto projection=m.text("adaptive_radial_projection","full");
@@ -123,8 +131,143 @@ class MixRadial {
     direct(r,ti,tj,gate,shell,deriv,v,d);
   }
 
+
+  // Layout of an edge's two shell curves is [V0,D0,V+,D+] for
+  // the inner layer followed by the same four ranges for the outer layer.
+  // When their warps coincide we can form all eight ranges in one visit.
+  bool can_fuse() const {
+    return enabled_ && mode_==RadialTableMode::Direct && chebyshev_ && shared_scale_;
+  }
+
+  void fused(double r,int ti,int tj,double* curves) {
+    if (!adaptive_) fused_impl<false,false>(r,ti,tj,curves);
+    else if (shared_n_) fused_impl<true,true>(r,ti,tj,curves);
+    else fused_impl<true,false>(r,ti,tj,curves);
+  }
+
+  template<bool Adaptive,bool SharedN>
+  void fused_impl(double r,int ti,int tj,double* curves) {
+    const int B=model_.radial_size,C=model_.species_count,F=K_*L_;
+    const int nw=by_k_?K_:F;
+    const int span=C*C,ij=ti*C+tj;
+    const int ng=G_*L_,width=O_*(Adaptive ? 1+lanes_ : K_);
+    const int nt=SharedN?lanes_:1;
+    const auto ab=source_species_?std::size_t(tj)*F*B*nt*O_:0;
+    const double* scales=scales_.data()+ij;
+    double* x=warp_.data(),*dx=x+nw;
+    for(int w=0;w<nw;++w) {
+      const auto p=std::size_t(2)*w*span;
+      dx[w]=.5*scales[p];
+      x[w]=dx[w]*(r-scales[p+span]);
+    }
+    if(asymmetric_){
+      for(int w=0;w<nw;++w) {
+        auto a=sus2_sl_warp::evaluate<1>(x[w],eta_[by_k_?w:w/L_]);
+        x[w]=a.x; dx[w]*=a.first;
+      }
+    }else{
+      for(int w=0;w<nw;++w)x[w]=std::tanh(x[w]);
+      for(int w=0;w<nw;++w)dx[w]*=1.-x[w]*x[w];
+    }
+    std::fill_n(curves,2*(ng+width*L_),0.);
+    for(int k=0;k<K_;++k)for(int l=0;l<L_;++l) {
+      const int mu=k*L_+l,w=by_k_?k:mu;
+      const double cutoff=l?model_.angular_max_dist:model_.max_dist;
+      if(r>=cutoff)continue;
+      if(!l || !by_k_ || (l==1 && cutoff!=model_.max_dist)) {
+        const double dr=r-cutoff;
+        rb_[0]=model_.scaling*(dr*dr);
+        dr_[0]=model_.scaling*(2.*dr);
+        if(B>1) {
+          rb_[1]=x[w]*rb_[0]; dr_[1]=x[w]*dr_[0]+dx[w]*rb_[0];
+        }
+        for(int n=2;n<B;++n){
+          rb_[n]=2.*x[w]*rb_[n-1]-rb_[n-2];
+          dr_[n]=2.*(x[w]*dr_[n-1]+dx[w]*rb_[n-1])-dr_[n-2];
+        }
+      }
+      const int head=l?l+1:0,rows=l?L_-1:1;
+      const auto a=std::size_t(l*K_+k)*B;
+      double* g=curves+head*G_;
+      contract_effect<true>((Adaptive ? inner4_ : inner_).data()+a*((G_+3)/4)*4,G_,gate_factor(ti,tj,mu),true,g,g+rows*G_);
+      double* v=curves+2*ng+head*width;
+      double* d=v+rows*width;
+      if(!Adaptive){
+        contract_effect<true>(outer_.data()+a*((O_+3)/4)*4,O_,1.,false,v+k*O_,d+k*O_);
+        continue;
+      }
+      const auto* types=model_.radial_coeffs.data()+mu*(B+C)+B;
+      const double fac=types[ti]*types[tj];
+      // Read a row of the base matrix once for both derivatives.
+      // Keep the accumulator live across n, especially for shared-n.
+      const auto* base=outer_by_o_.data()+a*O_;
+      const auto* amp=amp_by_o_.data()+ab+a*nt*O_;
+      accumulate(v,d,base,fac,B,O_);
+      if(SharedN){
+        for(int n=0;n<B;++n){
+          const auto first=std::size_t(n)*nt*O_;
+          add_row(v+O_,d+O_,amp+first,fac*rb_[n],fac*dr_[n],nt*O_);
+        }
+      }else{
+        for(int n=0;n<B;++n)
+          add_row(v+(n+1)*O_,d+(n+1)*O_,amp+n*O_,fac*rb_[n],fac*dr_[n],O_);
+      }
+    }
+  }
+  void enable_fusion(bool enabled) {
+    enabled_=enabled;
+    if(!can_fuse())return;
+    const int B=model_.radial_size;
+    warp_.resize(2*L_*K_); rb_.resize(B); dr_.resize(B); eta_.resize(K_);
+    for(int k=0;k<K_;++k)eta_[k]=sus2_sl_warp::channel_eta(k,K_);
+    if(!adaptive_ || !inner4_.empty())return;
+    inner4_=inner_;
+    transpose(inner4_,G_);
+    // No O(C^2) precomputation. Reorder the immutable model once.
+    auto reorder=[&](const std::vector<double>& src,std::vector<double>& dst,int features) {
+      dst.resize(src.size());
+      const auto stride=std::size_t(O_)*features;
+      for(std::size_t base=0;base<src.size();base+=stride)
+        for(int a=0;a<O_;++a)for(int f=0;f<features;++f)
+          dst[base+f*O_+a]=src[base+a*features+f];
+    };
+    reorder(outer_,outer_by_o_,B*K_);
+    reorder(amplitude_,amp_by_o_,B*K_*(shared_n_?lanes_:1));
+  }
+
+  std::size_t fusion_bytes() const {
+    return sizeof(double)*(inner4_.capacity()+outer_by_o_.capacity()+amp_by_o_.capacity()+
+                          warp_.capacity()+eta_.capacity());
+  }
  private:
   const Model &model_;
+  bool enabled_=false,chebyshev_=false,asymmetric_=false;
+  std::vector<double> inner4_,outer_by_o_,amp_by_o_,warp_,eta_;
+  const double* packed_inner()const {return adaptive_?inner4_.data():inner_.data();}
+  void accumulate(double* __restrict v,double* __restrict d,
+                  const double* __restrict src,double factor,int basis,int channels) const {
+    int a=0;
+    for(;a+4<=channels;a+=4) {
+      double x[4],y[4];
+      for(int t=0;t<4;++t){x[t]=v[a+t]; y[t]=d[a+t];}
+      for(int n=0;n<basis;++n) {
+        const auto* row=src+n*channels+a;
+        const double f=rb_[n]*factor,df=dr_[n]*factor;
+        for(int t=0;t<4;++t){x[t]+=row[t]*f;y[t]+=row[t]*df;}
+      }
+      for(int t=0;t<4;++t){v[a+t]=x[t]; d[a+t]=y[t];}
+    }
+    for(;a<channels;++a)for(int n=0;n<basis;++n){
+      const double w=src[n*channels+a];
+      v[a]+=w*(rb_[n]*factor);d[a]+=w*(dr_[n]*factor);
+    }
+  }
+  static inline void add_row(double* __restrict v,double* __restrict d,
+                             const double* __restrict src,double f,double df,int n){
+    if(n==8){
+      for(int a=0;a<8;++a){v[a]+=src[a]*f;d[a]+=src[a]*df;}
+    }else for(int a=0;a<n;++a){v[a]+=src[a]*f;d[a]+=src[a]*df;}
+  }
   Radial basis_;
   const int L_,K_,G_,O_;
   std::vector<double> inner_,outer_,scales_,separate_,type_,rb_,dr_;

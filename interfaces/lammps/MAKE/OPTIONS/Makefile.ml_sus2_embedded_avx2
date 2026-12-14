@@ -2,3 +2,5 @@
 # Retain the established Intel MPI / AVX2 route and precise validation/math.
 include ../MAKE/OPTIONS/Makefile.ml_sus2_embedded_base_avx2
 pair_sus2_embedded.o $(patsubst ../%.cpp,%.o,$(wildcard ../sus2_sl_*.cpp)): CCFLAGS += -fp-model precise
+# Only the standalone pair projections use the linked ILP64 MKL interface.
+sus2_sl_kernel.o sus2_sl_adaptive.o: CCFLAGS += -DSUS2_SL_MKL_ILP64

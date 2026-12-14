@@ -203,7 +203,9 @@ void Model::load(const std::string &path) {
     if(key.compare(0,17,"directional_gate_")==0) {
       require(depth==0,"directional gate field must fit one line");
       if(key=="directional_gate_l_max") require(previous=="two_layer_gate_radial_mixing_coeffs","misplaced "+key);
-      if(key=="directional_gate_weight_count") require(previous=="directional_gate_l_max","misplaced "+key);
+      if(key=="directional_gate_limits") require(previous=="directional_gate_l_max","misplaced "+key);
+      if(key=="directional_gate_weight_count")
+        require(previous==(directional_channels_cross() ? "directional_gate_limits" : "directional_gate_l_max"),"misplaced "+key);
       if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
     }
     previous=key;
@@ -272,12 +274,24 @@ void Model::load(const std::string &path) {
     }
   }
 }
+sus2::directional::Limits Model::directional_limits() const {
+  const auto value=text("directional_gate_limits");
+  require(value.size()>=7 && value.front()=='{' && value.back()=='}' &&
+          std::count(value.begin(),value.end(),',')==2,
+          "expected directional_gate_limits = {J,H,lambda}");
+  const auto limits=sus2::directional::Limits::Parse(value.substr(1,value.size()-2));
+  limits.CheckModel(lmax);
+  require(limits.order()==integer("directional_gate_l_max"),"inconsistent directional limits");
+  return limits;
+}
+
 void Model::validate() const {
   validate_index_capacity(*this);
   const auto ver=text("version");
   const bool transverse=directional_transverse();
   const bool directional=transverse || ver=="1.14.0" || ver=="1.15.0";
-  const std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
+  std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
+  if (directional_channels_cross()) direction_keys.insert("directional_gate_limits");
   for(const auto &f:fields)
     if(f.first.compare(0,17,"directional_gate_")==0)
       require(directional && direction_keys.count(f.first),"unexpected directional gate metadata "+f.first);
@@ -310,8 +324,8 @@ void Model::validate() const {
   require(max_dist>min_dist && min_dist>=0 && scaling>0,"invalid distance or scaling");
   require(std::isfinite(angular_max_dist)&&angular_max_dist>0&&angular_max_dist<=max_dist,"angular_max_dist must be finite and in (0,max_dist]");
   require(angular_max_dist==max_dist || text("radial_basis_type")=="RBChebyshev_sss" ||
-          text("radial_basis_type")=="RBLaguerre_log1p" || (directional && text("radial_basis_type")=="RBChebyshev_sss_asym"),
-          "two-cutoff support requires RBChebyshev_sss, RBLaguerre_log1p or directional RBChebyshev_sss_asym");
+          text("radial_basis_type")=="RBLaguerre_log1p" || text("radial_basis_type")=="RBChebyshev_sss_asym",
+          "two-cutoff support requires RBChebyshev_sss, RBLaguerre_log1p or RBChebyshev_sss_asym");
   const auto sm=text("scaling_map","LK"); require(sm=="L" || sm=="K" || sm=="LK" || sm=="pair","unknown scaling_map");
   auto count=[&](const std::string &key,size_t n) { require(numbers(key).size()==n,"wrong coefficient count in "+key); };
   count("shift_coeffs",species_count); count("species_coeffs",species_count);
@@ -330,7 +344,7 @@ void Model::validate() const {
   const bool adaptive_mix=outer=="adaptive-mix-basis";
   const bool mix=adaptive_mix || outer=="effect-mix-basis";
   require(adaptive_mix==(ver=="1.13.0" || ver=="1.15.0" || ver=="1.17.0" || ver=="1.19.0" || ver=="1.21.0" || ver=="1.23.0"),"adaptive-mix-basis requires version 1.13.0, 1.15.0, 1.17.0, 1.19.0, 1.21.0 or 1.23.0 and vice versa");
-  require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0" || ver=="1.16.0" || ver=="1.18.0" || ver=="1.20.0" || ver=="1.22.0"),"effect-mix-basis requires version 1.12.0, 1.14.0, 1.16.0, 1.18.0, 1.20.0 or 1.22.0 and vice versa");
+  require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0" || ver=="1.16.0" || ver=="1.18.0" || ver=="1.20.0" || ver=="1.22.0" || ver=="1.24.0"),"effect-mix-basis requires version 1.12.0, 1.14.0, 1.16.0, 1.18.0, 1.20.0, 1.22.0 or 1.24.0 and vice versa");
   require(mix || outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
   require(!has("effect_gate_projection") || (!adaptive_mix && mix && text("effect_gate_projection")=="tanh-gate"),
           "unsupported Effect gate projection");
@@ -378,7 +392,9 @@ void Model::validate() const {
       const int lanes=adaptive_mix ? (projection=="shared-n"?integer("adaptive_radial_shared_n_rank",1):radial_size) : 1;
       const int j=integer("directional_gate_l_max");
       const int blocks=directional_azimuth()?sus2_azimuth::blocks(j,directional_cross(),directional_joint()):j*(transverse?2:1);
-      const int n=index_product("directional gate weights",{lmax+1,channels,lanes,blocks,G});
+      const int width=directional_channels_cross() ? directional_limits().CrossWidth(G)
+                                                  : index_product("directional columns",{blocks,G});
+      const int n=index_product("directional gate weights",{lmax+1,channels,lanes,width});
       require(integer("directional_gate_weight_count")==n,"wrong directional_gate_weight_count");
       count("directional_gate_weights",n);
     }

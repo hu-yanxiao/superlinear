@@ -12,18 +12,22 @@ binary = args.binary.resolve()
 config = Path(__file__).with_name("pure_w_regularization.cfg").resolve()
 
 with TemporaryDirectory() as temp:
-    for layout, sharing in (("mix", "LK"), ("mix", "K"), ("separate", "L"), ("separate", "pair"), ("effect-mix", "LK")):
+    for layout, sharing in (("mix", "LK"), ("mix", "K"), ("separate", "L"), ("separate", "pair"), ("effect-mix", "LK"),
+                            ("legacy-effect", "L"), ("legacy-effect", "pair"),
+                            ("legacy-static", "pair")):
         seed = Path(temp) / f"{layout}-{sharing}.sus2"
         options = ["--effect-radial-layout=mix-basis"] if "mix" in layout else []
-        if layout != "effect-mix":
+        if layout in ("mix", "separate"):
             options.append("--superlinear-mode=radial-coefficient-gate")
+        gate = [] if layout == "legacy-static" else [
+            "--two-layer-gate-k-rank=2", "--two-layer-gate-body-order=2", "--two-layer-gate"]
         subprocess.run([binary, "init-sh", seed, *options, f"--scaling-map={sharing}",
                         "--radial-basis-type=RBChebyshev_sss_asym",
                         "--species-count=2",
                         "--l-max=1", "--k-max=3", "--radial-basis-size=3",
-                        "--body-order=2", "--two-layer-gate-body-order=2",
-                        "--outer-k-rank=2", "--two-layer-gate-k-rank=2",
-                        "--two-layer-gate", "--cutoff=4", "--angular-cutoff=3.5"], check=True)
+                        "--body-order=2", *gate,
+                        "--outer-k-rank=2",
+                        "--cutoff=4", "--angular-cutoff=3.5"], check=True)
         trained = seed.with_suffix(".trained.sus2")
         subprocess.run([args.seed_helper.resolve(), seed, trained], check=True)
         result = subprocess.run([binary, "check-loss-gradient-dev", trained, config,

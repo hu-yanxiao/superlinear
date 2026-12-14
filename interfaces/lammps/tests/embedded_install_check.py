@@ -21,11 +21,30 @@ with tempfile.TemporaryDirectory(prefix="sus2-embedded-install-") as temporary:
             assert (root/path).read_text()==text,path
     assert (root/"src/pair_sus2_embedded.cpp").exists()
     assert (root/"src/sus2_sl_zbl.h").exists()
-    azimuth = installer.parents[3]/"dev_src/sus2_sl_azimuth.h"
+    package = installer.parents[1]
+    repo = installer.parents[3]
+    shared = [repo/"dev_src/sus2_sl_azimuth.h", repo/"dev_src/sus2_sl_cross.h",
+              repo/"src/sus2_sl_warp.h", repo/"src/mlp/directional_options.h"]
+    cpu = [*shared, *(package/"ML-SUS2").glob("sus2_sl_*.inc"),
+           *(package/"ML-SUS2").glob("sus2_sl_*.h")]
+    gpu = [package/"ML-SUS2/sus2_sl_cuda.cu",
+           package/"ML-SUS2/sus2_sl_cuda_graph.cuh", package/"ML-SUS2/sus2_sl_cuda_mix.cuh"]
     for directory in (root/"src", root/"src/ML-SUS2"):
-        assert (directory/"sus2_sl_azimuth.h").read_bytes() == azimuth.read_bytes()
+        for header in cpu:
+            assert (directory/header.name).read_bytes() == header.read_bytes(), header
+        assert not (directory/"sus2_sl_cuda.cu").exists()
+    cuda = installer.with_name("install_superlinear_embedded_cuda.sh")
+    for repeat in range(2):
+        subprocess.run(["bash",str(cuda),str(root)],check=True,capture_output=True,text=True)
+        for path,text in protected.items():
+            assert (root/path).read_text()==text,path
+        for directory in (root/"src", root/"src/ML-SUS2"):
+            for header in cpu+gpu:
+                assert (directory/header.name).read_bytes() == header.read_bytes(),header
+        target=Path("MAKE/OPTIONS/Makefile.ml_sus2_embedded_cuda")
+        assert (root/"src"/target).read_bytes() == (package/target).read_bytes()
     assert not (root/"lib").exists(),"Unexpected external library installation"
     (root/"src/pair_sus2_superlinear.cpp").write_text("native wrapper sentinel\n")
     rejected=subprocess.run(["bash",str(installer),str(root)],capture_output=True,text=True)
     assert rejected.returncode!=0 and "separate source tree" in rejected.stderr
-print("PASS: repeatable standalone install, historical files untouched, wrapper conflict rejected")
+print("PASS: repeatable standalone CPU/CUDA install, historical files untouched, wrapper conflict rejected")

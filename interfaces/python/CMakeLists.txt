@@ -36,6 +36,7 @@ pybind11_add_module(_core MODULE NO_EXTRAS
   "${S}/dev_src/sus2_sl_azimuth.h"
   "${S}/dev_src/matvec_oper.cpp" "${S}/dev_src/mtpr.cpp"
   "${S}/dev_src/mtpr_sh.cpp" "${S}/dev_src/mtpr_pure_w.cpp"
+  "${S}/dev_src/mtpr_fast_kernels.cpp"
   "${S}/dev_src/pure_w_execution.cpp" "${S}/dev_src/pure_w_basis_kernels.cpp"
   "${S}/dev_src/mtpr_adaptive_radial.cpp"
   "${S}/dev_src/mtpr_adaptive_initialization.cpp"

@@ -5,6 +5,7 @@ set(SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/mtpr_adaptive_initialization.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mtpr_adaptive_radial.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mtpr_sh.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/mtpr_fast_kernels.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/mtpr_trainer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/non_linear_regression.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/sh_model_init.cpp

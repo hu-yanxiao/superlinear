@@ -4444,6 +4444,12 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 	double stress_mae_ev_l = 0.0;
 	double stress_rmse_ev_l = 0.0;
 
+		struct PenaltyShardingGuard {
+			MTPR_trainer* owner;
+			~PenaltyShardingGuard() { owner->ResetGlobalPenaltySharding(); }
+		} penalty_sharding_guard{this};
+		SetGlobalPenaltySharding(prank, psize, static_cast<double>(K));
+
 
 
 		bool converge = false;

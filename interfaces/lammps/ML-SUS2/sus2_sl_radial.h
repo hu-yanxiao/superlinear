@@ -21,6 +21,9 @@ class Radial {
   Radial(const std::string& type, double min_dist, double max_dist, int size,
          double scaling = 1.0, const std::string& cutoff = "legacy", int p = 5, double angular_max_dist = 0,
          int asymmetric_channels = 0);
+  ~Radial();
+  void configure_shared_comm(void* mpi_comm_ptr);
+  void prepare_shared_tables(const std::vector<unsigned char>& active_pairs);
   void configure(RadialTableMode mode, double spacing = 0.001,
                  std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
   // With derivatives=false only vals is refreshed; ders remains unchanged.
@@ -39,6 +42,15 @@ class Radial {
   bool eval_frozen(double r, int pair, bool gate,
                    std::vector<double>& vals, std::vector<double>& ders,
                    RadialInterpolation* interpolation=nullptr, bool derivatives=true);
+  bool eval_frozen_fast(double r, int ti, int tj, bool gate,
+                        double* __restrict vals, double* __restrict ders,
+                        bool derivatives=true);
+  bool eval_frozen_fast_lane8(const double r[8], int ti, const int tj[8], int cnt,
+                              bool gate, bool derivatives,
+                              double (* __restrict dst_v)[8],
+                              double (* __restrict dst_d)[8],
+                              unsigned long long* hits_out = nullptr);
+  void add_frozen_hits(unsigned long long hits) { frozen_stats_.hits += hits; }
   bool frozen_available() const { return mode_!=RadialTableMode::Direct&&!frozen_ids_.empty(); }
   int size() const { return basis_->rb_size; }
  private:
@@ -58,6 +70,26 @@ class Radial {
   };
   std::vector<Frozen> frozen_;
   std::vector<Tile> frozen_tiles_;
+  struct FastRun {
+    std::size_t tile=0, lane_start=0;
+    int mu_start=0, count=0;
+    bool packed=false;
+    std::size_t scalar_id=0;
+  };
+  struct FastGroup {
+    int state=0; // 0=uncompiled, 1=ready, 2=shared_contig, -1=fallback
+    double lo=0, hi=0, step=0, inv_step=0;
+    std::size_t intervals=0;
+    const double* shared_knots=nullptr; // [grid][2][F] contiguous in MPI shared window or local vector
+    std::vector<FastRun> runs;
+  };
+  std::vector<FastGroup> fast_groups_;
+  void compile_fast_group(std::size_t gidx, const std::size_t* handles);
+  void free_shared_windows();
+  struct SharedState;
+  std::unique_ptr<SharedState> shared_;
+  std::vector<unsigned char> shared_pair_built_;
+  std::vector<std::vector<double>> local_contig_tables_;
   std::array<std::size_t,2> tile_tail_{{std::numeric_limits<std::size_t>::max(),std::numeric_limits<std::size_t>::max()}};
   std::vector<std::size_t> frozen_ids_;
   std::vector<int> frozen_species_slots_;

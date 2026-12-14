@@ -491,13 +491,21 @@ void BFGS::UpdateInvHess(const Array1D& g)
 		return;
 	}
 
+	const double alpha_sq_foo = alpha * alpha * foo;
+	const double neg_alpha_over_py = -alpha / py;
+	const double* __restrict p_ptr = &p[0];
+	const double* __restrict yC_ptr = &yC[0];
 	for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
 		const int global_row = distributed_row_start_ + local_row;
-		double* row = distributed_inv_hess_rows_.data() + local_row * size;
-		const double p_coeff = alpha * alpha * foo * p[global_row] - alpha / py * yC[global_row];
-		const double y_coeff = -alpha / py * p[global_row];
-		cblas_daxpy(size, p_coeff, &p[0], 1, row, 1);
-		cblas_daxpy(size, y_coeff, &yC[0], 1, row, 1);
+		double* __restrict row = distributed_inv_hess_rows_.data() + static_cast<std::size_t>(local_row) * size;
+		const double p_coeff = alpha_sq_foo * p_ptr[global_row] + neg_alpha_over_py * yC_ptr[global_row];
+		const double y_coeff = neg_alpha_over_py * p_ptr[global_row];
+#if defined(__INTEL_COMPILER)
+#pragma ivdep
+#endif
+		for (int k = 0; k < size; ++k) {
+			row[k] += p_coeff * p_ptr[k] + y_coeff * yC_ptr[k];
+		}
 	}
 }
 

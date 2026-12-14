@@ -85,7 +85,7 @@ does not imply updating unrelated training sources in an older server checkout.
 ## Directional coordination
 
 Rebuild the CPU pair style before loading a directional Effect or
-Adaptive mix-basis file (1.14.0 through 1.23.0). The model chooses the directional order
+Adaptive mix-basis file (1.14.0 through 1.24.0). The model chooses the directional order
 `J = directional_gate_l_max` in the range `1..sh_l_max` (up to 4). No additional
 pair-style setting is required. The Kokkos pair style rejects these versions.
 
@@ -127,6 +127,14 @@ for the source moments and their adjoints. The existing step-cache budget also
 covers the projected directional correction and reverse-pair slopes. Uncached
 edges recompute these quantities. The Effect batch BLAS path is disabled for
 directional models.
+
+Version 1.24.0 stores independent endpoint channel pairs. The CPU pair
+and [native CUDA pair](README.superlinear-native.md) share the channel
+order in the model file. On CPU `SUS2_SL_PAIR_CROSS=0` disables local
+reverse-pair reuse. Bilateral columns can share work when the two images
+are proven to be opposite. The one-sided projections keep the appropriate
+sender for each direction. For directional limits `J,H,lambda` the angular
+exchange width uses `max(J,H)` for the highest stored order.
 
 ## Exact CPU caches
 

@@ -139,6 +139,12 @@ To continue training, remove the YAML `model` group and set `data.model` to the
 checkpoint. Keep the matching `training.profile`. Model parameters are restored
 in a new run directory; BFGS history starts fresh.
 
+## Native C++ and LAMMPS acceleration
+
+See the [execution and memory guide](interfaces/lammps/README.superlinear-native.md)
+and [numerical checks](native_tests/README.superlinear.md). Use a fresh build
+to pick up the training kernels and changes in the model and cache layouts.
+
 ## LAMMPS CPU
 
 The self-contained `sus2/embedded` interface runs without Python or the training
@@ -168,6 +174,26 @@ Direct for each model. Arbitrary type reordering uses explicit element mapping.
 
 Maintained phy-weigw CPU entry: `/work/phy-weigw/app/superlinear/lmp`.
 Source updates require reinstalling and rebuilding the interface.
+
+## LAMMPS native CUDA
+
+The standalone GPU style supports directional models, including 1.24 cross
+channels. Use a fresh LAMMPS 10 Dec 2025 source tree and the same CPU toolchain
+as above, with NVCC and a compatible CUDA host compiler.
+
+```bash
+bash interfaces/lammps/scripts/install_superlinear_embedded_cuda.sh "$LAMMPS_ROOT"
+make -C "$LAMMPS_ROOT/src" ml_sus2_embedded_cuda -j4
+```
+
+```lammps
+pair_style sus2/embedded/gpu radial_mode direct
+pair_coeff * * model.sus2
+```
+
+The resulting executable also provides `sus2/embedded` for CPU runs.
+The [backend guide](interfaces/lammps/README.superlinear-native.md)
+lists supported layouts, memory limits and CUDA checks.
 
 ## LAMMPS Kokkos/GPU
 

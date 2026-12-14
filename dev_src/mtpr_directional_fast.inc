@@ -1,6 +1,72 @@
 // Shared angular primitives and prediction. All model-dependent views are built from the current
 // regression vector. No shadow model or persistent edge/parameter cache.
+#include "../src/sus2_sl_warp.h"
 namespace directional_gate {
+// The same ordered map supplies the prediction and the mixed derivative
+// pass. Pack warp arguments by evaluation block to keep the common tanh
+// loop contiguous. The asymmetric eta still belongs to k, not to a
+// shared pair of scaling coefficients.
+struct RadialMap {
+    bool active=false;
+    std::vector<double> argument,eta;
+    std::vector<sus2_sl_warp::Warp> values;
+    RadialMap(AnyRadialBasis* rb,const std::vector<int>& channels) {
+        const char* flag=std::getenv("SUS2_SL_WARP_BATCH");
+        if((flag && !std::strcmp(flag,"0")) || rb->rb_size<1 ||
+           rb->radial_cutoff_type!="legacy") return;
+        const auto name=rb->GetRBTypeString();
+        if(name=="RBChebyshev_sss_asym") {
+            const auto* basis=dynamic_cast<const RadialBasis_Chebyshev_sss_asym*>(rb);
+            if(!basis)return;
+            for(int k:channels) {
+                if(k<0 || k>=basis->ChannelCount())return;
+                eta.push_back(sus2_sl_warp::channel_eta(k,basis->ChannelCount()));
+            }
+        } else if(name!="RBChebyshev_sss")return;
+        active=true;
+        argument.resize(channels.size());
+        values.resize(channels.size());
+    }
+    template<int Order>
+    void evaluate(const std::vector<int>& offsets,const double* pair,int span,double r) {
+        const int rows=int(argument.size());
+        for(int t=0;t<rows;++t) {
+            const int s=offsets[t];
+            argument[t]=.5*pair[s]*(r-pair[s+span]);
+        }
+        if(!eta.empty()) {
+            for(int t=0;t<rows;++t)
+                values[t]=sus2_sl_warp::evaluate<Order>(argument[t],eta[t]);
+        } else {
+            for(int t=0;t<rows;++t)argument[t]=std::tanh(argument[t]);
+            for(int t=0;t<rows;++t) {
+                const double x=argument[t],d=1.-x*x;
+                values[t]={x,d,Order>1 ? -2.*x*d : 0.};
+            }
+        }
+    }
+    template<bool Derive>
+    void predict(const std::vector<int>& offsets,const double* pair,int span,double r,
+                 const std::vector<double>& cutoff,int n,double scale,double* raw,double* draw) {
+        evaluate<1>(offsets,pair,span,r);
+        for(int t=0;t<int(values.size());++t) {
+            const double delta=std::min(0.,r-cutoff[t]);
+            const double x=values[t].x,xr=.5*pair[offsets[t]]*values[t].first;
+            double* b=raw+t*n;
+            double* d=Derive ? draw+t*n : nullptr;
+            b[0]=scale*(delta*delta);
+            if(Derive)d[0]=scale*(2.*delta);
+            if(n>1) {
+                b[1]=x*b[0];
+                if(Derive)d[1]=xr*b[0]+x*d[0];
+            }
+            for(int j=2;j<n;++j) {
+                b[j]=2.*x*b[j-1]-b[j-2];
+                if(Derive)d[j]=2.*(xr*b[j-1]+x*d[j-1])-d[j-2];
+            }
+        }
+    }
+};
 template<class Term,class Scalar>
 void evaluate_graph(const std::vector<Term>& terms,int first,int end,Scalar* x)
 {
@@ -18,39 +84,6 @@ void reverse_graph(const std::vector<Term>& terms,int first,int end,const Scalar
         d[t.left]+=d[t.target]*(t.coeff*x[t.right]);
     }
 }
-// The 1.24 bank stores [l,k,column]. Each pair starts a lambda-major
-// group of channel pairs. Exchange always swaps rank AND radial channel.
-struct CrossPlan {
-    struct Pair {
-        int j,h,begin,stride;
-        sus2::directional::CoupledBlock block;
-        Pair(int s,int a,int b,int cap,int offset,int span)
-            : j(a),h(b),begin(offset),stride(span),block(s,a,b,cap) {}
-    };
-    std::vector<Pair> pairs;
-    int rank,one=0;
-    CrossPlan(const std::string& text,int G) : rank(G) {
-        if (text.empty()) return;
-        const auto limits=sus2::directional::Limits::Parse(text);
-        int index=one=limits.one_sided()*G;
-        for (int j=1;j<=limits.smaller();++j)
-            for (int h=j;h<=limits.order() && h-j<=limits.lambda;++h) {
-                int span=j==h ? int(1LL*G*(G+1LL)/2) : G*G;
-                pairs.emplace_back(limits.order(),j,h,limits.lambda,index,span);
-                index+=span*pairs.back().block.width;
-            }
-        if (index!=limits.CrossWidth(G)) ERROR("Inconsistent directional channel width");
-    }
-    template<class Fn>
-    void visit(const Fn& f) const {
-        for (const auto& d:pairs) {
-            int idx=d.begin;
-            for (int a=0;a<rank;++a)
-                for (int b=d.j==d.h ? a : 0;b<rank;++b) f(d,a,b,idx++);
-        }
-    }
-};
-
 // Only exactly opposite images with transposed ordered types can share
 // a bilateral calculation. Positive keys are visited before negative keys.
 // Incomplete lists, periodic self images and unmatched duplicates work
@@ -101,6 +134,25 @@ inline size_t radial_cache_budget() {
 }
 inline size_t pair_cache_budget() { return cache_bytes("SUS2_SL_CROSS_PAIR_CACHE_MB",32); }
 
+// Bound by bytes, not a per-atom or per-neighborhood assumption. The
+// inner pass initializes the prefix; every other pass is read-only. Nothing
+// survives a parameter update, a change in the loss seed or an MD step.
+template<class T> struct AngularRows {
+    const size_t width;
+    std::vector<size_t> offset;
+    std::vector<T> data;
+    AngularRows(const Neighborhoods& nb,size_t n)
+        : width(n),offset(size_t(nb.size())+1) {
+        const size_t cap=cache_bytes("SUS2_SL_STEP_ANGULAR_CACHE_MB",16)/(n*sizeof(T));
+        for (int i=0;i<nb.size();++i) offset[i+1]=std::min(cap,offset[i]+nb[i].count);
+        data.resize(offset.back()*n);
+    }
+    T* row(int i,int e) {
+        const size_t a=offset[i]+e;
+        return a<offset[i+1] ? data.data()+width*a : nullptr;
+    }
+};
+
 // Dense projections over many short environments. Values and tangents
 // occupy separate rows of the same matrix, so prediction, the training
 // forward and its pullback use the same BLAS interface. Never keep a
@@ -136,118 +188,57 @@ struct ProjectionBatch {
     }
 };
 
-// Four independent partial sums avoid a long scalar FMA chain and do
-// not assume any alignment, rank multiple or vector instruction set.
-inline double project_row(const double* w,const double* x,int count) {
-    int t=0;
-    double p=0.,q=0.,r=0.,s=0.;
-    for (;t+3<count;t+=4) {
-        p+=w[t]*x[t]; q+=w[t+1]*x[t+1];
-        r+=w[t+2]*x[t+2]; s+=w[t+3]*x[t+3];
+// Transform each immutable W[l,a,k,n] into adjacent output lanes.
+// Both the primal and radial derivative consume a single load of W.
+// The Jacobian is still indexed by the physical (l,a,k), with no
+// padding visible outside this short-lived execution plan.
+struct PackedEffect {
+    const int K,N,A,tiles;
+    std::vector<double> w;
+    PackedEffect(bool use,int shells,int inputs,int basis,int outputs,const double* weight)
+        : K(inputs), N(basis), A(outputs), tiles((A+3)/4) {
+        if (!use || A<3 || A*K<12) return;
+        const size_t size=size_t(shells)*K*tiles*N*4;
+        if (size>8*1024*1024/sizeof(double)) return;
+        w.resize(size);
+        for (int l=0;l<shells;++l) for (int a=0;a<A;++a)
+            for (int k=0;k<K;++k) for (int n=0;n<N;++n)
+                w[(((size_t(l)*K+k)*tiles+a/4)*N+n)*4+a%4]=weight[((size_t(l)*A+a)*K+k)*N+n];
     }
-    double sum=(p+q)+(r+s);
-    for (;t<count;++t) sum+=w[t]*x[t];
-    return sum;
-}
-
-// This is the single channel/rank/lambda contraction for both prediction
-// and tangent training. Axial and transverse terms use the same block.
-template<class Scalar>
-struct CoupledChannels {
-    CrossPlan plan;
-    using Row=std::array<Scalar,25>;
-    std::vector<Row> i,j,di,dj;
-    CoupledChannels(const std::string& text,int G)
-        : plan(text,G),i(text.empty()?0:G),j(i.size()),di(i.size()),dj(i.size()) {}
-    template<bool Back>
-    void couple(const Scalar* recv,const Scalar* send,Scalar* f) {
-        const int G=plan.rank;
-        plan.visit([&](const CrossPlan::Pair& d,int a,int b,int idx) {
-            const int x=d.j*(d.j+1),z=d.h*(d.h+1),u=(d.j-1)*G+a,v=(d.h-1)*G+b;
-            const double sign=(d.h-d.j)%2 ? -1. : 1.;
-            Scalar q[5]={};
-            if (Back) {
-                for (int m=0;m<=d.j;++m)
-                    for (int t=0;t<d.block.width;++t)
-                        q[m]+=d.block.matrix[m][t]*f[idx+t*d.stride];
-                di[a][x]+=.5*q[0]*send[v]; dj[b][z]+=.5*q[0]*recv[u];
-                di[b][z]+=.5*q[0]*send[u]; dj[a][x]+=.5*q[0]*recv[v];
-            } else q[0]=.5*(recv[u]*send[v]+recv[v]*send[u]);
-            for (int m=1;m<=d.j;++m) for (int delta=-m;delta<=m;delta+=2*m) {
-                const int p=x+delta,r=z+delta;
-                if (Back) {
-                    di[a][p]+=.5*q[m]*j[b][r]; dj[b][r]+=.5*q[m]*i[a][p];
-                    di[b][r]+=.5*sign*q[m]*j[a][p]; dj[a][p]+=.5*sign*q[m]*i[b][r];
-                } else q[m]+=.5*(i[a][p]*j[b][r]+sign*i[b][r]*j[a][p]);
-            }
-            if (!Back) {
-                for (int t=0;t<d.block.width;++t) {
-                    Scalar value{};
-                    for (int m=0;m<=d.j;++m) value+=d.block.matrix[m][t]*q[m];
-                    f[idx+t*d.stride]=value;
+    template<bool Derive,bool Outer>
+    void apply(int begin,int end,const int* offsets,const double* factors,
+               const double* b,const double* db,double* v,double* dv,
+               const double* coupling=nullptr,double* jac=nullptr) const {
+        for (int l=begin;l<end;++l) for (int u=0;u<tiles;++u) {
+            double result[4]={},deriv[4]={};
+            for (int k=0;k<K;++k) {
+                const int id=l*K+k, offset=offsets[id];
+                const double* row=w.data()+(size_t(id)*tiles+u)*N*4;
+                double value[4]={},slope[4]={};
+                for (int n=0;n<N;++n,row+=4) {
+                    const double r=b[offset+n], d=Derive ? db[offset+n] : 0.;
+                    for (int t=0;t<4;++t) {
+                        value[t]+=r*row[t];
+                        if (Derive) slope[t]+=d*row[t];
+                    }
                 }
+                const double f=factors[id];
+                for (int t=0;t<4;++t) {
+                    result[t]+=f*value[t];
+                    if (Derive) deriv[t]+=f*slope[t];
+                }
+                if (Outer && Derive) for (int t=0;t<4 && u*4+t<A;++t)
+                    jac[(l*A+u*4+t)*K+k]=value[t]*coupling[id];
             }
-        });
+            for (int t=0;t<4 && u*4+t<A;++t) {
+                const int index=(l-begin)*A+u*4+t;
+                v[index]=result[t];
+                if (Derive) dv[index]=deriv[t];
+            }
+        }
     }
 };
 
-// Independent CPU prediction. Rotate each endpoint once per (j,g).
-// The derivative of a change of bond direction is the two endpoint
-// torques in the common frame. No derivative of a roll convention.
-struct ChannelResponse : CoupledChannels<double> {
-    using CoupledChannels<double>::CoupledChannels;
-
-    template<bool Back>
-    double evaluate(const sus2_azimuth::Response& view,const double* center,const double* source,
-                    const double* self,const double* y,double* f,double* polar,
-                    const double* forward=nullptr,const double* dy=nullptr,
-                    double* dc=nullptr,double* ds=nullptr,std::array<double,3>* grad=nullptr,
-                    const double* reverse_direct=nullptr) {
-        const int s=view.dir_lmax_,G=plan.rank,N=s*G;
-        double* send=polar;
-        double* recv=polar+N;
-        sus2_azimuth::BondFrame frame(y);
-        for (int l=1;l<=s;++l) frame.degree(l,y,view.factor(l));
-        for (int g=0;g<G;++g) {
-            auto a=i[g].data(), b=j[g].data();
-            const int p=view.offset(1,g);
-            frame.rotate<1>(center+p,source+p,a,b);
-            if (s>=2) frame.rotate<2>(center+view.offset(2,g),source+view.offset(2,g),a,b);
-            if (s>=3) frame.rotate<3>(center+view.offset(3,g),source+view.offset(3,g),a,b);
-            if (s>=4) frame.rotate<4>(center+view.offset(4,g),source+view.offset(4,g),a,b);
-            if (Back) { di[g].fill(0.); dj[g].fill(0.); }
-            for (int l=1;l<=s;++l) {
-                const int k=l*(l+1),u=(l-1)*G+g;
-                if (!Back) {
-                    send[u]=(l%2 ? -b[k] : b[k])-self[u];
-                    recv[u]=a[k]-forward[u];
-                    if (u<plan.one) f[u]=send[u];
-                } else if (u<plan.one) {
-                    dj[g][k]=f[u];
-                    if (reverse_direct) di[g][k]=reverse_direct[u];
-                }
-            }
-        }
-        couple<Back>(recv,send,f);
-        if (!Back) return 0.;
-        double dr=0.,torque[2]={};
-        for (int g=0;g<G;++g) {
-            for (int l=1;l<=s;++l) {
-                const int k=l*(l+1),u=(l-1)*G+g;
-                dr-=di[g][k]*forward[u]+dj[g][k]*self[u];
-                if (l%2) dj[g][k]*=-1.;
-            }
-            const double* a=i[g].data(), *b=j[g].data(), *da=di[g].data(), *db=dj[g].data();
-            int p=view.offset(1,g);
-            frame.back<1>(a,b,da,db,dc+p,ds+p,torque);
-            if (s>=2) {p=view.offset(2,g); frame.back<2>(a,b,da,db,dc+p,ds+p,torque);}
-            if (s>=3) {p=view.offset(3,g); frame.back<3>(a,b,da,db,dc+p,ds+p,torque);}
-            if (s>=4) {p=view.offset(4,g); frame.back<4>(a,b,da,db,dc+p,ds+p,torque);}
-        }
-        frame.pull_axis(torque,dy,*grad);
-        return dr;
-    }
-};
 } // namespace directional_gate
 
 void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
@@ -324,17 +315,35 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             if (!adaptive) additive[index]=coeff[TwoLayerGateAdditiveCoeffIndex(z,mu[a])];
         }
     }
+    // Reuse each ordered type factor for every output channel. In the
+    // Effect case its derivative is independent of the current signal.
+    std::vector<double> factors(L*K),couplings(L*K);
     const size_t bank_width=size_t(blocks)*N;
     std::vector<double> bank_scratch(2*bank_width);
     double* raw=bank_scratch.data();
     double* draw=raw+bank_width;
+    std::vector<int> inner_warp(blocks),outer_warp(blocks);
+    for (int t=0;t<blocks;++t) {
+        const int w=radial_eval_to_scaling_block_[t];
+        inner_warp[t]=TwoLayerGateScalingSlopeOffset(w,0,0);
+        outer_warp[t]=ScalingSlopeOffset(w,0,0);
+    }
+    RadialMap map(p_RadialBasis,radial_eval_to_basis_k_);
+    const double scale=scaling*p_RadialBasis->scaling;
     auto basis = [&](int a,int b,bool gate,double r,bool derivatives,double* shared) {
         raw=shared ? shared : bank_scratch.data();
         draw=raw+bank_width;
+        if(map.active) {
+            const auto& offsets=gate?inner_warp:outer_warp;
+            const double* pair=coeff+a*species_count+b;
+            const int span=species_count*species_count;
+            if(derivatives)map.predict<true>(offsets,pair,span,r,cutoff,N,scale,raw,draw);
+            else map.predict<false>(offsets,pair,span,r,cutoff,N,scale,raw,draw);
+            return;
+        }
         for (int block=0;block<blocks;++block) {
-            const int warp=radial_eval_to_scaling_block_[block];
-            const int slope=gate ? TwoLayerGateScalingSlopeOffset(warp,a,b) : ScalingSlopeOffset(warp,a,b);
-            const int shift=gate ? TwoLayerGateScalingShiftOffset(warp,a,b) : ScalingShiftOffset(warp,a,b);
+            const int slope=(gate ? inner_warp : outer_warp)[block]+a*species_count+b;
+            const int shift=slope+species_count*species_count;
             p_RadialBasis->RB_CalcForCutoff(r,coeff[slope],coeff[shift],radial_eval_to_basis_k_[block],
                                            cutoff[block],derivatives ? 1 : 0);
             for (int n=0;n<N;++n) {
@@ -343,32 +352,45 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
         }
     };
+    const char* packed_env=std::getenv("SUS2_SL_PACK_ROWS");
+    const bool packed=!packed_env || std::strcmp(packed_env,"0");
+    PackedEffect inner_rows(packed,L,K,N,G,in_mix),outer_rows(packed && !adaptive,L,K,N,O,out_mix);
     auto inner_radial = [&](int a,int b,double r,int begin,int end,double* v,double* d,double* shared) {
         basis(a,b,true,r,d!=nullptr,shared);
+        for (int t=begin*K;t<end*K;++t)
+            factors[t]=gate_type[a*L*K+t]*gate_type[b*L*K+t];
+        if (!inner_rows.w.empty()) {
+            if (d) inner_rows.apply<true,false>(begin,end,basis_offset.data(),factors.data(),raw,draw,v,d);
+            else inner_rows.apply<false,false>(begin,end,basis_offset.data(),factors.data(),raw,draw,v,d);
+            return;
+        }
         for (int l=begin;l<end;++l) for (int g=0;g<G;++g) {
             double value=0,dr=0;
             for (int k=0;k<K;++k) {
                 const int index=l*K+k, off=basis_offset[index];
                 const double* w=in_mix+((l*G+g)*K+k)*N;
-                double row=0,drow=0;
-                for (int n=0;n<N;++n) {
-                    row+=w[n]*raw[off+n];
-                    if (d) drow+=w[n]*draw[off+n];
-                }
-                const double weight=gate_type[a*L*K+index]*gate_type[b*L*K+index];
-                value+=weight*row;
-                dr+=weight*drow;
+                value+=factors[index]*project_row(w,raw+off,N);
+                if (d) dr+=factors[index]*project_row(w,draw+off,N);
             }
             v[(l-begin)*G+g]=value;
             if (d) d[(l-begin)*G+g]=dr;
         }
     };
-    auto harmonics = [&](const Neighborhood& nb,int e,double* y,double* dy) {
-        RDM0Angular::Eval(&nb.vecs[e][0],nb.dists[e],L-1,y,dy);
+    AngularRows<double> angles(neighborhoods,H*(derive ? 4 : 1));
+    auto harmonics = [&](int i,const Neighborhood& nb,int e,double* y,double* dy,bool first) {
+        double* row=angles.row(i,e);
+        if (row && !first) {
+            std::copy_n(row,H,y);
+            if (dy) std::copy_n(row+H,3*H,dy);
+            return;
+        }
+        double* d=row && derive ? row+H : dy;
+        RDM0Angular::Eval(&nb.vecs[e][0],nb.dists[e],L-1,y,d);
         for (int l=0;l<L;++l) for (int h=l*l;h<(l+1)*(l+1);++h) {
             y[h]*=pole[l];
-            if (dy) for (int a=0;a<3;++a) dy[3*h+a]*=pole[l];
+            if (d) for (int a=0;a<3;++a) d[3*h+a]*=pole[l];
         }
+        if (row) std::copy_n(y,H,row);
     };
     auto scatter = [&](int i,const Neighborhood& nb,int e,double dr,std::array<double,3>& grad) {
         const Vector3& v=nb.vecs[e];
@@ -391,21 +413,30 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const size_t capacity=budget/(row_width*sizeof(double)+sizeof(int));
     std::vector<size_t> base(size_t(atoms)+1);
     for (int i=0;i<atoms;++i) base[i+1]=std::min(capacity,base[i]+neighborhoods[i].count);
-    std::vector<double> radial(base.back()*row_width);
-    std::vector<int> by_distance(base.back());
+    const size_t radial_size=base.back()*row_width;
+    std::vector<int> by_distance(J ? base.back() : 0);
     // With tied ordered scaling the same directed radial bank feeds both
     // layers. Keep as many complete banks as fit in the remaining budget.
     const size_t bank_row=bank_width*(derive ? 2 : 1);
-    const size_t spare=budget-radial.size()*sizeof(double)-by_distance.size()*sizeof(int);
-    const size_t banks=cross_channels && !TwoLayerGateUsesDecoupledScaling() && bank_row
+    const size_t spare=budget-radial_size*sizeof(double)-by_distance.size()*sizeof(int);
+    const size_t banks=(cross_channels || !J) && !TwoLayerGateUsesDecoupledScaling() && bank_row
                        ? std::min(base.back(),spare/(sizeof(double)*bank_row)) : 0;
-    std::vector<double> shared_basis(banks*bank_row);
+    // Contents never survive the first pass. Reuse modest capacity only,
+    // keeping large-frame scratch local and respecting a zero cache budget.
+    const size_t need=radial_size+banks*bank_row;
+    const size_t keep=std::min(budget/sizeof(double),size_t(1024*1024));
+    if (!predict_scratch_.unique()) predict_scratch_.reset(new std::vector<double>());
+    if (predict_scratch_->size()>keep) std::vector<double>().swap(*predict_scratch_);
+    std::unique_ptr<double[]> temporary;
+    if (need>keep) temporary.reset(new double[need]);
+    else if (need>predict_scratch_->size()) std::vector<double>(need).swap(*predict_scratch_);
+    double* radial=temporary ? temporary.get() : predict_scratch_->data();
     auto cached_bank=[&](int i,int e) -> double* {
         const size_t id=base[i]+e;
-        return id<banks ? shared_basis.data()+id*bank_row : nullptr;
+        return id<banks ? radial+radial_size+id*bank_row : nullptr;
     };
     auto cached = [&](int i,int e) -> double* {
-        return base[i]+e<base[i+1] ? radial.data()+(base[i]+e)*row_width : nullptr;
+        return base[i]+e<base[i+1] ? radial+(base[i]+e)*row_width : nullptr;
     };
     auto reverse_radial = [&](int j,int a,int b,double r) -> const double* {
         if (base[j]==base[j+1]) return nullptr;
@@ -425,15 +456,15 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const int signal_begin=G*H,hidden_begin=G*H+P,q_begin=hidden_begin+(bottleneck ? K : 0);
     std::vector<double> x(alpha_moments_count),dx(x.size()),v(L*G),dv(L*G),y(H),dy(3*H);
     const int g0=two_layer_gate_k_rank_product_begin_, g1=two_layer_gate_k_rank_product_end_;
-    ProjectionBatch gate_batch(cross_channels && !bottleneck ? atoms : 0,P,Q,projection);
+    ProjectionBatch gate_batch((cross_channels || !J) && !bottleneck && !tanh_projection ? atoms : 0,P,Q,projection);
     for (int i=0;i<atoms;++i) {
         const auto& nb=neighborhoods[i];
         double* local=state.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),0.);
         for (int e=0;e<nb.count;++e) {
-            harmonics(nb,e,y.data(),nullptr);
+            harmonics(i,nb,e,y.data(),nullptr,true);
             double* saved=cached(i,e);
-            if (saved) by_distance[base[i]+e]=e;
+            if (J && saved) by_distance[base[i]+e]=e;
             double* values=saved ? saved : v.data();
             inner_radial(nb.my_type,nb.types[e],nb.dists[e],0,L,values,
                          derive ? (saved ? saved+L*G : dv.data()) : nullptr,cached_bank(i,e));
@@ -442,7 +473,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 for (int m=0;m<=2*l;++m) z[m]+=values[l*G+g]*y[l*l+m];
             }
         }
-        if (base[i]<base[i+1])
+        if (J && base[i]<base[i+1])
             std::sort(by_distance.begin()+base[i],by_distance.begin()+base[i+1],
                       [&](int a,int b) { return nb.dists[a]<nb.dists[b]; });
         std::copy_n(x.data()+inner_start,G*H,local);
@@ -515,7 +546,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                     inner_radial(nb.types[e],nb.my_type,nb.dists[e],1,J+1,v.data(),back ? dv.data() : nullptr,nullptr);
                     s=back ? dv.data() : v.data();
                 } else if (back) s+=L*G;
-                harmonics(nb,e,y.data(),back ? dy.data() : nullptr);
+                harmonics(i,nb,e,y.data(),back ? dy.data() : nullptr,false);
                 double* p=pairs.data()+size_t(key-1)*pair_width;
                 double* axial=p+(derive ? 2*P : 0);
                 if (!back) {
@@ -554,9 +585,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             double* angular=derive ? dvalue+L*O : nullptr;
             double* dself=derive ? angular+3*H : nullptr;
             double* jac=derive ? dself+J*G : nullptr;
-            harmonics(nb,e,edge,angular);
+            harmonics(i,nb,e,edge,angular,false);
             const int match=bonds.key(i,e);
-            if (match && bilateral.count) {
+            if (!J) std::fill(signal.begin(),signal.end(),0.);
+            else if (match && bilateral.count) {
                 const int index=std::abs(match)-1;
                 const double* shared=bilateral.output(index);
                 const double* direct=pairs.data()+size_t(index)*pair_width+(derive ? 2*P : 0)+(match<0 ? J*G : 0);
@@ -617,35 +649,54 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 draw=raw+bank_width;
             } else basis(a,b,false,nb.dists[e],derive,nullptr);
             if (derive && adaptive) std::fill_n(jac,size_t(L)*O*C,0.);
-            for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
+            for (int t=0;t<L*K;++t) {
+                const double center=outer_type[a*L*K+t];
+                double neighbor=outer_type[b*L*K+t];
+                if (!adaptive) {
+                    neighbor+=additive[b*L*K+t]*signal[t];
+                    if (derive) couplings[t]=center*additive[b*L*K+t];
+                }
+                factors[t]=center*neighbor;
+            }
+            if (!outer_rows.w.empty()) {
+                if (derive) outer_rows.apply<true,true>(0,L,basis_offset.data(),factors.data(),raw,draw,
+                                                        value,dvalue,couplings.data(),jac);
+                else outer_rows.apply<false,true>(0,L,basis_offset.data(),factors.data(),raw,draw,value,dvalue);
+            } else for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 double total=0,dr=0;
                 for (int k=0;k<K;++k) {
                     const int index=l*K+k, off=basis_offset[index], start=(u*K+k)*N;
-                    const double center=outer_type[a*L*K+index];
-                    double neighbor=outer_type[b*L*K+index];
-                    if (!adaptive) neighbor+=additive[b*L*K+index]*signal[index];
-                    const double type=center*neighbor;
+                    const double type=factors[index];
                     double row=0,drow=0;
-                    for (int n=0;n<N;++n) {
-                        double w=out_mix[start+n];
-                        if (adaptive) {
+                    if (!adaptive) {
+                        row=project_row(out_mix+start,raw+off,N);
+                        if (derive) {
+                            drow=project_row(out_mix+start,draw+off,N);
+                            jac[u*C+k]=row*couplings[index];
+                        }
+                    } else {
+                        for (int n=0;n<N;++n) {
+                            double w=out_mix[start+n];
                             const double* amp=amplitude+amp_base[b]+(start+n)*T;
                             for (int t=0;t<T;++t) {
                                 const int c=shared_n ? t : n;
                                 w+=amp[t]*signal[first[u]+c];
                                 if (derive) jac[u*C+c]+=type*raw[off+n]*amp[t];
                             }
+                            row+=raw[off+n]*w;
+                            if (derive) drow+=draw[off+n]*w;
                         }
-                        row+=raw[off+n]*w;
-                        if (derive) drow+=draw[off+n]*w;
                     }
-                    if (derive && !adaptive) jac[u*C+k]=row*center*additive[b*L*K+index];
                     total+=row*type;
                     dr+=drow*type;
                 }
                 value[u]=total;
                 if (derive) dvalue[u]=dr;
+            }
+            for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
+                const int u=l*O+o;
+                const double total=value[u];
                 for (int m=0;m<=2*l;++m) {
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
@@ -754,7 +805,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                         features.data(),polar,polar+2*J*G,angular,
                         local_adj+dir_begin,src_adj+dir_begin,&grad,prior ? reverse_direct.data() : nullptr);
                 }
-            } else dr+=response.reverse(local+dir_begin,src+dir_begin,dself,edge,angular,seed.data(),
+            } else if (J) dr+=response.reverse(local+dir_begin,src+dir_begin,dself,edge,angular,seed.data(),
                                  features.data(),local_adj+dir_begin,src_adj+dir_begin,grad,edge+stride-polar_width);
             scatter(i,nb,e,dr,grad);
         }
@@ -800,7 +851,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         reverse_graph(sh_products_,g0,g1,x.data(),dx.data());
         for (int h=0;h<G*H;++h) d[h]+=dx[inner_start+h];
         for (int e=0;e<nb.count;++e) {
-            harmonics(nb,e,y.data(),dy.data());
+            harmonics(i,nb,e,y.data(),dy.data(),false);
             const double* saved=cached(i,e);
             if (!saved) inner_radial(nb.my_type,nb.types[e],nb.dists[e],0,L,v.data(),dv.data(),nullptr);
             const double* values=saved ? saved : v.data();

@@ -4761,6 +4761,7 @@ void MLMTPR::PruneSpecies(const std::vector<int>& old_species_indices)
 
 void MLMTPR::Load(const string& filename)
 {
+	fast_sh_ = FastSHExecution{};
 	scaling_init_mode_ = "legacy";
 	scaling_elements_.clear();
 	alpha_count = 0;
@@ -9331,7 +9332,7 @@ void MLMTPR::CalcEFS(Configuration& cfg)
 
 void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() || UseStreamedMix(false)) {
 		DirectionalRequest request;
 		request.forces = request.stress = true;
 		EvaluateDirectionalGate(cfg, neighborhoods, request);
@@ -9349,6 +9350,7 @@ void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 		return;
 	}
 			if (!RequiresTwoLayerGateEvaluation()) {
+				const bool build_static_full_cache = two_layer_full_edge_cache_for_next_calc_;
 				two_layer_full_edge_cache_for_next_calc_ = false;
 				two_layer_reuse_full_edge_cache_once_ = false;
 				two_layer_forward_final_moment_cache_ready_ = false;
@@ -9358,6 +9360,15 @@ void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 
 				ResetEFS(cfg);
 				PrepareEvalCaches();
+				if (is_sh_potential_ && CalcStaticSHEFSFast(cfg, neighborhoods, build_static_full_cache)) {
+					if (HasZBL() && ZBLEvaluationEnabled()) {
+						if (neighborhoods.cutoff + 1.0e-12 >= ZBL().MaxOuterCutoff())
+							ZBL().AddTo(cfg, neighborhoods);
+						else
+							ZBL().AddTo(cfg);
+					}
+					return;
+				}
 				cfg.has_energy(true);
 				cfg.has_forces(true);
 				cfg.has_stresses(true);
@@ -9369,12 +9380,10 @@ void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 
 				for (int ind = 0; ind < cfg.size(); ++ind) {
 					const Neighborhood& nbh = neighborhoods[ind];
-					if (ind < 2)
 					buff_site_energy_0 = 0.0;
 					buff_site_energy_ = 0.0;
 					buff_site_energy_ders_.resize(nbh.count);
 					MLMTPR::CalcSiteEnergyDers(nbh);
-					if (ind < 2)
 					cfg.cal_se[ind] = buff_site_energy_;
 					cfg.cal_se0[ind] = buff_site_energy_0;
 					cfg.energy += buff_site_energy_;
@@ -9507,6 +9516,7 @@ void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 		two_layer_reuse_full_edge_cache_once_ =
 			build_full_edge_cache && cfg.size() > 0
 			&& HasTwoLayerEdgePrimitiveCache(0, true, true);
+		if (two_layer_reuse_full_edge_cache_once_) SaveEdgeCacheKey(neighborhoods);
 		if (HasZBL() && ZBLEvaluationEnabled()) {
 			if (neighborhoods.cutoff + 1.0e-12 >= ZBL().MaxOuterCutoff())
 				ZBL().AddTo(cfg, neighborhoods);
@@ -9570,16 +9580,17 @@ double MLMTPR::CalcSiteEnergyValue(const Neighborhood& nbh,
 	double site_energy0 = 0.0;
 	double site_energy = regression_coeffs[nbh.my_type] + linear_coeffs[nbh.my_type];
 	const double center_linear = UsesSpeciesReadout() ? 1.0 : linear_coeffs[nbh.my_type];
+	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
 	for (int i = 0; i < alpha_scalar_moments; ++i) {
 		const double scalar_value = basis_vals[1 + i];
-		const double term = linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()]
+		const double term = linear_coeffs[readout_base + i]
 		                  * linear_mults[i]
 		                  * scalar_value
 		                  * center_linear;
 		site_energy += term;
 		site_energy0 += term;
 		max_linear[i] = std::max(max_linear[i],
-		                         std::abs(linear_coeffs[ScalarReadoutCoeffIndex(nbh.my_type, i) - LinearCoeffOffset()]
+		                         std::abs(linear_coeffs[readout_base + i]
 		                                  * scalar_value));
 	}
 	if (TwoLayerGateReadoutEnabled()) {
@@ -9649,7 +9660,7 @@ void MLMTPR::CalcEnergyAndSiteEnergiesImpl(
 	const Neighborhoods& neighborhoods,
 	std::vector<double>* out_energy_by_body_order)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() || (!out_energy_by_body_order && UseStreamedMix(false))) {
 		if (out_energy_by_body_order) ERROR("Directional gates do not support body-order decomposition");
 		EvaluateDirectionalGate(cfg, neighborhoods, DirectionalRequest());
 		if (HasZBL() && ZBLEvaluationEnabled()) cfg.energy+=ZBL().ComputeEnergy(cfg);
@@ -9758,7 +9769,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
                                           Array1D& out_grads_accumulator,
                                           const Neighborhoods& neighborhoods)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() || UseStreamedMix(true)) {
 		DirectionalRequest request;
 		request.gradient = &out_grads_accumulator;
 		request.energy_weights = &ene_weight;
@@ -9774,6 +9785,11 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 		return;
 	}
 	if (!is_sh_potential_ || !two_layer_gate_enabled_) {
+		if (is_sh_potential_ && !two_layer_gate_enabled_
+		    && AccumulateStaticSHEFSCombinationGradFast(cfg, ene_weight, frc_weights,
+		                                                str_weights, out_grads_accumulator,
+		                                                neighborhoods))
+			return;
 		AnyLocalMLIP::AccumulateEFSCombinationGrad(cfg, ene_weight, frc_weights,
 		                                           str_weights, out_grads_accumulator,
 		                                           neighborhoods);
@@ -9786,6 +9802,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 	const double profile_start = profile_two_layer ? TwoLayerProfileNow() : 0.0;
 	const bool reuse_full_edge_cache =
 		two_layer_reuse_full_edge_cache_once_
+		&& EdgeCacheMatches(neighborhoods)
 		&& neighborhoods.size() == two_layer_edge_cache_atom_count_
 		&& neighborhoods.size() > 0
 		&& HasTwoLayerEdgePrimitiveCache(0, true, true);
@@ -9802,9 +9819,12 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 		reused_energy_edge_l1_source_adjoints =
 			two_layer_gate_edge_l1_adjoints_;
 	two_layer_reuse_full_edge_cache_once_ = false;
-	if (!reuse_full_edge_cache)
+	if (!reuse_full_edge_cache) {
+		two_layer_forward_final_moment_cache_ready_=false;
 		BuildTwoLayerEdgePrimitiveCache(neighborhoods, true);
+	}
 	PrepareTwoLayerGateValues(cfg, neighborhoods);
+	PrepareFastConfigEdgeWeightsAndWdy(cfg, neighborhoods, frc_weights, str_weights);
 		const double profile_after_prepare =
 			profile_two_layer ? TwoLayerProfileNow() : 0.0;
 		two_layer_gate_adjoints_.assign(
@@ -10357,6 +10377,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 	const double profile_gate_weight_start =
 		profile_two_layer ? TwoLayerProfileNow() : 0.0;
 	std::vector<double> gate_body_values_scratch(TwoLayerGateBodyOrderCount(), 0.0);
+	ApplyPendingFusedGateX2PenaltyIntoAdjoints(cfg, neighborhoods, out_grads_accumulator);
 	std::vector<double> gate_body_adjoint_scratch(TwoLayerGateBodyOrderCount(), 0.0);
 	const int gate_count_for_weights = TwoLayerGateScalarCount();
 	const int body_count_for_weights = TwoLayerGateBodyOrderCount();
@@ -10876,6 +10897,7 @@ void MLMTPR::AccumulateEFSCombinationGrad(Configuration& cfg,
 		const double profile_after_scalar_param =
 			profile_two_layer ? TwoLayerProfileNow() : 0.0;
 
+		fast_sh_.cfg_wdy_ready = false;
 		active_two_layer_gate_values_ = saved_gate_values;
 		active_two_layer_gate_adjoints_ = saved_gate_adjoints;
 		active_second_layer_gate_values_ = saved_second_gate_values;
@@ -10910,7 +10932,7 @@ void MLMTPR::AccumulateEnergyCombinationGrad(Configuration& cfg,
                                              Array1D& out_grads_accumulator,
                                              const Neighborhoods& neighborhoods)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() || UseStreamedMix(true)) {
 		DirectionalRequest request;
 		request.gradient = &out_grads_accumulator;
 		request.energy_weights = &ene_weight;
@@ -11545,6 +11567,12 @@ void MLMTPR::ApplySHGateLinearComponentChain(
 		return;
 	}
 	active_second_layer_gate_values_ = nullptr;
+	if (!has_edge_l1 && ApplySHGateLinearComponentChainFast(cfg, neighborhoods, need_forces, need_stress)) {
+		active_two_layer_gate_values_ = saved_gate_values;
+		active_second_layer_gate_values_ = saved_second_gate_values;
+		active_second_layer_gate_adjoints_ = saved_second_gate_adjoints;
+		return;
+	}
 
 	// Evaluate A * W * D as A * (W * D). This avoids materializing the much
 	// wider ScalarReadoutCoeffCount() x gate_scalar_count intermediate.
@@ -11953,11 +11981,14 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 	if (need_stress)
 		memset(stress_cmpnts, 0, n * sizeof(stress_cmpnts[0]));
 
+	PrepareEvalCaches();
 	const bool use_two_layer_gate = RequiresTwoLayerGateEvaluation();
 	if (!use_two_layer_gate) {
 		active_two_layer_gate_values_ = nullptr;
 		active_two_layer_gate_adjoints_ = nullptr;
 		active_two_layer_edge_cache_atom_index_ = -1;
+		if (is_sh_potential_)
+			fast_sh_.active_geom_cache = EnsureStaticSHGeomCache(neighborhoods);
 	}
 	const bool profile_two_layer = TwoLayerProfileEnabledOnRank0();
 	const double profile_start = profile_two_layer ? TwoLayerProfileNow() : 0.0;
@@ -12082,7 +12113,7 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 		double profile_component_fill_s = 0.0;
 		for (int ind = 0; ind < cfg.size(); ind++) {
 			const Neighborhood& nbh = neighborhoods[ind];
-			if (use_two_layer_gate)
+			if (use_two_layer_gate || is_sh_potential_)
 				active_two_layer_edge_cache_atom_index_ = ind;
 			const double profile_basis_start =
 				profile_two_layer ? TwoLayerProfileNow() : 0.0;
@@ -12176,8 +12207,9 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 			if (profile_two_layer)
 				profile_component_fill_s += TwoLayerProfileNow() - profile_after_basis;
 		}
-	if (use_two_layer_gate)
+	if (use_two_layer_gate || is_sh_potential_)
 		active_two_layer_edge_cache_atom_index_ = -1;
+	fast_sh_.basis_adj_valid = false;
 	const double profile_after_main_components =
 		profile_two_layer ? TwoLayerProfileNow() : 0.0;
 
@@ -13700,6 +13732,7 @@ void MLMTPR::PrepareEvalCaches()
 	two_layer_gate_radial_mixing_active_eval_ =
 		TwoLayerGateRadialMixingEnabled()
 		&& (OuterUsesPureRadialMatrix() || HasNonzeroTwoLayerGateRadialMixingCoeffs());
+	RefreshFastSHCaches();
 }
 
 void MLMTPR::AccumulateCombinationGrad(	const Neighborhood& nbh,
@@ -14353,7 +14386,7 @@ void MLMTPR::AddRadialSmoothnessPenalty(const double coeff,
 	if (!(cutoff > 0.0))
 		ERROR("Radial smoothness penalty requires a positive cutoff");
 	if (OuterUsesPureRadialMatrix()) {
-		if (DirectionalChannelsCross() && EffectUsesMixBasis()
+		if (EffectUsesMixBasis()
 		    && static_cast<int>(mu_to_radial_eval_block_.size()) == sh_k_max_*(sh_l_max_+1)
 		    && !radial_eval_to_scaling_block_.empty()) {
 			const char* reuse = std::getenv("SUS2_SL_SMOOTH_REUSE");

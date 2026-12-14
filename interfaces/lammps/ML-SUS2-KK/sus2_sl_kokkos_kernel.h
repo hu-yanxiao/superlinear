@@ -792,7 +792,7 @@ template<class DeviceType> class KokkosKernel {
   explicit KokkosKernel(const Model&m):d_(m),model_(m) {
     m.validate();
     if(m.has("directional_gate_l_max"))
-      throw std::runtime_error("Directional gate models require the CPU sus2/embedded pair style");
+      throw std::runtime_error("Directional gate models require sus2/embedded or the native CUDA sus2/embedded/gpu style");
     d_.adaptive_mix=m.text("outer_radial_mode")=="adaptive-mix-basis";
     d_.mix_basis=d_.adaptive_mix||m.text("outer_radial_mode")=="effect-mix-basis";
     d_.mix_tanh=d_.mix_basis&&m.has("effect_gate_projection");

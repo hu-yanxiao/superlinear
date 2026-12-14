@@ -3,6 +3,7 @@
 #include "sus2_sl_model.h"
 #include "sus2_sl_radial.h"
 #include "sus2_sl_mix_radial.h"
+#include "sus2_sl_blocked_mix_radial.h"
 #include "sus2_sl_joint.h"
 #include "sus2_sl_adaptive.h"
 #include "sus2_sl_zbl.h"
@@ -23,6 +24,17 @@ class Kernel {
     if(!mix_) throw std::invalid_argument("radial blocks require a mix-basis model");
     mix_->enable_blocks();
   }
+  void set_num_threads(int n) { n_threads_ = (n > 1) ? n : 1; }
+  int num_threads() const { return n_threads_; }
+  void configure_shared_comm(void* mpi_comm_ptr);
+  void prepare_shared_tables(const std::vector<unsigned char>& active_pairs);
+  bool supports_lammps_soa() const;
+  void load_lammps_neigh(int nowned, int nall, const int* lmp_type, const int* type_map,
+                         const double* const* x, int inum, const int* ilist,
+                         const int* numneigh, int* const* firstneigh, int neighmask,
+                         std::vector<unsigned char>* active_pairs_out = nullptr);
+  void begin_loaded();
+  void begin_swap(int,int,std::vector<int>&,std::vector<Edge>&);
   // Model species IDs, not compact LAMMPS type numbers. An explicitly empty
   // selection admits no frozen tables; an unset selection preserves standalone
   // callers' historical all-model-species behavior.
@@ -31,7 +43,7 @@ class Kernel {
   const Model& model() const { return model_; }
   int communication_width() const;
   double cutoff() const { return model_.cutoff(); }
-  RadialTableStats radial_stats() const { return mix_ ? mix_->stats() : radial_.stats(); }
+  RadialTableStats radial_stats() const { return blocked_mix_ ? blocked_mix_->stats() : (mix_ ? mix_->stats() : radial_.stats()); }
   bool batch_blas_active() const {
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
     return batch_active_;
@@ -67,9 +79,20 @@ class Kernel {
   bool dir_transverse_=false,dir_azimuth_=false,dir_cross_=false,dir_joint_=false,dir_frame_=false;
   std::vector<double> dir_forward_,dir_forward_dr_,dir_polar_;
   std::vector<double> dir_z_,dir_z_adj_,dir_weights_,dir_self_,dir_self_dr_;
+  std::unique_ptr<directional_gate::ChannelResponse> channel_response_;
   std::vector<double> dir_features_,dir_signal_,dir_seed_;
-  void directional_forward(const Edge&,double,const double*,bool);
-  void directional_reverse(const Edge&,double,const double*,const double*,std::array<double,3>&);
+  bool fuse_mix_=false;
+  std::vector<double> projection_row_,projection_batch_;
+  bool batch_gate(bool reverse);
+  void project_gate(double* moments,double* signal,bool reverse);
+  // Positive partner indices mark the first visit. Only exact reverse
+  // images on this rank share the symmetric part of the response.
+  std::vector<int> dir_partner_;
+  std::vector<double> dir_opposite_;
+  bool pair_cross_=false;
+  void pair_local_images();
+  void directional_forward(const Edge&,double,const double*,bool,const double*,const double*,double*);
+  void directional_reverse(const Edge&,double,const double*,const double*,std::array<double,3>&,const double*);
   // A bounded prefix of the directed edges shares Y, dY and radial curves
   // across gate/outer forward and reverse in a single MD force call.
   std::vector<double> mix_edge_cache_;
@@ -149,6 +172,93 @@ class Kernel {
   void contract(double*,bool,bool reverse=false) const;
   void graph(double*,bool,bool reverse=false,const double* values=nullptr) const;
   double gate_weight(int,int) const;
+  bool blocked_=false;
+  std::unique_ptr<BlockedMixRadial> blocked_mix_;
+  void initialize_blocks(const Model&);
+  template<bool Frozen> void outer_blocked();
+  template<bool Frozen> const Result& finish_blocked();
+  struct FastProd { std::uint16_t a, b, out; double c; };
+  std::vector<FastProd> fast_products_;
+  std::vector<double> gate_weights_flat_;
+  std::vector<double> outer_rad_coeff_flat_, gate_rad_coeff_flat_;
+  std::vector<std::int16_t> mu_m_to_basic_; // [F * 9]
+  bool fast_basic_ready_ = false;
+  bool fast_cheb_sss_ = false,blocked_asym_ = false;
+  bool fast_single_cutoff_ = false;
+  // Per-step SoA edge geometry & atom-grouped ranges
+  std::size_t edge_count_ = 0;
+  bool lammps_soa_direct_ = false;
+  std::vector<int> edge_j_;
+  std::vector<double> edge_dx_, edge_dy_, edge_dz_;
+  std::vector<double> edge_r_, edge_inv_r_, edge_ux_, edge_uy_, edge_uz_;
+  std::vector<int> edge_ti_, edge_tj_;
+  std::vector<int> atom_edge_start_, atom_edge_end_, atom_blk_start_;
+  std::size_t total_edge_blks_ = 0;
+  bool edges_atom_grouped_ = false;
+  // Rank-contraction fusion & graph active ranges
+  bool rank_fused_gate_ = false, rank_fused_outer_ = false;
+  bool gate_type_all_ones_ = false, single_species_static_ = false;
+  std::vector<double> gate_rank_w_flat_, outer_rank_w_flat_;
+  std::vector<double> gate_fused_rad_c_, single_static_c0s0_;
+  int gate_graph_min_m_ = 0, gate_graph_max_m_ = 0;
+  int outer_graph_min_m_ = 0, outer_graph_max_m_ = 0;
+  // AoSoA-8 zero-copy step radial caches (split value & derivative buffers for 2x denser forward L2/L3)
+  int step_aoa8_gate_w_ = 0, step_aoa8_outer_w_ = 0;
+  std::size_t step_aoa8_blks_ = 0;
+  std::vector<double> step_aoa8_gate_v_, step_aoa8_gate_d_;
+  std::vector<double> step_aoa8_outer_v_, step_aoa8_outer_d_;
+  std::vector<unsigned char> step_aoa8_gate_rdy_, step_aoa8_outer_rdy_;
+  std::size_t step_mix_aoa8_blks_ = 0;
+  std::vector<double> step_mix_gate_v_, step_mix_gate_d_;
+  std::vector<double> step_mix_outer_v_, step_mix_outer_d_;
+  std::vector<unsigned char> step_mix_gate_blk_rdy_, step_mix_outer_blk_rdy_;
+  std::vector<double> mix_mv8_scratch_, mix_md8_scratch_, mix_tmp_v_, mix_tmp_d_;
+  // Pre-indexed relative product graphs & fused batch8 graph/projection caches
+  std::vector<FastProd> gate_prods_rel_, outer_prods_rel_;
+  std::vector<int> gate_nodes_rel_, outer_smap_rel_;
+  std::vector<double> gate_weights_T_;
+  int gate_rev_v_cnt_ = 0;
+  bool can_fused_outer_graph_ = false, can_fused_gate_graph_ = false;
+  bool outer_energy_fused_ = false, gate_graph_fused_active_ = false;
+  std::vector<double> gate_val_cache_, outer_site_dot_;
+  // Persistent scratch for gate dot products & deterministic OpenMP reductions
+  std::vector<double> gate_node_vals_;
+  int n_threads_ = 1;
+  std::vector<std::array<double, 3>> omp_force_buf_;
+  std::vector<double> omp_gate_adj_buf_, omp_virial_buf_;
+  std::vector<double> omp_mix_mv8_buf_, omp_mix_md8_buf_;
+  template<bool Frozen> void begin_impl_loaded(int n, int all);
+  template<bool Frozen> void begin_impl_soa_loaded(int n, int all);
+  template<bool Frozen, bool Gate> void forward_moments_fast(std::vector<double>& moments);
+  template<bool Frozen, bool Gate> __attribute__((noinline))
+  void forward_moments_range(int i_beg, int i_end, double* moments_ptr, unsigned long long* hits_out);
+  template<bool Frozen, bool Gate> void coordinate_reverse_fast(const std::vector<double>& moment_adj, Result& result);
+  template<bool Frozen, bool Gate> __attribute__((noinline))
+  void coordinate_reverse_range(int i_beg, int i_end, const double* adj_ptr,
+                                std::array<double, 3>* f_dst, double* ga_dst,
+                                double vir_out[6], unsigned long long* hits_out);
+  template<bool Gate, bool Reverse> void mix_edges_fast();
+  template<bool Gate, bool Reverse> __attribute__((noinline))
+  void mix_edges_range(int i_beg, int i_end, double* array_ptr,
+                       double* mv8_stk, double* md8_stk,
+                       std::array<double, 3>* f_dst, double* ga_dst,
+                       double vir_out[6], unsigned long long* hits_out);
+  void graph_fast(double* v, bool gate, bool reverse=false, const double* values=nullptr) const;
+  void graph_batch8_fwd(double* base, int M, int count, bool gate) const;
+  __attribute__((noinline))
+  void graph_batch8_fwd_range(int bi_beg, int bi_end, double* base, int M, int count, bool gate) const;
+  void graph_batch8_rev(double* adj_base, const double* val_base, int M, int count, bool gate) const;
+  __attribute__((noinline))
+  void graph_batch8_rev_range(int bi_beg, int bi_end, double* adj_base, const double* val_base, int M, int count, bool gate) const;
+  void graph_batch8_outer_fwd_rev(int M, int count);
+  __attribute__((noinline))
+  void graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count);
+  void graph_batch8_gate_fwd_proj(int M, int count);
+  __attribute__((noinline))
+  void graph_batch8_gate_fwd_proj_range(int bi_beg, int bi_end, int M, int count);
+  void graph_batch8_gate_rev_proj(int M, int count);
+  __attribute__((noinline))
+  void graph_batch8_gate_rev_proj_range(int bi_beg, int bi_end, int M, int count);
   void add_force(Result&,const Edge&,const std::array<double,3>&) const;
 };
 } }

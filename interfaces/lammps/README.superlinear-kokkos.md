@@ -1,10 +1,12 @@
 # superlinear Kokkos interface
 
-`pair_style sus2/embedded/kk` is the new device backend for the current native
-superlinear model format. It shares the standalone model reader and input
-mapping with [sus2/embedded](README.superlinear-embedded-cpu.md). The historical
-`sus2mtp/kk` implementation targets a different SUS2-SH format and is not this
-backend. No production executable is replaced by these sources or installer.
+`pair_style sus2/embedded/kk` supports non-directional models. It shares
+the standalone model reader and input mapping with
+[`sus2/embedded`](README.superlinear-embedded-cpu.md). For directional
+models use [native CUDA or CPU](README.superlinear-native.md). The
+historical `sus2mtp/kk` implementation targets a different SUS2-SH format.
+Rebuild the LAMMPS style registry and pair sources together after any
+changes to the pair class headers.
 
 The implementation covers Static/plain, Effect/legacy neighbor gate, Pure-W,
 and Adaptive coefficient families, with their serialized product graphs,

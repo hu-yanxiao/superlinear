@@ -502,7 +502,8 @@ With K = Rg = 8 and L = J_max = 4 it uses 32 scalars and 1,280 coefficients.
 
 Use a compatible superlinear reader for analysis and dynamics. The
 [embedded CPU implementation](../interfaces/lammps/README.superlinear-embedded-cpu.md)
-supports directional models. Kokkos rejects them. The corresponding GPUMD
+and [native CUDA implementation](../interfaces/lammps/README.superlinear-native.md)
+support directional models through 1.24. Kokkos rejects them. The corresponding GPUMD
 overlay requires single-device FP64 and supports the scalar mix-basis
 layouts. Existing executables may predate the new file versions.
 

@@ -1,0 +1,16 @@
+# MPI + standalone native CUDA. Override CUDA_HOME, NVCC_HOST or SL_GENCODE
+# when the cluster's CUDA module uses a different installation or architecture.
+include ../MAKE/OPTIONS/Makefile.ml_sus2_embedded_avx2
+NVCC ?= nvcc
+NVCC_HOST ?= g++
+CUDA_HOME ?= $(abspath $(dir $(shell command -v $(NVCC)))/..)
+SL_GENCODE ?= -gencode arch=compute_70,code=sm_70 \
+             -gencode arch=compute_80,code=sm_80 \
+             -gencode arch=compute_80,code=compute_80
+CCFLAGS += -DSUS2_SL_USE_CUDA
+LIB += -L$(CUDA_HOME)/lib64 -lcudart_static -lrt -lpthread -ldl
+override OBJ += sus2_sl_cuda.o
+$(ARLIB) $(SHLIB): sus2_sl_cuda.o
+
+sus2_sl_cuda.o: ../sus2_sl_cuda.cu ../sus2_sl_cuda.h ../sus2_sl_cuda_mix.cuh ../sus2_sl_cuda_graph.cuh ../sus2_sl_warp.h
+	$(NVCC) -O3 -std=c++17 $(SL_GENCODE) -Xcompiler -fPIC -ccbin $(NVCC_HOST) -I.. -c $< -o $@

@@ -230,7 +230,8 @@ bool NonLinearRegression::GuardCompressionEnabled() const
 
 void NonLinearRegression::AddGlobalRegularization(double local_multiplier, Array1D* grad_accumulator)
 {
-	if (local_multiplier <= 0.0)
+	// Even an empty rank can own part of the radial quadrature.
+	if (local_multiplier <= 0.0 && !global_penalty_sharding_active_)
 		return;
 	if (radial_smooth_regularization < 0.0)
 		ERROR("--radial-smooth should be >= 0");
@@ -247,12 +248,29 @@ void NonLinearRegression::AddGlobalRegularization(double local_multiplier, Array
 	if (!std::isfinite(gate_full_l2_regularization) || gate_full_l2_regularization < 0.0)
 		ERROR("--gate-full-l2 should be finite and >= 0");
 
-	const double radial_coeff = local_multiplier * radial_smooth_regularization;
-	if (radial_coeff != 0.0)
-		p_mlip->AddRadialSmoothnessPenalty(radial_coeff,
-		                                   radial_smooth_grid,
-		                                   loss_,
-		                                   grad_accumulator);
+	if (radial_smooth_regularization != 0.0) {
+		MLMTPR* sharded = dynamic_cast<MLMTPR*>(p_mlip);
+		if (global_penalty_sharding_active_ && sharded) {
+			const double radial_coeff = global_penalty_multiplier_ * radial_smooth_regularization;
+			if (radial_coeff != 0.0)
+				sharded->AddRadialSmoothnessPenaltySharded(radial_coeff,
+				                                          radial_smooth_grid,
+				                                          loss_,
+				                                          grad_accumulator,
+				                                          global_penalty_shard_rank_,
+				                                          global_penalty_shard_size_);
+		} else {
+			const double radial_coeff = local_multiplier * radial_smooth_regularization;
+			if (radial_coeff != 0.0)
+				p_mlip->AddRadialSmoothnessPenalty(radial_coeff,
+				                                   radial_smooth_grid,
+				                                   loss_,
+				                                   grad_accumulator);
+		}
+	}
+
+	if (local_multiplier <= 0.0)
+		return;
 
 	if (!fixed_atomic_energies.empty() && fixed_atomic_energy_weight != 0.0) {
 		p_mlip->AddFixedAtomicEnergyPenalty(fixed_atomic_energies,
@@ -1067,6 +1085,16 @@ void NonLinearRegression::AddLossGrad(const Configuration & orig,
 				loss_, &loss_grad_, &dLdE_i_, &dLdF, &dLdS))
 			return;
 	}
+	MLMTPR* fused_x2_mtpr = nullptr;
+	if (NeedPositionDerivativeTerms(orig)
+	    && std::isfinite(gate_x_l2_regularization)
+	    && gate_x_l2_regularization > 0.0) {
+		fused_x2_mtpr = dynamic_cast<MLMTPR*>(p_mlip);
+		if (fused_x2_mtpr != nullptr && fused_x2_mtpr->TwoLayerGateEnabled())
+			fused_x2_mtpr->BeginFusedGateX2Penalty(gate_x_l2_regularization, &loss_);
+		else
+			fused_x2_mtpr = nullptr;
+	}
 	if (NeedPositionDerivativeTerms(orig)) {
 		if (neighborhoods != nullptr)
 			p_mlip->AccumulateEFSCombinationGrad(cfg, dLdE_i_, dLdF, dLdS, loss_grad_, *neighborhoods);
@@ -1078,7 +1106,8 @@ void NonLinearRegression::AddLossGrad(const Configuration & orig,
 		else
 			p_mlip->AccumulateEnergyCombinationGrad(cfg, dLdE_i_, loss_grad_);
 	}
-	AddGateXRegularization(cfg, neighborhoods, &loss_grad_);
+	if (fused_x2_mtpr == nullptr || !fused_x2_mtpr->EndFusedGateX2Penalty())
+		AddGateXRegularization(cfg, neighborhoods, &loss_grad_);
 }
 
 

@@ -12,6 +12,9 @@ struct AdaptiveRadialExecution {
     int rows = 0, scalars = 0, radial_stride = 0, harmonics = 0;
     int projection_rows = 0;
     std::vector<int> amplitude_offsets;
+    // Per-call integer layout only, no copies of trainable coefficients.
+    std::vector<int> projection_map, type_offset;
+    int mix_offset=0, amplitude_offset=0;
     std::vector<double> signal_tangents, signal_adjoints, signal_tangent_adjoints;
     std::vector<int> outer_nodes;
     std::vector<double> signals, coefficients, coefficient_tangents;

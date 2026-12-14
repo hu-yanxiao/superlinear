@@ -34,6 +34,14 @@ fi
 [[ -f "$pkg_root/../../dev_src/sus2_sl_azimuth.h" ]] || {
   echo "Missing shared dev_src/sus2_sl_azimuth.h in the source snapshot" >&2; exit 2;
 }
+# The native and standalone readers share the exact channel order and
+# warp functions. Copy only their dependency-free declarations.
+support=("$pkg_root"/ML-SUS2/sus2_sl_*.h "$pkg_root"/ML-SUS2/sus2_sl_*.inc
+         "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$pkg_root/../../dev_src/sus2_sl_cross.h"
+         "$pkg_root/../../src/mlp/directional_options.h" "$pkg_root/../../src/sus2_sl_warp.h")
+for file in "${support[@]}"; do
+  [[ -f "$file" ]] || { echo "Missing standalone dependency: $file" >&2; exit 2; }
+done
 sources=(pair_sus2_embedded)
 for source in "$pkg_root"/ML-SUS2/sus2_sl_*.cpp; do
   sources+=("$(basename "$source" .cpp)")
@@ -66,10 +74,11 @@ for source in "${sources[@]}"; do
     installed+=("src/$source.$suffix")
   done
 done
-copy_if_changed "$pkg_root/ML-SUS2/sus2_sl_zbl.h" "$lammps_root/src/sus2_sl_zbl.h"
-copy_if_changed "$pkg_root/ML-SUS2/sus2_sl_mix_radial.h" "$lammps_root/src/sus2_sl_mix_radial.h"
-copy_if_changed "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$lammps_root/src/sus2_sl_azimuth.h"
-installed+=(src/sus2_sl_zbl.h src/sus2_sl_mix_radial.h src/sus2_sl_azimuth.h)
+for file in "${support[@]}"; do
+  name=$(basename "$file")
+  copy_if_changed "$file" "$lammps_root/src/$name"
+  if [[ ! -f "$pkg_root/ML-SUS2/${name%.h}.cpp" ]]; then installed+=("src/$name"); fi
+done
 for suffix in cpp h; do
   copy_if_changed "$pkg_root/ML-SUS2-KK/pair_sus2_embedded_kokkos.$suffix" "$lammps_root/src/KOKKOS/pair_sus2_embedded_kokkos.$suffix"
   installed+=("src/KOKKOS/pair_sus2_embedded_kokkos.$suffix")

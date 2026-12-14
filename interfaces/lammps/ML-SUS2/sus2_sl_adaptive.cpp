@@ -1,4 +1,10 @@
+#include "sus2_sl_dense.h"
 #include "sus2_sl_adaptive.h"
+#if __has_include("sus2_sl_cross.h")
+#include "sus2_sl_cross.h"
+#else
+#include "../../../dev_src/sus2_sl_cross.h"
+#endif
 #include <cstdlib>
 #include <cmath>
 #include <complex>
@@ -41,11 +47,58 @@ Adaptive::Adaptive(const Model&m):model_(m),q_(m.integer("two_layer_gate_scalar_
  gate_nodes_=m.integers("two_layer_gate_scalar_moment_indices");
  if(gate_nodes_.empty())for(int q:m.integers("two_layer_gate_scalar_indices"))gate_nodes_.push_back(m.scalar_mapping.at(q));
 }
+// The receiver can exchange either raw features or their mixed basis
+// projection. In the first case only the active, communicated slots
+// are legal inputs. Tensor coordinates after q are not projected.
+void Adaptive::project_cloud(int n,const unsigned char* active,const int* types,const double* raw,
+                             double* values,const double* seeds,double* adj,
+                             std::vector<double>& scratch) const {
+ const int outputs=projection_width();
+ const int tile=dense::tile(n,q_,outputs,scratch);
+ if(!tile) {
+   for(int i=0;i<n;++i)if(!active || active[i]){
+     const auto base=std::size_t(i)*outputs,off=std::size_t(i)*width_;
+     if(seeds)project_reverse(seeds+base,adj+off,values+base);
+     else {
+       project(raw+off,values+base);
+       prepare_coefficients(values+base,types[i]);
+     }
+   }
+   return;
+ }
+ double* x=scratch.data();
+ double* y=x+std::size_t(tile)*q_;
+ int indices[128];
+ for(int i=0;i<n;) {
+   int m=0;
+   for(;i<n && m<tile;++i)if(!active || active[i])indices[m++]=i;
+   if(!m)break;
+   for(int a=0;a<m;++a) {
+     const int id=indices[a];
+     const auto base=std::size_t(id)*outputs;
+     if(seeds)for(int r=0;r<outputs;++r) {
+       const double f=values[base+r];
+       y[a*outputs+r]=mix_ && tanh_ ? seeds[base+r]*(1.-f*f) : seeds[base+r];
+     } else std::copy_n(raw+std::size_t(id)*width_,q_,x+a*q_);
+   }
+   dense::apply(m,q_,outputs,weight_.data(),x,y,seeds!=nullptr);
+   for(int a=0;a<m;++a) {
+     const int id=indices[a];
+     if(seeds){
+       double* row=adj+std::size_t(id)*width_;
+       for(int q=0;q<q_;++q)row[q]+=x[a*q_+q];
+     }else{
+       double* row=values+std::size_t(id)*outputs;
+       for(int r=0;r<outputs;++r)row[r]=mix_ && tanh_ ? std::tanh(y[a*outputs+r]) : y[a*outputs+r];
+       prepare_coefficients(row,types[id]);
+     }
+   }
+ }
+}
 void Adaptive::project(const double* raw,double* projected)const {
  const int count=mix_?mix_projection_rows_:rows_;
  for(int r=0;r<count;++r){
-  double value=0.;
-  for(int q=0;q<q_;++q)value+=weight_[r*q_+q]*raw[q];
+  const double value=directional_gate::project_row(weight_.data()+std::size_t(r)*q_,raw,q_);
   projected[r]=mix_&&tanh_?std::tanh(value):value;
  }
 }

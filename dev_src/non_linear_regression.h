@@ -97,6 +97,10 @@ protected:
 	double mean_3;
 	std::vector<double> loss_grad_;							// result of AddLossGrad
 	std::vector<Configuration> objective_prediction_cache_;
+	bool global_penalty_sharding_active_ = false;
+	int global_penalty_shard_rank_ = 0;
+	int global_penalty_shard_size_ = 1;
+	double global_penalty_multiplier_ = 0.0;
 	bool objective_prediction_cache_valid_ = false;
 	std::vector<GuardCompressionSample> guard_compression_samples_;
 	std::vector<Neighborhoods> guard_compression_neighborhoods_;
@@ -164,6 +168,18 @@ public:
 	double StressRMSE_eV() const;
 	double EFSLoss(double total_loss, double std_term, double stdd_term) const;
 	void SetCollectErrorMetrics(bool enabled) { collect_error_metrics_ = enabled; }
+	void SetGlobalPenaltySharding(int shard_rank, int shard_size, double global_multiplier) {
+		global_penalty_sharding_active_ = (shard_size > 1);
+		global_penalty_shard_rank_ = shard_rank;
+		global_penalty_shard_size_ = shard_size;
+		global_penalty_multiplier_ = global_multiplier;
+	}
+	void ResetGlobalPenaltySharding() {
+		global_penalty_sharding_active_ = false;
+		global_penalty_shard_rank_ = 0;
+		global_penalty_shard_size_ = 1;
+		global_penalty_multiplier_ = 0.0;
+	}
 	bool CollectErrorMetrics() const { return collect_error_metrics_; }
 	void SetGuardCompressionSamples(std::vector<GuardCompressionSample> samples,
 	                                std::vector<Neighborhoods> neighborhoods,

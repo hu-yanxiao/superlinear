@@ -134,6 +134,13 @@ struct Program {
         nodes[x].adj.dot+=a.dot;
     }
     void reverse(Array1D* gradient) {
+        if (gradient) pullback<true>(gradient->data());
+        else pullback<false>(nullptr);
+    }
+    // The E/F-only tape has no parameter adjoint. Compile a separate
+    // replay so its inner loops cannot load a null vector's data pointer.
+    template<bool Parameters>
+    void pullback(double* grad) {
         size_t pos=links.size();
         auto replay=[&](size_t barrier) {
             while (pos>barrier) {
@@ -150,9 +157,9 @@ struct Program {
                     const int k=r*it->count+u;
                     const double w=it->weights[k];
                     seed(node,{z.value*w,z.dot*w});
-                    if (gradient) {
+                    if (Parameters) {
                         const Dual x=nodes[node].x;
-                        (*gradient)[it->offset+k]+=z.value*x.value+z.dot*x.dot;
+                        grad[it->offset+k]+=z.value*x.value+z.dot*x.dot;
                     }
                 };
                 Dual both=a;
@@ -176,8 +183,8 @@ struct Program {
             src.second->adj.value+=a.value;
             src.second->adj.dot+=a.dot;
         }
-        if (gradient)
-            for (const auto& p:parameters) (*gradient)[p.second]+=nodes[p.first].adj.value;
+        if (Parameters)
+            for (const auto& p:parameters) grad[p.second]+=nodes[p.first].adj.value;
     }
 };
 
@@ -329,6 +336,25 @@ struct ChannelTape {
 
 #include "mtpr_directional_train.inc"
 
+// Ordinary mix-basis is the zero-angular-response case. It can still
+// share the raw basis, the gate projection and the outer mixer. Retain
+// the independent implementations for unsupported readouts and as an oracle.
+bool MLMTPR::UseStreamedMix(bool training) const
+{
+    if (!EffectUsesMixBasis() || DirectionalGateLMax() || tensor_message_lmax_
+        || !TwoLayerGateEnabled() || JointReadoutEnabled() || TwoLayerGateReadoutEnabled()
+        || MultiLayerGateEnabled() || TwoLayerResidualEnabled() || TwoLayerGateEdgeL1Enabled()
+        || two_layer_gate_site_mode_!="neighbor") return false;
+    if (AdaptiveUsesMixBasis()) {
+        // Adaptive's dedicated projection cache amortizes both forward
+        // and adjoint contractions. Keep the joint stream opt-in here.
+        const char* flag=std::getenv("SUS2_SL_STREAM_MIX");
+        if (training || !flag || std::strcmp(flag,"1")) return false;
+    } else if (!TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()) return false;
+    const char* mode=std::getenv("SUS2_SL_STREAM_MIX");
+    return !mode || std::strcmp(mode,"0");
+}
+
 bool MLMTPR::UseAnalyticDirectionalGradient() const
 {
     if (!DirectionalChannelsCross() || AdaptiveUsesMixBasis() || tensor_message_lmax_ ||
@@ -357,7 +383,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     const int K=sh_k_max_, G=two_layer_gate_k_rank_, O=outer_k_rank_, N=p_RadialBasis->rb_size;
     const int Q=TwoLayerGateScalarCount(), P=adaptive ? AdaptiveRadialProjectionRowCount() : L*K;
     const int cols=LinearEquationCount(), width=G*H+P+(TwoLayerGateReadoutEnabled() ? Q : 0);
-    if (!EffectUsesMixBasis() || !J || atoms!=neighborhoods.size())
+    if (!EffectUsesMixBasis() || (!J && !UseStreamedMix(gradient!=nullptr)) || atoms!=neighborhoods.size())
         ERROR("Invalid directional gate configuration");
     PrepareEvalCaches();
     two_layer_reuse_full_edge_cache_once_=two_layer_full_edge_cache_for_next_calc_=false;
@@ -366,7 +392,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             (force_weights && !force_weights->empty() && int(force_weights->size())!=atoms))
             ERROR("Invalid directional gate energy/force weights");
         gradient->resize(CoeffCount());
-        if (!request.penalty && UseAnalyticDirectionalGradient()) {
+        if (!request.penalty && (!J || UseAnalyticDirectionalGradient())) {
             AccumulateDirectionalCrossGrad(neighborhoods,request);
             return;
         }
@@ -382,7 +408,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         cfg.type_mean.assign(cfg.unique_elems.size(),0.0);
         // Keep the tape available as a numerical oracle for prediction.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
-        if (!reference || std::strcmp(reference,"1")!=0) {
+        if (!J || !reference || std::strcmp(reference,"1")!=0) {
             PredictDirectionalGate(cfg,neighborhoods,forces,stress,request.fused_gate_x);
             return;
         }
