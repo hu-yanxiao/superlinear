@@ -426,7 +426,7 @@ protected:
 			std::vector<double>& source_tangents) const;
 	void CalcTwoLayerGateScalarDers(
 		const Neighborhood& nbh,
-		std::vector<double>& gate_scalar_ders);
+		std::vector<double>& gate_scalar_ders, int cache_atom_index = -1);
 	void CalcTwoLayerGateWeightedScalarDers(
 		const Neighborhood& nbh,
 		std::vector<Vector3>& gate_scalar_ders,
@@ -600,7 +600,8 @@ protected:
 		const double* radial, const double* radial_der, const Vector3* direction,
 		double radial_direction, double* values, double* tangents) const;
 	void AccumulateEffectInnerPrimitives(const Neighborhood& nbh, int cache_atom,
-		const Vector3* directions, double* values, double* tangents);
+		const Vector3* directions, double* values, double* tangents,
+		double* edge_jacobian = nullptr);
 	void CalcEffectInnerCoordinateDers(const Neighborhood& nbh, int cache_atom,
 		const double* adjoints, std::vector<Vector3>& ders);
 	void AccumulateEffectInnerParamGrad(const Neighborhood& nbh, int cache_atom,
@@ -1132,6 +1133,7 @@ public:
 	bool DirectionalGateAzimuth() const { return directional_gate_azimuth_; }
 	bool DirectionalGateTransverse() const { return directional_gate_transverse_; }
 	int DirectionalGateWeightCount() const;
+	bool NeedsDirectionalLinearComponents() const;
 	int DirectionalGateWeightOffset() const {
 		return TwoLayerGateRadialMixingCoeffOffset() + TwoLayerGateRadialMixingCoeffCount();
 	}

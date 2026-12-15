@@ -156,11 +156,38 @@ The default `SUS2_SL_CROSS_TRAIN=analytic` applies to ordinary 1.24
 Effect energy, force and virial objectives. The independent local tape
 remains the oracle for `off`. On that tape, `dense` and `pair` enable the
 respective projections and matched bonds, and `both` selects the earlier
-combined path. Standalone gate penalty derivatives, component matrices
-and extended readout or tensor-message requests use the tape.
-`SUS2_SL_DIRECTIONAL_REFERENCE=1`
-selects the tape for prediction. The order of floating-point addition may
-differ across these paths.
+combined path. Standalone gate penalty derivatives and extended readout
+or tensor-message requests use the tape. `SUS2_SL_DIRECTIONAL_REFERENCE=1`
+selects the tape for prediction and linear components. The order of
+floating-point addition may differ across these paths.
+
+#### Linear initialization with zero directional weights
+
+A fresh directional fit starts with a zero directional projection. Stack
+the angular features into `D_dir` and their weights into `W_dir`. The
+response entering the outer stage has the form
+`h = h_scalar + W_dir D_dir`. At fixed `W_dir = 0` the response and all
+its coordinate derivatives equal those of the scalar gate. The native
+trainer can therefore build the energy, force and virial columns together
+using the ordinary mix-basis path. Each fit still performs its own rescaling
+and readout solve from the specified seed.
+
+For Effect mix-basis the inner gate moments use the contracted radial rows
+`R[l,g] = sum_{k,n} W_in[l,g,k,n] z_i[k,l] z_j[k,l] f[k,l,n](r)`.
+Their coordinate derivatives combine `R' r_hat Y` and `R grad(Y)` using the
+same contractions and ordered-pair scaling as the forward pass. Both
+ordinary and zero-direction linear fits reuse these cached values and
+derivatives. A linear refit made with this correction can give a different
+starting point from an older ordinary fit.
+
+The optimization applies to standard two-layer Effect and Adaptive
+mix-basis models with shared or species readout. The trainer checks the
+live weight block on each call. Any nonzero entry selects the original
+directional evaluation, as do extended readouts, tensor messages, residuals,
+multilayer gates and edge-L1 gates. The initial warmup log reports the
+path and column count. The parameter derivative with respect to `W_dir`
+still contains `D_dir` when `W_dir = 0`. Parameter gradients, penalties
+and optimizer steps always keep the directional model.
 
 #### Regularized training and line searches
 
@@ -526,7 +553,7 @@ Set `SUS2_SL_STEP_RADIAL_CACHE=0` to disable this cache or
 `SUS2_SL_STEP_RADIAL_CACHE_MB` to a smaller nonnegative integer budget.
 Set `SUS2_SL_DIRECTIONAL_REFERENCE=1` to compare native predictions to
 the training reference. The latter switch does not affect the embedded CPU
-solver. Descriptors, component matrices and the standalone gate penalty
+solver. Descriptors, active directional columns and the standalone gate penalty
 use the reference. Joint evaluation of the 1.24 Effect loss and its
 parameter derivatives follows the selection described above.
 
@@ -538,9 +565,9 @@ site values and an in-memory coefficient perturbation.
 The native training reference in `dev_src/mtpr_directional.inc` applies an
 analytic force/virial tangent followed by a reverse parameter derivative.
 It stores one local differentiation program at a time and replays the
-inner pass for source adjoints. Force/stress linear fitting replays each
-readout column separately. These choices favor bounded storage and reference
-correctness. They have not been tuned for production simulation throughput.
+inner pass for source adjoints. The directional reference replays each
+readout column separately when fitting forces or virials. This bounds
+reference storage at the cost of extra work for wide readouts.
 Single-neighborhood methods, partial energy and body-order decomposition
 are unsupported for these models. Use the configuration-level E/F/S API.
 
@@ -552,6 +579,11 @@ Run
 ```sh
 python3 native_tests/directional_gate_check.py bin/mlp-sus2 bin/two_cutoff_seed_model bin/two_cutoff_predict
 ```
+
+The optional `--components` argument takes the executable built from
+`native_tests/directional_linear_components.cpp`. It checks the zero-weight
+linear components against the full directional reference, with both center
+conventions and every force/virial combination.
 
 The script checks opt-in behavior, zero-weight equivalence, the dimer limit,
 nonzero sensitivity, malformed metadata, round trips, mixed derivatives and

@@ -355,6 +355,34 @@ bool MLMTPR::UseStreamedMix(bool training) const
     return !mode || std::strcmp(mode,"0");
 }
 
+// For a fixed linear head problem h = h_scalar + B D. At B=0 its
+// coordinate Jacobian is also the scalar one. This does not hold for
+// d/dB, so only the linear component builders may use this shortcut.
+bool MLMTPR::NeedsDirectionalLinearComponents() const
+{
+    if (!DirectionalGateLMax()) return false;
+    if (!is_sh_potential_ || !EffectUsesMixBasis() || !TwoLayerGateEnabled()
+        || TwoLayerResidualEnabled() || TwoLayerGateEdgeL1Enabled()
+        || MultiLayerGateEnabled() || TwoLayerGateReadoutEnabled()
+        || JointReadoutEnabled() || TensorMessageEnabled()) return true;
+    const char* ref = std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
+    if (ref && !std::strcmp(ref, "1")) return true;
+
+    // The optimizer can mutate regression_coeffs in place between calls.
+    // Check the live block, including inactive rows, without a tolerance.
+    const int offset = DirectionalGateWeightOffset(), count = DirectionalGateWeightCount();
+    if (offset < 0 || count <= 0 || size_t(offset) + size_t(count) > regression_coeffs.size())
+        ERROR("Invalid directional gate parameter layout for linear components");
+    for (int i = 0; i < count; ++i) {
+        // Ignore only the sign bit of IEEE zero, even with denormals-are-zero.
+        std::uint64_t bits;
+        static_assert(sizeof(bits) == sizeof(double), "Expected binary64 coefficients");
+        std::memcpy(&bits, &regression_coeffs[offset+i], sizeof(bits));
+        if (bits << 1) return true;
+    }
+    return false;
+}
+
 bool MLMTPR::UseAnalyticDirectionalGradient() const
 {
     if (!DirectionalChannelsCross() || AdaptiveUsesMixBasis() || tensor_message_lmax_ ||

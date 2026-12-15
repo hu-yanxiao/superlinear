@@ -1911,19 +1911,20 @@ void MLMTPR::AccumulateEffectInnerEdge(const double* sh_values, const double* sh
 }
 
 void MLMTPR::AccumulateEffectInnerPrimitives(const Neighborhood& nbh, int cache_atom,
-	const Vector3* directions, double* values, double* tangents)
+	const Vector3* directions, double* values, double* tangents, double* edge_jacobian)
 {
 	const int ell_count = sh_l_max_ + 1;
 	const int row_count = ell_count * two_layer_gate_k_rank_;
 	const int sh_count = ell_count * ell_count;
-	const bool use_cache = HasTwoLayerEdgePrimitiveCache(cache_atom, tangents != nullptr, false);
+	const bool use_cache = HasTwoLayerEdgePrimitiveCache(cache_atom, tangents || edge_jacobian, false);
 	if (!use_cache) {
 		effect_inner_edge_values_scratch_.resize(row_count);
 		effect_inner_edge_ders_scratch_.resize(row_count);
 	}
 	for (int j = 0; j < nbh.count; ++j) {
 		const bool need_tangent = tangents != nullptr && directions[j].NormSq() != 0.0;
-		if (values == nullptr && !need_tangent)
+		const bool need_derivatives = need_tangent || edge_jacobian;
+		if (values == nullptr && !need_derivatives)
 			continue;
 		const Vector3& rvec = nbh.vecs[j];
 		const double r = nbh.dists[j];
@@ -1936,19 +1937,31 @@ void MLMTPR::AccumulateEffectInnerPrimitives(const Neighborhood& nbh, int cache_
 			const size_t edge = TwoLayerEdgePrimitiveOffset(cache_atom, j);
 			sh_values = two_layer_edge_sh_values_cache_.data() + edge*sh_count;
 			radial = effect_inner_edge_values_.data() + edge*row_count;
-			if (need_tangent) {
+			if (need_derivatives) {
 				sh_ders = two_layer_edge_sh_ders_cache_.data() + edge*3*sh_count;
 				radial_der = effect_inner_edge_ders_.data() + edge*row_count;
 			}
 		} else {
-			if (need_tangent)
+			if (need_derivatives)
 				EvalRealSHCutoff(rvec, r, sh_l_max_, y, dy, AngularCutoffActive());
 			else
 				EvalRealSHValuesOnlyCutoff(rvec, r, sh_l_max_, y, AngularCutoffActive());
-			EvalEffectInnerBasis(r, nbh.my_type, nbh.types[j], need_tangent ? 1 : 0);
+			EvalEffectInnerBasis(r, nbh.my_type, nbh.types[j], need_derivatives ? 1 : 0);
 			ContractEffectInnerBasis(nbh.my_type, nbh.types[j], radial_vals_buffer_.data(),
 				radial_ders_buffer_.data(), effect_inner_edge_values_scratch_.data(),
-				need_tangent ? effect_inner_edge_ders_scratch_.data() : nullptr);
+				need_derivatives ? effect_inner_edge_ders_scratch_.data() : nullptr);
+		}
+		if (edge_jacobian) {
+			// Reuse the contracted radial row and harmonics for all three
+			// Cartesian derivatives. Accumulate the value only once.
+			for (int a = 0; a < 3; ++a) {
+				Vector3 unit(0.0, 0.0, 0.0);
+				unit[a] = 1.0;
+				double* column = edge_jacobian + (size_t(j)*3+a)*alpha_moments_count;
+				AccumulateEffectInnerEdge(sh_values, sh_ders, radial, radial_der,
+					&unit, rvec[a]/r, a == 0 ? values : nullptr, column);
+			}
+			continue;
 		}
 		const Vector3* direction = need_tangent ? &directions[j] : nullptr;
 		const double radial_direction = need_tangent
@@ -7479,7 +7492,7 @@ void MLMTPR::AccumulateTwoLayerGateEdgeL1SourceParamGradFromAdjoints(
 
 	void MLMTPR::CalcTwoLayerGateScalarDers(
 		const Neighborhood& nbh,
-		std::vector<double>& gate_scalar_ders)
+		std::vector<double>& gate_scalar_ders, int cache_atom_index)
 {
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	const bool rd_m0 = RDM0Angular::Enabled();
@@ -7513,7 +7526,13 @@ void MLMTPR::AccumulateTwoLayerGateEdgeL1SourceParamGradFromAdjoints(
 	const int radial_coeff_base = C + 2 * C * C * K_;
 	const bool use_gate_radial = TwoLayerGateUsesSharedRadial();
 
-	for (int j = 0; j < nbh.count; ++j) {
+	// Mix-basis contracts W[l,g,k,n] before the gate graph. The legacy
+	// raw-mu primitives do not contain this inner coordinate derivative.
+	const bool effect_mix = EffectUsesMixBasis();
+	if (effect_mix)
+		AccumulateEffectInnerPrimitives(nbh, cache_atom_index, nullptr, moment_vals,
+			nullptr, sh_gate_moment_ders_.data());
+	else for (int j = 0; j < nbh.count; ++j) {
 		const Vector3& rvec = nbh.vecs[j];
 		const double r = nbh.dists[j];
 		const double inv_r = 1.0 / r;
@@ -7604,13 +7623,13 @@ void MLMTPR::AccumulateTwoLayerGateEdgeL1SourceParamGradFromAdjoints(
 
 	// Values use a delayed RD reduction. The coordinate derivatives above
 	// already use physical Y/dY, so scale only the accumulated values here.
-	if (rd_m0)
+	if (rd_m0 && !effect_mix)
 		for (int basic_index : two_layer_gate_required_basic_indices_) {
 			const int l = alpha_index_basic_.comp1[basic_index];
 			moment_vals[basic_index] *= RDM0Angular::PoleValue(l);
 		}
 	ContractTwoLayerGateKRankValues(moment_vals);
-	if (TwoLayerGateKRankEnabled()) {
+	if (TwoLayerGateKRankEnabled() && !effect_mix) {
 		for (int j = 0; j < nbh.count; ++j) {
 			double* moment_der = sh_gate_moment_ders_.data()
 				+ static_cast<size_t>(j) * coord_stride;

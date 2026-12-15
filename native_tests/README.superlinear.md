@@ -36,6 +36,8 @@ link_probe "$candidate" "$new_obj" superlinear_cache_and_shards "$scratch/cache"
 link_probe "$candidate" "$new_obj" two_cutoff_seed_model "$scratch/seed"
 link_probe "$candidate" "$new_obj" directional_pair_training "$scratch/pairs"
 link_probe "$candidate" "$new_obj" directional_regularized_fit "$scratch/reg"
+link_probe "$candidate" "$new_obj" directional_linear_components "$scratch/linear"
+link_probe "$candidate" "$new_obj" two_cutoff_predict "$scratch/predict"
 cli="$candidate/bin/mlp-sus2"
 ```
 
@@ -55,9 +57,17 @@ python native_tests/superlinear_cpu_compare.py "$scratch/before" "$scratch/after
 "$scratch/cache" "$scratch/models/limit-asymmetric.sus2" "$cfg"
 SUS2_SH_GEOM_CACHE_MB=0 "$scratch/cache" "$scratch/models/static-asym.sus2" "$cfg"
 python native_tests/asymmetric_warp_gradient_check.py "$cli" "$scratch/seed"
+python native_tests/directional_gate_check.py "$cli" "$scratch/seed" "$scratch/predict" \
+  --components "$scratch/linear"
 python native_tests/directional_analytic_check.py "$cli" "$scratch/seed" "$scratch/pairs" \
   --regularized-probe "$scratch/reg" --wide --all-limits
 ```
+
+The linear probe compares the zero-direction warmup to the full per-column
+reference for every combination of force, virial and fixed-center flags.
+It also checks the dispatch after in-place coefficient updates. Set
+`SUS2_SL_DIRECTIONAL_REFERENCE=1` for the reference when debugging a small
+model. Its work for coordinate derivatives scales with the head width.
 
 The generated fixtures cover shared and independent scaling, asymmetric
 warps, two cutoffs, ZBL, different projection layouts, wide ranks and

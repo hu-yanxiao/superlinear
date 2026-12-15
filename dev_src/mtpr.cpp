@@ -11635,7 +11635,7 @@ void MLMTPR::ApplySHGateLinearComponentChain(
 		const int coord_count = nbh.count * 3;
 		if (coord_count == 0)
 			continue;
-		CalcTwoLayerGateScalarDers(nbh, sh_gate_scalar_ders_);
+		CalcTwoLayerGateScalarDers(nbh, sh_gate_scalar_ders_, ind);
 		if (has_gate_adjoint && has_gate_weight) {
 			const size_t expected_der_count =
 				static_cast<size_t>(gate_scalar_count) * coord_count;
@@ -11963,7 +11963,7 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 	                           bool need_stress,
 	                           bool fixed_center_readout_columns)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() && NeedsDirectionalLinearComponents()) {
 		DirectionalRequest request;
 		request.components = true;
 		request.fixed_center = fixed_center_readout_columns;
@@ -12129,7 +12129,10 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 				active_two_layer_edge_cache_atom_index_ = ind;
 			const double profile_basis_start =
 				profile_two_layer ? TwoLayerProfileNow() : 0.0;
-			CalcBasisFuncsDers(nbh);
+			if (is_sh_potential_)
+				CalcSHBasisFuncsDers(nbh);
+			else
+				CalcBasisFuncsDers(nbh);
 			const double profile_after_basis =
 				profile_two_layer ? TwoLayerProfileNow() : 0.0;
 			if (profile_two_layer)
@@ -12190,7 +12193,7 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 					energy_cmpnts[column_offset + InnerReadoutScalarOffset() + q] +=
 						readout_column_scale * gate_scalars[q];
 				if (need_forces || need_stress) {
-					CalcTwoLayerGateScalarDers(nbh, sh_gate_scalar_ders_);
+					CalcTwoLayerGateScalarDers(nbh, sh_gate_scalar_ders_, ind);
 					const int coord_count = nbh.count * 3;
 					if (sh_gate_scalar_ders_.size()
 					    != static_cast<size_t>(gate_count) * coord_count)
@@ -12263,7 +12266,7 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 	                         const Neighborhoods& neighborhoods,
 	                         bool fixed_center_readout_columns)
 {
-	if (DirectionalGateLMax()) {
+	if (DirectionalGateLMax() && NeedsDirectionalLinearComponents()) {
 		DirectionalRequest request;
 		request.components = true;
 		request.fixed_center = fixed_center_readout_columns;
@@ -12322,7 +12325,10 @@ void MLMTPR::CalcEComponents(Configuration& cfg,
 		const Neighborhood& nbh = neighborhoods[ind];
 		if (use_two_layer_gate)
 			active_two_layer_edge_cache_atom_index_ = ind;
-		CalcBasisFuncs(nbh, basis_vals);
+		if (is_sh_potential_)
+			CalcSHBasisFuncs(nbh, basis_vals);
+		else
+			CalcBasisFuncs(nbh, basis_vals);
 
 		if (nbh.my_type>=species_count)
 			throw MlipException("Too few species count in the MTP potential!");

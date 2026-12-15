@@ -3625,6 +3625,10 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			!balanced_pure_w_init && !balanced_adaptive_radial_init
 			&& !loaded_complete_parameters && maxits > 0 && !two_layer_residual_staged;
 	if (run_initial_untrained_linear_warmup) {
+		if (prank == 0 && mtpr.DirectionalGateLMax())
+			std::cout << "Directional warmup linear components: "
+			          << (mtpr.NeedsDirectionalLinearComponents() ? "directional" : "scalar (zero directional weights)")
+			          << ", columns=" << mtpr.LinearEquationCount() << std::endl;
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] "
 			          << "Initial untrained model warmup Rescale start"

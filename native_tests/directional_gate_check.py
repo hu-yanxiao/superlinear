@@ -75,6 +75,8 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     assert int(header["directional_gate_weight_count"]) == expected
     assert series(header["directional_gate_weights"]) == [0.0]*expected
     invoke(args.seed, base, model)
+    if args.components and "--inner-readout" not in cmd and "--joint-readout" not in cmd:
+        print(name, invoke(args.components, model, tmp / "cluster.cfg").strip())
     text = model.read_text()
     # Exercise a sizable directional response and unequal ordered-pair scales.
     weights = [math.sin(0.17+0.87*i) for i in range(expected)]
@@ -241,6 +243,7 @@ parser.add_argument("seed", type=Path, help="compiled two_cutoff_seed_model.cpp"
 parser.add_argument("predict", type=Path, help="compiled two_cutoff_predict.cpp")
 parser.add_argument("--embedded", type=Path, help="optional embedded_efs.cpp domain check")
 parser.add_argument("--probe", type=Path, help="optional directional_prediction.cpp AD comparison")
+parser.add_argument("--components", type=Path, help="optional directional_linear_components.cpp probe")
 args = parser.parse_args()
 adaptive = ["--superlinear-mode=radial-coefficient-gate"]
 with TemporaryDirectory() as temp:
@@ -311,6 +314,8 @@ with TemporaryDirectory() as temp:
                "--two-layer-gate-body-order=3", "--body-order=3", "--cutoff=4.4",
                "--angular-cutoff=2.1", "--scaling=0.5")
         invoke(args.seed, base, seeded)
+        if args.components:
+            print(limits, invoke(args.components, seeded, tmp / "periodic.cfg").strip())
         text = seeded.read_text()
         assert f"directional_gate_weight_count = {8*width}\n" in text
         old.write_text(re.sub(r"(?m)^directional_gate_.*\n", "", text)
