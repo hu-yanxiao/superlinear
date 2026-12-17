@@ -163,12 +163,18 @@ of the specified Hermite interpolation.
   outside the angular cutoff keep their respective interpolation, direct
   evaluation and zero-shell behavior. The order of first use matters for
   memory-limited tables.
+  For eligible direct mix models with split cutoffs, up to 128 edges are
+  grouped by shell for the radial calculation only. Long edges evaluate
+  just the scalar radial terms. Results are written to the original slots
+  before processing angular features, pairing or reducing adjoints.
 - In 1.24.0 the CPU path with BLAS can process four independent image pairs
   per block. The two directed terms, their chemical ordering and their
   self subtractions remain distinct. Only proven opposite images can share
   their symmetric projection. Torques and directed radial slopes propagate
   through the reverse pass. Unpaired or uncached images have a scalar
   implementation. The opposite image may be owned by a different MPI rank.
+  An AVX-enabled build vectorizes the rotation and its transpose across
+  images. Other builds use the same recurrence with portable double arrays.
 - For scalar Adaptive models the engine can forward the projected gate
   instead of raw source components. It applies the tanh adjoint where used
   and projects the summed adjoints back at the source. For Adaptive mix,

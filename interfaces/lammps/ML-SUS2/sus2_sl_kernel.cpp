@@ -1,4 +1,7 @@
 #include <type_traits>
+#if defined(__AVX__)
+#include <immintrin.h>
+#endif
 #include "sus2_sl_dense.h"
 #include "sus2_sl_kernel.h"
 #include <cstring>
@@ -665,10 +668,17 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
  const auto first_edge=!AdaptiveMix && mix_->cross_packed()?cached:0;
  if(first_edge)batch_cross_outer<Reverse>(list,first_edge,tile!=0);
  std::size_t filled=0;
+ const auto lane_end=Gate && !Reverse && mix_lanes_ && compact
+    ?std::min(count,(mix_edge_cache_.size()-mix_tile_rows_*mix_cache_stride_)/mix_inner_stride_)
+    :records;
  for(std::size_t ei=first_edge;ei<count;++ei){
-  if(Gate && !Reverse && mix_lanes_ && ei>=filled && count-ei>=8 &&
-     (compact ? inner_record(ei+7)!=nullptr : ei+8<=records) &&
-     fill_mix_lanes(ei,ei,compact?MixRadial::Inner:MixRadial::Both))filled=ei+8;
+  if(Gate && !Reverse && mix_lanes_ && ei>=filled && ei+8<=lane_end){
+   const auto stage=compact?MixRadial::Inner:MixRadial::Both;
+   if(m.angular_max_dist<m.max_dist){
+    filled=std::min(lane_end,ei+128);
+    fill_split_lanes(ei,ei,filled-ei,stage);
+   }else if(fill_mix_lanes(ei,ei,stage))filled=ei+8;
+  }
   const auto& e=list[ei];
   const double r=std::sqrt(e.d[0]*e.d[0]+e.d[1]*e.d[1]+e.d[2]*e.d[2]);
   if(r>=m.max_dist)continue;
@@ -1108,13 +1118,54 @@ bool Kernel::fill_mix_lanes(std::size_t first,std::size_t slot,MixRadial::Stage 
  return true;
 }
 
+// Group only the radial work by shell. Every result goes back to its
+// original slot. The order and handedness of the edges, angular queries
+// on the source and the forward/reverse accumulation order are unchanged.
+void Kernel::fill_split_lanes(std::size_t first,std::size_t slot,std::size_t count,
+                              MixRadial::Stage stage){
+ struct Batch {
+  double r[8],*values[8],*warp[8];
+  int ti[8],tj[8],used=0;
+ } batches[2];
+ const int L=model_.lmax+1,head=4*L*L;
+ const auto inner=2*std::size_t(L)*gate_rank_;
+ for(std::size_t k=0;k<count;++k){
+  const auto& e=edges_[first+k];
+  const auto& d=e.d;
+  const double r=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+  if(r>=model_.max_dist)continue;
+  const bool scalar=r>=model_.angular_max_dist;
+  auto& b=batches[scalar];
+  const int p=b.used++;
+  b.r[p]=r;
+  b.ti[p]=types_[e.i];b.tj[p]=types_[e.j];
+  b.values[p]=stage==MixRadial::Inner
+    ?inner_record(first+k)+(mix_inner_stride_>inner?head:0)
+    :mix_edge_cache_.data()+(slot+k)*mix_cache_stride_+head;
+  if(mix_warp_width_)b.warp[p]=inner_record(first+k)+head+inner;
+  if(b.used==8){
+   mix_->lanes(b.r,b.ti,b.tj,b.values,mix_warp_width_?b.warp:nullptr,stage,scalar);
+   b.used=0;
+  }
+ }
+ for(auto& b:batches)for(int p=0;p<b.used;++p)
+  mix_->fused(b.r[p],b.ti[p],b.tj[p],b.values[p],stage,mix_warp_width_?b.warp[p]:nullptr);
+}
+
 void Kernel::prepare_mix_tile(std::size_t first,std::size_t count) {
  const int L=model_.lmax+1,H=L*L,ng=L*gate_rank_;
  const bool keep_y=mix_inner_stride_>2*std::size_t(ng);
  std::size_t filled=0;
  for(std::size_t k=0;k<count;++k) {
-   if(mix_lanes_ && k>=filled && count-k>=8 &&
-      fill_mix_lanes(first+k,k,dir_lmax_ && !inner_record(first+k+7)?MixRadial::Both:MixRadial::Outer))filled=k+8;
+   if(mix_lanes_ && k>=filled && count-k>=8){
+     const bool split=model_.angular_max_dist<model_.max_dist;
+     const auto end=split?std::min(count,k+128):k+8;
+     const auto stage=dir_lmax_ && !inner_record(first+end-1)?MixRadial::Both:MixRadial::Outer;
+     if(split){
+       fill_split_lanes(first+k,k,end-k,stage);
+       filled=end;
+     }else if(fill_mix_lanes(first+k,k,stage))filled=end;
+   }
    const auto& e=edges_[first+k];
    const auto& d=e.d;
    const double r=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);

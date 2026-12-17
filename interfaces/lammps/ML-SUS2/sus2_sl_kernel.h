@@ -104,6 +104,7 @@ class Kernel {
   bool mix_banks_=false,mix_banks_allowed_=true;
   bool mix_lanes_=false,mix_lanes_allowed_=true;
   bool fill_mix_lanes(std::size_t first,std::size_t slot,MixRadial::Stage stage);
+  void fill_split_lanes(std::size_t first,std::size_t slot,std::size_t count,MixRadial::Stage stage);
   bool mix_tiles_allowed_=true,mix_reduce_=true,mix_warp_allowed_=true;
   std::size_t mix_warp_width_=0;
   std::size_t mix_tile_rows_=0,mix_inner_stride_=0;

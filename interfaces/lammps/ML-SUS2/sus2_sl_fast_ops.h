@@ -1236,7 +1236,7 @@ inline void transpose_Nx8_fma_scatter(
     double* const dst_rows[8],
     const unsigned char active[8],
     int cnt, int N) {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__FMA__)
   int j = 0;
   for (; j + 3 < N; j += 4) {
     const __m256d ci = _mm256_loadu_pd(ci_row + j);

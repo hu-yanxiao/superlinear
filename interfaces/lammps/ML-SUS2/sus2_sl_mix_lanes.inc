@@ -11,28 +11,29 @@ bool enable_lanes(bool request) {
   return true;
 }
 void lanes(const double* r,const int* ti,const int* tj,double* const* out,
-           double* const* keep,Stage stage) {
-  if(stage==Inner)lane_block<true,false,false>(r,ti,tj,out,keep);
+           double* const* keep,Stage stage,bool scalar_shell=false) {
+  const int levels=scalar_shell?1:L_;
+  if(stage==Inner)lane_block<true,false,false>(r,ti,tj,out,keep,levels);
   else if(stage==Outer){
-    if(adaptive_)lane_block<false,true,true>(r,ti,tj,out,keep);
-    else lane_block<false,true,false>(r,ti,tj,out,keep);
+    if(adaptive_)lane_block<false,true,true>(r,ti,tj,out,keep,levels);
+    else lane_block<false,true,false>(r,ti,tj,out,keep,levels);
   }else {
-    if(adaptive_)lane_block<true,true,true>(r,ti,tj,out,keep);
-    else lane_block<true,true,false>(r,ti,tj,out,keep);
+    if(adaptive_)lane_block<true,true,true>(r,ti,tj,out,keep,levels);
+    else lane_block<true,true,false>(r,ti,tj,out,keep,levels);
   }
 }
 private:
 std::vector<double> lane_work_;
 template<bool Gate,bool External,bool Adaptive>
 void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
-                double* const* keep) {
+                double* const* keep,int levels) {
   const int B=model_.radial_size,C=model_.species_count,ng=L_*G_;
   const int nw=by_k_?K_:L_*K_,width=O_*outer_stride();
   const auto span=std::size_t(C)*C;
   const int lanes=shared_n_?lanes_:1;
   auto* const data=lane_work_.data();
-  if(Gate)std::fill_n(data,16*ng,0.);
-  if(External && Adaptive)std::fill_n(data+16*ng,16*width*L_,0.);
+  if(Gate)std::fill_n(data,16*G_*levels,0.);
+  if(External && Adaptive)std::fill_n(data+16*ng,16*width*levels,0.);
   alignas(64) double rv[64][8],rd[64][8],x[8],dx[8];
   const auto contract=[&](const double* w,double* dst,double* slope,const double* factor){
     alignas(64) double v[8]{},d[8]{};
@@ -49,7 +50,7 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       for(int p=0;p<8;++p){dst[p]=v[p];slope[p]=d[p];}
     }
   };
-  for(int k=0;k<K_;++k)for(int l=0;l<L_;++l) {
+  for(int k=0;k<K_;++k)for(int l=0;l<levels;++l) {
     const int mu=k*L_+l,w=by_k_?k:mu;
     if(!l || !by_k_) {
       if(keep && !Gate){
@@ -126,7 +127,13 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       }
     }
   }
-  const int first=Gate?0:2*ng,end=2*(ng+(External?width*L_:0));
-  for(int c=first;c<end;++c)for(int p=0;p<8;++p)out[p][c]=data[8*c+p];
+  const auto store=[&](int first,int rows){
+    const int end=first+2*levels*rows;
+    for(int c=first;c<end;++c)for(int p=0;p<8;++p)out[p][c]=data[8*c+p];
+    // A reused record may previously have held a short edge.
+    if(levels<L_)for(int p=0;p<8;++p)std::fill_n(out[p]+end,2*(L_-levels)*rows,0.);
+  };
+  if(Gate)store(0,G_);
+  if(External)store(2*ng,width);
 }
 public:

@@ -1,5 +1,5 @@
-// Four independent image pairs per arithmetic operation. Plain doubles
-// allow auto-vectorization without an ISA requirement or aligned loads.
+// Four independent image pairs per arithmetic operation. The portable
+// path also uses plain doubles. AVX loads do not require aligned storage.
 // The scalar CoupledChannels contraction defines the lambda ordering,
 // exchange phases and the triangular channel blocks for both paths.
 namespace cross_tile {
@@ -49,6 +49,29 @@ struct Frame {
     for(int m=1;m<=J;++m) {
       const double a=.5*std::sqrt(double((J+m)*(J-m+1))*(m==1?2.:1.))/J;
       Lane* c=r[k+m],*s=r[k-m];
+#if defined(__AVX__)
+      const auto prev=_mm256_set1_pd(previous);
+      for(int t=0;t<n;++t) {
+        const auto cx=m>1?_mm256_mul_pd(prev,_mm256_loadu_pd(r[k+m-2][t].v)):_mm256_setzero_pd();
+        const auto sx=m>2?_mm256_mul_pd(prev,_mm256_loadu_pd(r[k-m+2][t].v)):_mm256_setzero_pd();
+        _mm256_storeu_pd(c[t].v,cx);
+        _mm256_storeu_pd(s[t].v,sx);
+      }
+      for(int t=0;t<terms.count;++t) {
+        const auto& q=terms.terms[t];
+        const auto wc=_mm256_mul_pd(_mm256_set1_pd(q.weight),_mm256_loadu_pd(ey[q.axis].v));
+        const auto ws=m==1?_mm256_mul_pd(_mm256_set1_pd(-q.weight),_mm256_loadu_pd(ex[q.axis].v)):wc;
+        const auto cx=_mm256_mul_pd(wc,_mm256_loadu_pd(r[k+m-1][q.to].v));
+        const auto sx=_mm256_mul_pd(ws,_mm256_loadu_pd(r[k-m+1][q.to].v));
+        _mm256_storeu_pd(c[q.from].v,_mm256_add_pd(_mm256_loadu_pd(c[q.from].v),cx));
+        _mm256_storeu_pd(s[q.from].v,_mm256_add_pd(_mm256_loadu_pd(s[q.from].v),sx));
+      }
+      const auto inv=_mm256_set1_pd(1./a);
+      for(int t=0;t<n;++t) {
+        _mm256_storeu_pd(c[t].v,_mm256_mul_pd(inv,_mm256_loadu_pd(c[t].v)));
+        _mm256_storeu_pd(s[t].v,_mm256_mul_pd(inv,_mm256_loadu_pd(s[t].v)));
+      }
+#else
       for(int t=0;t<n;++t) {
         c[t]=m>1 ? previous*r[k+m-2][t] : Lane{};
         s[t]=m>2 ? previous*r[k-m+2][t] : Lane{};
@@ -59,9 +82,32 @@ struct Frame {
         s[q.from]+=(m==1?-q.weight*ex[q.axis]:q.weight*ey[q.axis])*r[k-m+1][q.to];
       }
       for(int t=0;t<n;++t){c[t]=(1./a)*c[t];s[t]=(1./a)*s[t];}
+#endif
       previous=a;
     }
   }
+#if defined(__AVX__)
+  // Columns of the same rotation are shared by the two endpoints.
+  // Preserve the scalar reduction order along the harmonic dimension.
+  template<int J,bool Transpose>
+#if defined(__INTEL_COMPILER)
+  __attribute__((noinline))
+#endif
+  void apply(const Lane* a,const Lane* b,Lane* dst_a,Lane* dst_b) const {
+    constexpr int n=2*J+1;
+    for(int row=0;row<n;++row) {
+      __m256d u=_mm256_setzero_pd(),v=_mm256_setzero_pd();
+      for(int col=0;col<n;++col) {
+        const auto& entry=Transpose ? r[J*J+col][row] : r[J*J+row][col];
+        const __m256d w=_mm256_loadu_pd(entry.v);
+        u=_mm256_add_pd(u,_mm256_mul_pd(w,_mm256_loadu_pd(a[col].v)));
+        v=_mm256_add_pd(v,_mm256_mul_pd(w,_mm256_loadu_pd(b[col].v)));
+      }
+      _mm256_storeu_pd(dst_a[row].v,u);
+      _mm256_storeu_pd(dst_b[row].v,v);
+    }
+  }
+#endif
   template<int J>
   void rotate(const Image* edge,int off,Lane* u,Lane* v) const {
     constexpr int n=2*J+1;
@@ -70,20 +116,29 @@ struct Frame {
       a[t].v[p]=edge[p].center[off+t];
       b[t].v[p]=edge[p].source[off+t];
     }
+#if defined(__AVX__)
+    apply<J,false>(a,b,u+J*J,v+J*J);
+#else
     for(int m=J*J;m<(J+1)*(J+1);++m) {
       Lane x{},y{};
       for(int t=0;t<n;++t){x+=r[m][t]*a[t];y+=r[m][t]*b[t];}
       u[m]=x;v[m]=y;
     }
+#endif
   }
   template<int J>
   void back(const Image* edge,int count,int off,const Lane* u,const Lane* v,
             const Lane* du,const Lane* dv,Lane* torque) const {
     constexpr int k=J*(J+1),n=2*J+1;
+#if defined(__AVX__)
+    Lane a[n],b[n];
+    apply<J,true>(du+J*J,dv+J*J,a,b);
+#else
     Lane a[n]{},b[n]{};
     for(int m=k-J;m<=k+J;++m)for(int t=0;t<n;++t) {
       a[t]+=du[m]*r[m][t];b[t]+=dv[m]*r[m][t];
     }
+#endif
     // Multiple lanes may refer to the same atom, also dc==ds for a
     // periodic self image. Scatter in lane order after the local sum.
     for(int p=0;p<count;++p)for(int t=0;t<n;++t) {
