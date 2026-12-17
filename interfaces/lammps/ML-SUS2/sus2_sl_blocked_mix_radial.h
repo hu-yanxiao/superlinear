@@ -122,6 +122,7 @@ class BlockedMixRadial {
   const RadialTableStats& stats() const {return stats_;}
   bool can_fast_direct_merged() const { return mode_==RadialTableMode::Direct && fast_cheb_sss_; }
   bool can_fast_direct_both() const { return can_fast_direct_merged() && separate_.empty(); }
+  bool expensive_shared_warp() const { return asymmetric_ && can_fast_direct_both(); }
   bool is_table_mode() const { return mode_!=RadialTableMode::Direct; }
   bool single_cutoff() const { return model_.angular_max_dist == model_.max_dist; }
 

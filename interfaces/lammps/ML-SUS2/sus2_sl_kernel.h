@@ -225,6 +225,10 @@ class Kernel {
   std::vector<double> step_aoa8_outer_v_, step_aoa8_outer_d_;
   std::vector<unsigned char> step_aoa8_gate_rdy_, step_aoa8_outer_rdy_;
   std::size_t step_mix_aoa8_blks_ = 0;
+  // Direct Effect mix. Persistent outer prefix followed by a recyclable
+  // eight-center window. Both are reset before the next force call.
+  std::size_t step_mix_window_ = 0, step_mix_prefix_ = 0;
+  void mix_outer_windowed(int stride);
   std::vector<double> step_mix_gate_v_, step_mix_gate_d_;
   std::vector<double> step_mix_outer_v_, step_mix_outer_d_;
   std::vector<unsigned char> step_mix_gate_blk_rdy_, step_mix_outer_blk_rdy_;
@@ -268,7 +272,8 @@ class Kernel {
   void graph_batch8_rev_range(int bi_beg, int bi_end, double* adj_base, const double* val_base, int M, int count, bool gate) const;
   void graph_batch8_outer_fwd_rev(int M, int count);
   __attribute__((noinline))
-  void graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count);
+  void graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count,
+                                        double* workspace=nullptr);
   void graph_batch8_gate_fwd_proj(int M, int count);
   __attribute__((noinline))
   void graph_batch8_gate_fwd_proj_range(int bi_beg, int bi_end, int M, int count);

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 using namespace LAMMPS_NS::SUS2SL;
 
@@ -115,9 +116,19 @@ void check(const Model& m,const char* capacity,bool table,bool blocks) {
   Kernel candidate(m);
   configure(candidate);
   double peak=0.;
-  for(int i=0;i<5;++i) {
-    const int n=i==2?7:32;
-    auto f=frame(m,n,i%2?2:n+3,i==4,spacing);
+  // Force switches between a partial cache, an eight-center window and
+  // a full cache. Include empty centers and a final incomplete batch.
+  const bool window=!table && std::string(capacity)=="1" &&
+      m.text("outer_radial_mode")=="effect-mix-basis" &&
+      !m.integer("directional_gate_l_max");
+  for(int i=0;i<(window?8:5);++i) {
+    const int n=i==2?7:(i==5?73:(i==6?31:32));
+    auto f=frame(m,n,i==5?49:(i==6?11:(i%2?2:n+3)),i==4,spacing);
+    if(i==5) {
+      f.edges.erase(std::remove_if(f.edges.begin(),f.edges.end(),
+          [](const Edge& e){return e.i%13==4 || (e.i%5==3 && e.j%4);}),f.edges.end());
+    }
+    if(i==7)f.edges.clear();
     route(false,capacity);
     auto a=evaluate(reference,f);
     route(true,capacity);

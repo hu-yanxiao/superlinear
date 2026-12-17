@@ -106,7 +106,14 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       for(int p=0;p<8;++p)pair[p]=types[ti[p]]*types[tj[p]];
       const auto* wb=outer_by_o_.data()+a*O_;
       const auto* wa=amp_by_o_.data()+a*lanes*O_;
-      const auto species_stride=source_species_?std::size_t(K_)*L_*B*lanes*O_:0;
+      const auto species_stride=std::size_t(K_)*L_*B*lanes*O_;
+      // A shared amplitude or a homogeneous group needs one broadcast,
+      // not a per-edge lookup of the same coefficient.
+      bool homogeneous=true;
+      if(source_species_) {
+        for(int p=1;p<8;++p)homogeneous&=tj[p]==tj[0];
+        if(homogeneous)wa+=species_stride*tj[0];
+      }
       for(int n=0;n<B;++n) {
         alignas(64) double value[8],slope[8];
         for(int p=0;p<8;++p){value[p]=pair[p]*rv[n][p];slope[p]=pair[p]*rd[n][p];}
@@ -115,13 +122,25 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
           #pragma omp simd
           for(int p=0;p<8;++p){v[8*c+p]+=coeff*value[p];d[8*c+p]+=coeff*slope[p];}
         }
-        for(int i=0;i<O_*lanes;++i){
-          const int pos=8*(O_*(1+(shared_n_?0:n))+i);
-          const auto* a0=wa+n*O_*lanes+i;
-          #pragma omp simd
-          for(int p=0;p<8;++p) {
-            const double coeff=a0[species_stride*tj[p]];
-            v[pos+p]+=coeff*value[p];d[pos+p]+=coeff*slope[p];
+        const int off=8*O_*(1+(shared_n_?0:n));
+        const auto* a0=wa+n*O_*lanes;
+        if(homogeneous) {
+          for(int i=0;i<O_*lanes;++i) {
+            const double coeff=a0[i];
+            #pragma omp simd
+            for(int p=0;p<8;++p) {
+              v[off+8*i+p]+=coeff*value[p];
+              d[off+8*i+p]+=coeff*slope[p];
+            }
+          }
+        }else {
+          for(int i=0;i<O_*lanes;++i) {
+            #pragma omp simd
+            for(int p=0;p<8;++p) {
+              const double coeff=a0[i+species_stride*tj[p]];
+              v[off+8*i+p]+=coeff*value[p];
+              d[off+8*i+p]+=coeff*slope[p];
+            }
           }
         }
       }
@@ -129,7 +148,10 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
   }
   const auto store=[&](int first,int rows){
     const int end=first+2*levels*rows;
-    for(int c=first;c<end;++c)for(int p=0;p<8;++p)out[p][c]=data[8*c+p];
+    double* dest[8];
+    for(int p=0;p<8;++p)dest[p]=out[p]+first;
+    fast_ops::transpose_Nx8_to_8xN(
+        reinterpret_cast<const double (*)[8]>(data+8*first),8,end-first,dest);
     // A reused record may previously have held a short edge.
     if(levels<L_)for(int p=0;p<8;++p)std::fill_n(out[p]+end,2*(L_-levels)*rows,0.);
   };

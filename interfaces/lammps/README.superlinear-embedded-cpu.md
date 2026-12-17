@@ -201,6 +201,19 @@ inner record can be retained while outer buffers are recycled over tiles
 of whole centers. Unsorted lists and budgets too small for one center use
 the ordinary prefix cache and recompute the rest.
 
+For direct Effect mix with the packed graph, a single thread, at least 16
+owned centers and eligible grouped radial blocks, the kernel switches to an
+eight-center outer window if more than one third of the blocks would miss
+the step cache. The window must cover a complete batch. Each batch finishes
+its local energy and adjoints before its outer records are reused. Gate
+records still use the global edge order across MPI exchanges. Identical
+asymmetric inner and outer warps can retain a prefix for joint evaluation.
+Table mode retains its original block layout and interpolation order.
+
+Adaptive mix broadcasts shared amplitude coefficients across the radial
+batch. Element-specific amplitudes use a broadcast for a common source
+species and independent lookups for heterogeneous batches.
+
 The following controls are for paired diagnostics. Leave them unset for
 automatic selection. A value of 0 disables the indicated optimization.
 A value of 1 cannot override a model or memory constraint.
@@ -211,7 +224,7 @@ A value of 1 cannot override a model or memory constraint.
 | `SUS2_SL_PAIR_CROSS` | Local reverse-image reuse in 1.24.0 |
 | `SUS2_SL_CROSS_SIMD` | Four-image directional transform and its adjoint |
 | `SUS2_SL_MIX_LANES` | Eight-edge direct curve batches with at most 256 KiB of working rows |
-| `SUS2_SL_MIX_TILES` | Complete-center outer tiles for directional and Adaptive mix |
+| `SUS2_SL_MIX_TILES` | Complete-center outer tiles for eligible Effect, directional and Adaptive mix |
 | `SUS2_SL_MIX_WARP_CACHE` | Retain eligible tiled coordinates and derivatives |
 | `SUS2_SL_MIX_REDUCE` | Group angular pullbacks by degree |
 | `SUS2_SL_MIX_BANKS` | Full-shell table index and fused evaluation of analytical misses |

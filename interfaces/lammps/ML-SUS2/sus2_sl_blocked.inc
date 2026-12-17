@@ -470,6 +470,11 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
  const auto ensure_records=[](auto& v,std::size_t used,std::size_t limit,
                               std::size_t stride,std::size_t pad) {
   const auto need=used*stride+pad;
+  // A change of layout can move part of the budget between banks.
+  if(v.capacity()>limit*stride+pad){
+   using Buffer=typename std::remove_reference<decltype(v)>::type;
+   Buffer().swap(v);
+  }
   if(need>v.capacity()){
    const auto cap=std::min(limit,used+used/8+1);
    using Buffer=typename std::remove_reference<decltype(v)>::type;
@@ -536,17 +541,52 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
  }
 
  // AoSoA-8 step radial cache for MixRadial (split v and d arrays, both direct & table modes)
+ step_mix_window_=step_mix_prefix_=0;
  if(fast_mix && step_radial_cache_enabled_ && total_edge_blks_ > 0){
   const std::size_t gw = static_cast<std::size_t>(blocked_mix_->total_rows(true)) * 8;
   const std::size_t ow = static_cast<std::size_t>(blocked_mix_->total_rows(false)) * 8;
   const std::size_t bpb = 2 * (gw + ow) * sizeof(double) + 2;
   const auto blocks=step_radial_budget_/bpb;
   const auto cblks=std::min(total_edge_blks_,blocks);
+  // The inner pass spans the MPI exchanges, but the outer readout
+  // is local to each center. If a full cache would miss over 1/3 of the
+  // blocks, recycle outer records in batches of eight complete centers.
+  // Leave table lookup and thread-private accumulation on the usual path.
+  std::size_t gc=cblks, oc=cblks, gc_limit=blocks, oc_limit=blocks;
+  if(mix_tiles_allowed_ && blocked_mix_->can_fast_direct_merged() &&
+     can_fused_outer_graph_ && n_threads_==1 && n>=16 &&
+     total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2){
+   std::size_t max_blocks=0;
+   for(int i=0;i<n;i+=8){
+    std::size_t need=0;
+    for(int j=i;j<std::min(i+8,n);++j)
+     need+=(std::size_t(atom_edge_end_[j]-atom_edge_start_[j])+7)/8;
+    max_blocks=std::max(max_blocks,need);
+   }
+   const auto outer_bytes=2*ow*sizeof(double)+1;
+   const auto inner_bytes=2*gw*sizeof(double)+1;
+   if(max_blocks && max_blocks<=step_radial_budget_/outer_bytes &&
+      step_radial_budget_-max_blocks*outer_bytes>=inner_bytes){
+    // Budget both reservations together. Block offsets in the LAMMPS
+    // neighbor list need not follow the ordering of the center indices.
+    const auto max_gate=(step_radial_budget_-max_blocks*outer_bytes)/inner_bytes;
+    gc=std::min(total_edge_blks_,max_gate);
+    gc_limit=std::min(max_gate,((gc+255)/256)*256);
+    oc_limit=(step_radial_budget_-gc_limit*inner_bytes)/outer_bytes;
+    step_mix_window_=max_blocks;
+    // An expensive shared warp (tanh + logcosh) is worth keeping in
+    // the prefix. A symmetric warp favors the smaller working set.
+    if(blocked_mix_->expensive_shared_warp() && gc==total_edge_blks_)
+     step_mix_prefix_=std::min(gc,oc_limit-max_blocks);
+    oc=step_mix_prefix_+max_blocks;
+   }
+  }
   try{
-   step_buffers(step_mix_gate_v_,step_mix_gate_d_,step_mix_gate_blk_rdy_,cblks,blocks,gw);
-   step_buffers(step_mix_outer_v_,step_mix_outer_d_,step_mix_outer_blk_rdy_,cblks,blocks,ow);
-   step_mix_aoa8_blks_ = cblks;
+   step_buffers(step_mix_gate_v_,step_mix_gate_d_,step_mix_gate_blk_rdy_,gc,gc_limit,gw);
+   step_buffers(step_mix_outer_v_,step_mix_outer_d_,step_mix_outer_blk_rdy_,oc,oc_limit,ow);
+   step_mix_aoa8_blks_ = gc;
   }catch(const std::bad_alloc&){
+   step_mix_window_=step_mix_prefix_=0;
    step_mix_aoa8_blks_ = 0;
    step_mix_gate_blk_rdy_.clear();
    step_mix_outer_blk_rdy_.clear();
@@ -714,6 +754,10 @@ void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_fun
  const auto&species=species_;bool sp=species_readout_;
  if(!used_fused_outer && outer_rank_ && !mix_) for(int i=0;i<owned_;++i)contract(outer_moments_.data()+i*M,false);
  stage(0);
+ if(step_mix_window_){
+  mix_outer_windowed(primitive_width(m,outer_rank_));
+  return;
+ }
  if(mix_){if(m.lmax<=4 && edges_atom_grouped_){mix_edges_fast<false,false>();}else mix_edges<false,false>();}
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,false>(e,v,d,s);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
  if(adaptive_)for(const auto&e:edges_){adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,v,d,s,false,nullptr,nullptr,PW?projected.data()+e.j*PW:nullptr,nullptr,
@@ -1083,7 +1127,8 @@ void Kernel::graph_batch8_rev(double* adj_base, const double* val_base, int M, i
 
 // Fused outer forward graph + site readout energy + reverse graph in L1/L2 cache.
 // Only the input primitives and their adjoints go through per-atom storage.
-void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count) {
+void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count,
+                                              double* workspace) {
   const int m_min = outer_graph_min_m_;
   const int m_max = outer_graph_max_m_;
   const int m_span = m_max - m_min + 1;
@@ -1102,12 +1147,15 @@ void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int
   double* __restrict oa_base = outer_adj_.data();
   double* __restrict odot = outer_site_dot_.data();
 
-  std::vector<double> vbuf_vec(m_span > 2048 ? static_cast<std::size_t>(m_span) * 8 + 8 : 0);
-  std::vector<double> abuf_vec(m_span > 2048 ? static_cast<std::size_t>(m_span) * 8 + 8 : 0);
+  std::vector<double> heap;
+  if(m_span>2048 && !workspace){
+    heap.resize(std::size_t(m_span)*16+8);
+    workspace=aligned64_base(heap);
+  }
   alignas(64) double vbuf_stk[2048][8];
   alignas(64) double abuf_stk[2048][8];
-  double (*vbuf)[8] = (m_span > 2048) ? reinterpret_cast<double (*)[8]>(aligned64_base(vbuf_vec)) : vbuf_stk;
-  double (*abuf)[8] = (m_span > 2048) ? reinterpret_cast<double (*)[8]>(aligned64_base(abuf_vec)) : abuf_stk;
+  auto* vbuf=(m_span>2048) ? reinterpret_cast<double (*)[8]>(workspace) : vbuf_stk;
+  auto* abuf=(m_span>2048) ? vbuf+m_span : abuf_stk;
 
   for (int bi = bi_beg; bi < bi_end; ++bi) {
     const int i = bi * 8;
@@ -2706,11 +2754,14 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
   const int stride = Gate ? 1 : K;
   const double rc = m.max_dist;
   const bool merged_direct = blocked_mix_->can_fast_direct_merged();
-  const bool can_dual_direct = (Gate && !Reverse && blocked_mix_->can_fast_direct_both() && step_mix_aoa8_blks_ > 0);
+  const std::size_t fused_limit=step_mix_window_ ? step_mix_prefix_ : step_mix_aoa8_blks_;
+  const bool can_dual_direct = Gate && !Reverse && fused_limit && blocked_mix_->can_fast_direct_both();
   const int tot_w = blocked_mix_->total_rows(Gate);
   const int w0 = blocked_mix_->rows(Gate, 0);
   const int w1 = (L > 1) ? blocked_mix_->rows(Gate, 1) : 0;
-  const std::size_t cblks = step_mix_aoa8_blks_;
+  const bool windowed = !Gate && step_mix_window_;
+  const std::size_t cblks = windowed ? step_mix_prefix_+step_mix_window_ : step_mix_aoa8_blks_;
+  std::size_t tile_base=0;
   double* __restrict cache_base_v = (cblks > 0) ? aligned64_base(Gate ? step_mix_gate_v_ : step_mix_outer_v_) : nullptr;
   double* __restrict cache_base_d = (cblks > 0) ? aligned64_base(Gate ? step_mix_gate_d_ : step_mix_outer_d_) : nullptr;
   unsigned char* __restrict cache_rdy = (cblks > 0) ? (Gate ? step_mix_gate_blk_rdy_.data() : step_mix_outer_blk_rdy_.data()) : nullptr;
@@ -2754,7 +2805,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
       if (!Reverse) std::memset(row, 0, static_cast<std::size_t>(rank * H) * sizeof(double));
       continue;
     }
-    const int blk_base = atom_blk_start_[i];
+    const std::size_t blk_base = atom_blk_start_[i];
     const int ti = types_[i];
     const double* __restrict ci_row = effect_outer_type_.data() + std::size_t(ti) * F;
     double fix = 0.0, fiy = 0.0, fiz = 0.0;
@@ -2770,7 +2821,9 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
     int b_off = 0;
     for (int e0 = e_beg; e0 < e_end; e0 += 8, ++b_off) {
       const int cnt = std::min(8, e_end - e0);
-      const std::size_t blk = static_cast<std::size_t>(blk_base + b_off);
+      const std::size_t global_blk=blk_base+b_off;
+      const std::size_t blk=windowed && global_blk>=step_mix_prefix_
+            ? step_mix_prefix_+tile_base++ : global_blk;
       alignas(64) double r[8], inv_r[8], ux[8], uy[8], uz[8], mask[8];
       int ti_arr[8], tj_arr[8], j_idx[8];
       bool any_within = false;
@@ -2797,6 +2850,8 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
       fast_ops::blocked_sh_lane8(m.lmax, ux, uy, uz, y8);
 
       const bool blk_admitted = (blk < cblks);
+      if(windowed && !blk_admitted)
+        throw std::logic_error("SUS2 outer window did not cover an admitted batch");
       const bool blk_cached = (blk_admitted && cache_rdy[blk]);
       const double* __restrict mv_ptr = nullptr;
       const double* __restrict md_ptr = nullptr;
@@ -2809,7 +2864,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
         double* __restrict dst_d = blk_admitted ? (cache_base_d + blk * static_cast<std::size_t>(tot_w) * 8) : md8_stk;
         const bool need_d = Reverse || blk_admitted;
 
-        if (can_dual_direct && blk_admitted && !outer_cache_rdy[blk]) {
+        if (can_dual_direct && blk<fused_limit && !outer_cache_rdy[blk]) {
           double* __restrict odst_v = outer_cache_base_v + blk * static_cast<std::size_t>(outer_tot_w) * 8;
           double* __restrict odst_d = outer_cache_base_d + blk * static_cast<std::size_t>(outer_tot_w) * 8;
           blocked_mix_->evaluate_direct_both_lane8(r, ti_arr, tj_arr, cnt, dst_v, dst_d, odst_v, odst_d);
@@ -3279,4 +3334,39 @@ void Kernel::mix_edges_fast() {
     }
   }
   if (total_hits) blocked_mix_->add_shared_hits(total_hits);
+}
+
+// The readout and product graph are center-local. Source gate adjoints
+// still accumulate in global edge order before reverse communication.
+void Kernel::mix_outer_windowed(int stride) {
+ // Each window covers its entire group. No table fallback or
+ // uncached radial evaluation needs temporary rows on this route.
+ if(outer_site_dot_.size()<std::size_t(owned_))outer_site_dot_.resize(owned_);
+ const int span=outer_graph_max_m_-outer_graph_min_m_+1;
+ std::vector<double> heap(span>2048 ? std::size_t(span)*16+8 : 0);
+ double* work=heap.empty() ? nullptr : aligned64_base(heap);
+ using Clock=std::chrono::steady_clock;
+ Clock::time_point stamp;
+ const auto stage=[&](int ix){
+  if(profile_enabled_){
+   const auto now=Clock::now();
+   outer_profile_[ix]+=std::chrono::duration<double>(now-stamp).count();
+   stamp=now;
+  }
+ };
+ if(profile_enabled_)stamp=Clock::now();
+ for(int i=0;i<owned_;i+=8){
+  const int stop=std::min(i+8,owned_);
+  std::fill_n(step_mix_outer_blk_rdy_.begin()+step_mix_prefix_,step_mix_window_,0);
+  mix_edges_range<false,false>(i,stop,outer_moments_.data(),nullptr,nullptr,
+                               nullptr,nullptr,nullptr,nullptr);
+  stage(1);
+  graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work);
+  stage(2);
+  double vir[6]={};
+  mix_edges_range<false,true>(i,stop,outer_adj_.data(),nullptr,nullptr,partial_.force.data(),
+                              gate_adj_.data(),vir,nullptr);
+  for(int q=0;q<6;++q)partial_.virial[q]+=vir[q];
+  stage(4);
+ }
 }
