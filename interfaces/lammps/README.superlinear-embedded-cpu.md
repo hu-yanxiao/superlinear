@@ -43,9 +43,8 @@ separate tree rather than mixing the two implementations. Reinstallation
 updates the installed embedded files, so keep local edits in the source
 repository. No canonical server binary is automatically replaced.
 
-Although the embedded inference engine has no BLAS dependency, the preserved
-Intel LAMMPS make target links MKL/TBB for its general LAMMPS configuration.
-The make target therefore still needs those libraries.
+The standalone CPU engine has a scalar fallback. The Intel LAMMPS make
+target links MKL/TBB and enables the available dense projection kernels.
 
 ### Maintained cluster installation
 
@@ -136,39 +135,105 @@ are proven to be opposite. The one-sided projections keep the appropriate
 sender for each direction. For directional limits `J,H,lambda` the angular
 exchange width uses `max(J,H)` for the highest stored order.
 
-## Exact CPU caches
+## CPU selection and memory
 
-The CPU engine caches edge radial values and derivatives within one force
-evaluation for gated models and direct radial evaluation. Static frozen tables
-already hold contracted radial values, so their extra edge cache is disabled
-by default. The cache is invalidated at every `begin()`, including `run 0`,
-neighbor rebuilds and atom migration. Its default storage budget is 128 MiB
-per MPI rank; uncached edges use the ordinary evaluation path. Set
-`SUS2_SL_STEP_RADIAL_CACHE_MB=0` or `SUS2_SL_STEP_RADIAL_CACHE=0` to disable it.
-`SUS2_SL_STEP_RADIAL_CACHE=1` explicitly enables it even for Static tables.
+Keep the existing `pair_style sus2/embedded` input. The model file selects
+basis, gate and cutoff conventions. Neither the input `radial_mode` nor
+the exported potential is changed at run time. CPU kernels use double
+precision. Different grouping of sums can change the last bits. In table
+mode the comparison to a direct evaluation additionally includes the error
+of the specified Hermite interpolation.
 
-For Adaptive full, linear, scalar projections, the source owner computes
-`U s` once, forwards the projected values, and applies `U^T` after reverse
-adjoint communication. Effective source radial coefficients reuse that same
-buffer. These paths are enabled by default where applicable. Shared-n, tanh,
-tensor and incompatible mixing modes retain the existing communication path.
-`SUS2_SL_ADAPTIVE_PROJECTED_COMM=0` and
-`SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE=0` independently disable the two Adaptive
-optimizations for comparison. The model, cutoff and precision are unchanged;
-MPI adjoint regrouping can change the last floating-point bits.
+- For complete legacy/Effect and Static layouts the blocked path evaluates
+  eight neighbors at a time. It supports equal and split shell cutoffs,
+  K/LK, pair and L sharing, and both symmetric and asymmetric Chebyshev
+  coordinates with the legacy envelope. It uses the radial input k for
+  asymmetry even if the scale is shared. ZBL runs on this layout only if
+  the neighbor list needs no extension beyond the ML cutoff.
+- Blocked dispatch requires a supported graph, angular order at most four,
+  at most 64 input radial functions and at most 64 basis terms. These are
+  implementation limits of this layout. Valid larger models retain the
+  general engine. For small split-shell frozen models (L ≤ 2, at most eight
+  functions and 128 moments), fewer than three active neighbors per padded
+  block selects scalar table lookup for this evaluation. The choice is
+  re-evaluated when the neighbor list changes.
+- Effect mix-basis evaluates shared warp coordinates once where possible.
+  Tiled interpolation supports broad output rows and partial hits. A full
+  table, a budget miss, a point outside the radial domain and a point
+  outside the angular cutoff keep their respective interpolation, direct
+  evaluation and zero-shell behavior. The order of first use matters for
+  memory-limited tables.
+- In 1.24.0 the CPU path with BLAS can process four independent image pairs
+  per block. The two directed terms, their chemical ordering and their
+  self subtractions remain distinct. Only proven opposite images can share
+  their symmetric projection. Torques and directed radial slopes propagate
+  through the reverse pass. Unpaired or uncached images have a scalar
+  implementation. The opposite image may be owned by a different MPI rank.
+- For scalar Adaptive models the engine can forward the projected gate
+  instead of raw source components. It applies the tanh adjoint where used
+  and projects the summed adjoints back at the source. For Adaptive mix,
+  it defaults to this exchange only if the payload does not grow. Tensor
+  models retain raw communication. A rank can compute its local projection
+  once per active source. A standard full linear projection may also cache
+  the effective radial coefficients. Matching warp coefficients permit
+  direct reuse of the inner basis by ordinary Adaptive.
+- Split shells change the radial envelope, not which directional moments
+  can be read from the source. All angular orders up to the configured
+  directional limit remain available on a long scalar edge.
 
-Effect additionally packs immutable element factors and caches the current
-source modulation after ghost gates arrive. Its forward moment passes consume
-`radial * harmonic` directly, retaining the basic-term order and multiplication
-parentheses. The reverse accumulation and MPI payload are unchanged. These
-paths apply only to gated, non-Adaptive, non-pure-matrix models. For independent
-comparisons set `SUS2_SL_EFFECT_SOURCE_CACHE=0` or
-`SUS2_SL_EFFECT_FORWARD_STREAM=0`; both default to enabled for eligible models.
+### Bounded storage and diagnostic options
 
-`tests/embedded_cache_check.py` compares the default, disabled and zero-budget
-routes with an independently built reference engine using the bundled native/PT
-fixtures. Actual MPI and application throughput must also be qualified before
-publication. Performance depends on model shape and the owned/ghost ratio.
+Step records are invalidated on every force evaluation, including `run 0`,
+migration and neighbor rebuilds. `SUS2_SL_STEP_RADIAL_CACHE_MB` controls the
+logical edge-record budget per MPI rank (default 128 MiB). The automatic
+blocked Static table route caps its use at 32 MiB. An explicit
+`SUS2_SL_STEP_RADIAL_CACHE=1` requests the configured budget. Set the switch
+to 0 or the budget to 0 to turn off this cache. The persistent radial
+tables, allocator slack, projection scratch, neighbor lists and MPI buffers
+are separate from this budget. For mix models with many edges, a compact
+inner record can be retained while outer buffers are recycled over tiles
+of whole centers. Unsorted lists and budgets too small for one center use
+the ordinary prefix cache and recompute the rest.
+
+The following controls are for paired diagnostics. Leave them unset for
+automatic selection. A value of 0 disables the indicated optimization.
+A value of 1 cannot override a model or memory constraint.
+
+| Variable | CPU work controlled |
+| --- | --- |
+| `SUS2_SL_CPU_FAST` | Blocked processing and related optimized loops |
+| `SUS2_SL_PAIR_CROSS` | Local reverse-image reuse in 1.24.0 |
+| `SUS2_SL_CROSS_SIMD` | Four-image directional transform and its adjoint |
+| `SUS2_SL_MIX_LANES` | Eight-edge direct curve batches with at most 256 KiB of working rows |
+| `SUS2_SL_MIX_TILES` | Complete-center outer tiles for directional and Adaptive mix |
+| `SUS2_SL_MIX_WARP_CACHE` | Retain eligible tiled coordinates and derivatives |
+| `SUS2_SL_MIX_REDUCE` | Group angular pullbacks by degree |
+| `SUS2_SL_MIX_BANKS` | Full-shell table index and fused evaluation of analytical misses |
+| `SUS2_SL_ADAPTIVE_PROJECTED_COMM` | Forward projected Adaptive signals, subject to layout compatibility |
+| `SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE` | Full linear Adaptive coefficient cache |
+| `SUS2_SL_EFFECT_SOURCE_CACHE` | Per-source Effect modulation |
+| `SUS2_SL_EFFECT_FORWARD_STREAM` | Streaming Effect moments |
+
+Use the same environment on all ranks. `tests/embedded_cache_check.py`
+covers optional routes and `tests/embedded_fast_check.py` compares a real
+LAMMPS execution to an independent native program. For an additional
+standalone regression with no MPI or BLAS requirement, run from the
+repository root using a C++17 compiler:
+
+```bash
+iface=interfaces/lammps
+c++ -O2 -std=c++17 -I"$iface/ML-SUS2" \
+  "$iface/tests/embedded_cpu_routes_check.cpp" \
+  "$iface"/ML-SUS2/sus2_sl_*.cpp -o /tmp/sus2-cpu-routes
+/tmp/sus2-cpu-routes "$iface"/tests/fixtures/two_cutoff/fixtures_v2/*.mtp \
+  "$iface"/tests/fixtures/effect-mix/*.sus2
+```
+
+Append paths to native directional and Adaptive models to extend coverage.
+The check varies neighbor density, image order, local/ghost endpoints,
+cache capacity and interpolation. It also compares the lane warp and
+slope against the scalar formula near zero, the branch boundary and large
+arguments. Run the separate MPI checks before changing a production binary.
 
 ## Static carbon example
 

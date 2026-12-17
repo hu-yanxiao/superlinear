@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include "sus2_sl_lane_warp.h"
 #include <cstdint>
 #if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -572,6 +573,57 @@ inline void backprop_real_sh_L4_lane8(
   }
 }
 
+// The blocked kernel admits lmax=0..4. For the lower orders use the
+// Cartesian polynomials directly, with the same normalization as L3/L4.
+inline void blocked_sh_lane8(int lmax, const double* ux, const double* uy,
+                             const double* uz, double (* __restrict y)[8]) {
+  if (lmax == 3) return eval_real_sh_L3_lane8(ux,uy,uz,y);
+  if (lmax == 4) return eval_real_sh_L4_lane8(ux,uy,uz,y);
+  const double pi = std::acos(-1.0);
+  const double c0 = std::sqrt(1.0/(4*pi)), c1 = std::sqrt(3.0/(4*pi));
+  const double c20 = 0.5*std::sqrt(5.0/(4*pi)), c21 = std::sqrt(15.0/(4*pi));
+  #pragma omp simd
+  for (int p=0; p<8; ++p) {
+    const double x=ux[p], b=uy[p], z=uz[p];
+    y[0][p]=c0;
+    if (lmax >= 1) {
+      y[1][p]=c1*b; y[2][p]=c1*z; y[3][p]=c1*x;
+    }
+    if (lmax == 2) {
+      y[4][p]=c21*x*b; y[5][p]=c21*z*b;
+      y[6][p]=c20*(3*z*z-1);
+      y[7][p]=c21*z*x; y[8][p]=0.5*c21*(x*x-b*b);
+    }
+  }
+}
+
+// Project the accumulated unit-vector gradient once per lane with
+// (I - u u^T)/r. The constant Y00 never requires an adjoint.
+inline void blocked_sh_reverse_lane8(int lmax, const double* ux, const double* uy,
+    const double* uz, const double* inv_r, const double* dr, const double (*y)[8],
+    const double (*a)[8], double* __restrict gx, double* __restrict gy, double* __restrict gz) {
+  if (lmax == 3) return backprop_real_sh_L3_lane8(ux,uy,uz,inv_r,dr,y,a,gx,gy,gz);
+  if (lmax == 4) return backprop_real_sh_L4_lane8(ux,uy,uz,inv_r,dr,y,a,gx,gy,gz);
+  const double pi = std::acos(-1.0);
+  const double c1 = std::sqrt(3.0/(4*pi));
+  const double c20 = 0.5*std::sqrt(5.0/(4*pi)), c21 = std::sqrt(15.0/(4*pi));
+  #pragma omp simd
+  for (int p=0; p<8; ++p) {
+    const double x=ux[p], b=uy[p], z=uz[p], ir=inv_r[p];
+    double dx=0, dy=0, dz=0;
+    if (lmax >= 1) {
+      dx=c1*a[3][p]; dy=c1*a[1][p]; dz=c1*a[2][p];
+    }
+    if (lmax == 2) {
+      dx+=c21*(b*a[4][p]+z*a[7][p]+x*a[8][p]);
+      dy+=c21*(x*a[4][p]+z*a[5][p]-b*a[8][p]);
+      dz+=c21*(b*a[5][p]+x*a[7][p])+6*c20*z*a[6][p];
+    }
+    const double radial=dr[p]-ir*(x*dx+b*dy+z*dz);
+    gx[p]=radial*x+ir*dx; gy[p]=radial*b+ir*dy; gz[p]=radial*z+ir*dz;
+  }
+}
+
 // Register-carried Lane8 RBChebyshev_sss evaluator (legacy cutoff: (r - rc)^2).
 // Specializes R==8 and R==10 with interleaved rolling (vp2, vp1, dp2, dp1) registers
 // (7 vector regs total -> ZERO stack spills on BOTH AVX2 16-YMM and AVX-512 32-ZMM,
@@ -709,25 +761,28 @@ inline void eval_cheb_sss_lane8(
 
 // k is the radial input channel even for pair- or l-shared scaling.
 // The symmetric route retains its existing unrolled eight-lane recurrence.
-template<bool Derivatives>
+template<bool Derivatives, bool Raw = false>
 inline void eval_channel_lane8(bool asymmetric,int channel,int channels,
                                const double* r,const double* slope,const double* shift,
                                double rc,double scale,int R,double (*v)[8],double (*d)[8]) {
-  if(!asymmetric) {
+  if(!asymmetric && !Raw) {
     eval_cheb_sss_lane8<Derivatives>(r,slope,shift,rc,scale,R,v,d);
     return;
   }
-  const double eta=sus2_sl_warp::channel_eta(channel,channels);
-  double x[8],dx[8];
+  const double eta=asymmetric ? sus2_sl_warp::channel_eta(channel,channels) : 0.;
+  alignas(64) double x[8],dx[8];
   for(int p=0;p<8;++p) {
-    const auto w=sus2_sl_warp::evaluate<Derivatives ? 1 : 0>(.5*slope[p]*(r[p]-shift[p]),eta);
-    x[p]=w.x;
+    dx[p]=.5*slope[p];
+    x[p]=dx[p]*(r[p]-shift[p]);
+  }
+  lane_warp::apply<Derivatives>(x,dx,eta);
+  #pragma omp simd
+  for(int p=0;p<8;++p) {
     const double dr=r[p]-rc;
-    v[0][p]=scale*(dr*dr);
+    v[0][p]=Raw ? scale : scale*(dr*dr);
     if(R>1)v[1][p]=x[p]*v[0][p];
     if(Derivatives) {
-      dx[p]=w.first*slope[p]*.5;
-      d[0][p]=scale*(2.*dr);
+      d[0][p]=Raw ? 0. : scale*(2.*dr);
       if(R>1)d[1][p]=dx[p]*v[0][p]+x[p]*d[0][p];
     }
   }
@@ -736,6 +791,33 @@ inline void eval_channel_lane8(bool asymmetric,int channel,int channels,
     for(int p=0;p<8;++p) {
       v[n][p]=2.*x[p]*v[n-1][p]-v[n-2][p];
       if(Derivatives)d[n][p]=2.*(dx[p]*v[n-1][p]+x[p]*d[n-1][p])-d[n-2][p];
+    }
+  }
+}
+
+// For split shells the coordinate warp is common to both envelopes. Apply
+// f_l and df_l after the linear radial projection so K/pair only warp once.
+// Rows are k-major [K,L] or, after the optional contraction, [L,rank].
+inline void split_envelope_lane8(const double* r, double rc, double angular_rc,
+    int L, int K, int rank, bool derivatives, double (* __restrict v)[8],
+    double (* __restrict d)[8]) {
+  alignas(64) double f[2][8], df[2][8];
+  for (int shell=0; shell<2; ++shell) {
+    const double cut=shell ? angular_rc : rc;
+    #pragma omp simd
+    for (int p=0; p<8; ++p) {
+      const double dr=r[p]<cut ? r[p]-cut : 0.;
+      f[shell][p]=dr*dr;
+      df[shell][p]=2.*dr;
+    }
+  }
+  const int n=rank ? L*rank : K*L;
+  for (int mu=0; mu<n; ++mu) {
+    const int shell=rank ? mu>=rank : mu%L!=0;
+    #pragma omp simd
+    for (int p=0; p<8; ++p) {
+      if (derivatives) d[mu][p]=df[shell][p]*v[mu][p]+f[shell][p]*d[mu][p];
+      v[mu][p]*=f[shell][p];
     }
   }
 }

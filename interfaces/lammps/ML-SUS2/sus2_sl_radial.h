@@ -30,11 +30,18 @@ class Radial {
   void eval(double r, double slope, double shift, int k,
             std::vector<double>& vals, std::vector<double>& ders,
             bool derivatives = true, bool positive_l = false);
+  // Borrow until the next evaluation. Values-only calls do not refresh slopes.
+  void eval_view(double r,double slope,double shift,int k,const double*& values,
+                 const double*& slopes,bool derivatives,bool positive_l) {
+    basis_->RB_CalcForCutoff(r,slope,shift,k,positive_l?angular_cutoff_:basis_->max_dist,derivatives);
+    values=basis_->rb_vals.data();
+    slopes=basis_->rb_ders.data();
+  }
   // Frozen hits/fallbacks count scalar contraction requests; generic counts
   // count basis-vector requests. tables/bytes describe resident knot storage.
   RadialTableStats stats() const;
   // Frozen Legacy coefficient contractions. Dynamic Adaptive coefficients must
-  // continue to use eval(). Calling configure invalidates knots, not requests.
+  // use eval() or eval_view(). Calling configure invalidates knots, not requests.
   void freeze(const Model& model);
   // Only ordered pairs of these original model species receive requests.
   // An explicitly empty set creates no frozen requests; freeze(model) uses all.

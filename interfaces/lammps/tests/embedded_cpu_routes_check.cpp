@@ -1,0 +1,162 @@
+// Compare scalar and selected execution on the same directed edge lists.
+// This synthetic kernel check complements actual distributed LAMMPS tests.
+// See README.superlinear-embedded-cpu.md for build and launch instructions.
+#include "sus2_sl_kernel.h"
+#include "sus2_sl_lane_warp.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+using namespace LAMMPS_NS::SUS2SL;
+
+namespace {
+constexpr std::size_t MiB = 1024 * 1024;
+void check_warp() {
+  constexpr double tiny=1.e-13;
+  const double cases[][8]={
+    {0.,tiny,-tiny,.125,-.25,.375,-.375,std::nextafter(.5,0.)},
+    {-.5,.5,-2.,3.,-9.,22.,-1.e5,1.e5},
+    {-.5,std::nextafter(-.5,0.),.5,std::nextafter(.5,1.),tiny,-tiny,-1.e4,1.e4}
+  };
+  for(int K:{1,3,8,13,50})for(int k=0;k<K;++k){
+    const double eta=sus2_sl_warp::channel_eta(k,K);
+    for(const auto& z:cases) {
+      double x[8],y[8],dx[8];
+      for(int p=0;p<8;++p){x[p]=y[p]=z[p];dx[p]=.25*(p-3);}
+      lane_warp::apply<true>(x,dx,eta);
+      lane_warp::apply<false>(y,nullptr,eta);
+      for(int p=0;p<8;++p){
+        const auto ref=sus2_sl_warp::evaluate<1>(z[p],eta);
+        const double diff=std::abs(x[p]-ref.x)+std::abs(y[p]-ref.x)
+                         +std::abs(dx[p]-.25*(p-3)*ref.first);
+        if(!(diff<4.e-14))throw std::runtime_error("Asymmetric warp or slope mismatch");
+      }
+    }
+  }
+}
+
+struct Frame {
+  int n;
+  std::vector<int> types;
+  std::vector<Edge> edges;
+};
+
+// Alternate a sparse and a dense list on one live kernel. The last slot
+// represents a remote atom, with no local reverse edge of the same type.
+Frame frame(const Model& m, int n, int neighbors, bool unsorted, double spacing) {
+  Frame f{n,std::vector<int>(n+1,0),{}};
+  f.types[n]=m.species_count-1;
+  const double hi=m.angular_max_dist, lo=m.min_dist;
+  const double step=(hi-lo)/std::max(1.,std::ceil((hi-lo)/spacing));
+  for(int i=0;i<n;++i) {
+    for(int k=0;k<neighbors;++k) {
+      const int j=(i+1+k)%n;
+      const double x=.82*hi;
+      if(k==0) {
+        f.edges.push_back({i,n,{0.,0.,x}});
+      } else if(k==1) {
+        f.edges.push_back({i,i,{0.,-x,0.}});
+      } else if(k==2){
+        f.edges.push_back({i,i,{0., x,0.}});
+      } else if(k%5==0){
+        const double knot=std::min(.94*hi,std::max(.62*hi,lo+32.*(1+i%9)*step));
+        f.edges.push_back({i,n,{std::nextafter(knot,0.),0.,0.}});
+      } else if(k%7==0){
+        const double r=(hi+m.max_dist)*.5;
+        f.edges.push_back({i,j,{0.,r,0.}});
+      } else {
+        // Exact opposite displacements and repeated neighbors must not be
+        // merged by atom id. Include non-axial edges to exercise torques.
+        const double sign=j>i?1.:-1.;
+        f.edges.push_back({i,j,{sign*.48*hi,sign*.37*hi,sign*.61*hi}});
+      }
+    }
+  }
+  if(unsorted)std::reverse(f.edges.begin(),f.edges.end());
+  return f;
+}
+
+void route(bool fast, const char* capacity) {
+  setenv("SUS2_SL_CPU_FAST",fast?"1":"0",1);
+  setenv("SUS2_SL_STEP_RADIAL_CACHE_MB",capacity,1);
+  if(fast)unsetenv("SUS2_SL_STEP_RADIAL_CACHE");
+  else setenv("SUS2_SL_STEP_RADIAL_CACHE","0",1);
+}
+
+std::vector<double> evaluate(Kernel& k,const Frame& f) {
+  k.begin(f.n,f.n+1,f.types,f.edges);
+  std::vector<double> buffer(k.communication_width());
+  for(std::size_t i=0;i<buffer.size();++i)buffer[i]=.002*double(1+i%19);
+  if(!buffer.empty())k.unpack_forward(f.n,buffer.data());
+  k.outer();
+  if(!buffer.empty())k.pack_reverse(f.n,buffer.data());
+  const auto& r=k.finish();
+  buffer.push_back(r.energy);
+  buffer.insert(buffer.end(),r.site_energy.begin(),r.site_energy.begin()+f.n);
+  for(const auto& a:r.force)buffer.insert(buffer.end(),a.begin(),a.end());
+  buffer.insert(buffer.end(),r.virial.begin(),r.virial.end());
+  return buffer;
+}
+
+void check(const Model& m,const char* capacity,bool table,bool blocks) {
+  const double spacing=.00355;
+  const auto mode=table?RadialTableMode::Table:RadialTableMode::Direct;
+  const auto configure=[&](Kernel& k){
+    k.configure_species(m.species_count==1?std::vector<int>{0}:std::vector<int>{0,m.species_count-1});
+    k.configure_radial(mode,spacing,MiB);
+    if(blocks)k.enable_radial_blocks();
+  };
+  route(false,capacity);
+  Kernel reference(m);
+  configure(reference);
+  route(true,capacity);
+  Kernel candidate(m);
+  configure(candidate);
+  double peak=0.;
+  for(int i=0;i<5;++i) {
+    const int n=i==2?7:32;
+    auto f=frame(m,n,i%2?2:n+3,i==4,spacing);
+    route(false,capacity);
+    auto a=evaluate(reference,f);
+    route(true,capacity);
+    auto b=evaluate(candidate,f);
+    if(a.size()!=b.size())throw std::runtime_error("Communication or result shape changed");
+    for(std::size_t j=0;j<a.size();++j) {
+      const double error=std::abs(a[j]-b[j])/(1.+std::abs(a[j]));
+      if(!std::isfinite(error) || error>1.e-9) {
+        std::cerr<<"frame="<<i<<" component="<<j<<" reference="<<a[j]
+                 <<" actual="<<b[j]<<" scaled error="<<error<<"\n";
+        throw std::runtime_error("Route mismatch");
+      }
+      peak=std::max(peak,error);
+    }
+    if(table && m.integer("directional_gate_l_max")) {
+      const auto ref=reference.radial_stats(),cur=candidate.radial_stats();
+      if(ref.bytes!=cur.bytes || ref.tables!=cur.tables)
+        throw std::runtime_error("Directional batching changed table admission order");
+    }
+  }
+  std::cout<<"PASS step_mb="<<capacity<<" table="<<table<<" blocks="<<blocks
+           <<" peak_scaled="<<peak<<"\n";
+}
+} // namespace
+
+int main(int argc,char** argv) try {
+  if(argc<2)throw std::runtime_error("Usage: cpu-routes MODEL [MODEL ...]");
+  check_warp();
+  for(int i=1;i<argc;++i) {
+    Model m;m.load(argv[i]);m.validate();
+    std::cout<<"Testing "<<argv[i]<<"\n";
+    for(const char* size:{"0","1","128"}){
+      check(m,size,false,false);
+      check(m,size,true,false);
+      if(m.integer("directional_gate_l_max"))check(m,size,true,true);
+    }
+  }
+  return 0;
+} catch(const std::exception& e) {
+  std::cerr<<"CPU route regression: "<<e.what()<<"\n";
+  return 1;
+}

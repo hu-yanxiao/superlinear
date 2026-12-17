@@ -90,9 +90,9 @@ class Kernel {
   std::vector<int> dir_partner_;
   std::vector<double> dir_opposite_;
   bool pair_cross_=false;
-  void pair_local_images();
-  template<bool Reverse> void batch_cross_outer(std::size_t,bool);
-  template<bool Reverse> void batch_cross_signals(std::size_t,int);
+  void pair_local_images(const Edge*,std::size_t);
+  template<bool Reverse> void batch_cross_outer(const Edge*,std::size_t,bool);
+  template<bool Reverse> void batch_cross_signals(const Edge*,std::size_t,int);
   bool project_cross_=false;
   void directional_forward(const Edge&,double,const double*,bool,const double*,const double*,double*,bool=false);
   void directional_reverse(const Edge&,double,const double*,const double*,std::array<double,3>&,const double*,const double* = nullptr);
@@ -101,13 +101,23 @@ class Kernel {
   std::vector<double> mix_edge_cache_;
   std::size_t mix_cache_stride_=0;
   bool mix_cache_enabled_=false;
+  bool mix_banks_=false,mix_banks_allowed_=true;
+  bool mix_lanes_=false,mix_lanes_allowed_=true;
+  bool fill_mix_lanes(std::size_t first,std::size_t slot,MixRadial::Stage stage);
+  bool mix_tiles_allowed_=true,mix_reduce_=true,mix_warp_allowed_=true;
+  std::size_t mix_warp_width_=0;
+  std::size_t mix_tile_rows_=0,mix_inner_stride_=0;
+  void plan_mix_cache();
+  double* inner_record(std::size_t);
+  void prepare_mix_tile(std::size_t,std::size_t);
+  void outer_rows(int,int);
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
   bool batch_requested_=false,batch_active_=false;
   std::vector<double> batch_weights_[2],batch_raw_,batch_out_,batch_factor_,batch_coupling_;
   template<bool Gate,bool Reverse> void batch_mix_edges();
 #endif
-  template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges();
+  template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges(std::size_t offset=0,std::size_t count=std::numeric_limits<std::size_t>::max());
   template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;
   bool zbl_=false;
@@ -158,6 +168,7 @@ class Kernel {
   std::vector<double> step_fixed_radial_,step_adaptive_radial_;
   std::vector<unsigned char> step_fixed_ready_;
   int step_adaptive_width_=0;
+  bool adaptive_fast_=false,adaptive_same_scale_=false;
   bool profile_enabled_=false;
   std::array<double,5> outer_profile_{};
   EdgeMetadata* edge_metadata(const Edge&);
@@ -176,6 +187,7 @@ class Kernel {
   void graph(double*,bool,bool reverse=false,const double* values=nullptr) const;
   double gate_weight(int,int) const;
   bool blocked_=false;
+  bool sparse_table_=false;
   std::unique_ptr<BlockedMixRadial> blocked_mix_;
   void initialize_blocks(const Model&);
   template<bool Frozen> void outer_blocked();
@@ -262,6 +274,7 @@ class Kernel {
   void graph_batch8_gate_rev_proj(int M, int count);
   __attribute__((noinline))
   void graph_batch8_gate_rev_proj_range(int bi_beg, int bi_end, int M, int count);
+  void add_zbl(Result&) const;
   void add_force(Result&,const Edge&,const std::array<double,3>&) const;
 };
 } }
