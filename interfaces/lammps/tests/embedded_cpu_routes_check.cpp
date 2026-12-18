@@ -130,7 +130,12 @@ void check(const Model& m,const char* capacity,bool table,bool blocks,bool share
   const bool window=shared || (std::string(capacity)=="1" && (adaptive ||
       (m.text("outer_radial_mode")=="effect-mix-basis" &&
        !m.integer("directional_gate_l_max"))));
-  for(int i=0;i<(window?8:5);++i) {
+  // Large full-cache models can still recycle their outer working set.
+  // Cover paired and unpaired images at a scale that triggers streaming.
+  const bool stream=std::string(capacity)=="128" && !blocks && !shared &&
+      m.lmax>=3 && m.integer("outer_k_rank")>=8 &&
+      (m.text("outer_radial_mode")=="adaptive-mix-basis" || m.integer("directional_gate_l_max"));
+  for(int i=0;i<(stream?9:(window?8:5));++i) {
     const int n=i==2?7:(i==5?73:(i==6?31:32));
     auto f=frame(m,n,i==5?49:(i==6?11:(i%2?2:n+3)),i==4,spacing);
     if(i==5) {
@@ -159,6 +164,7 @@ void check(const Model& m,const char* capacity,bool table,bool blocks,bool share
           [](const Edge& e){return e.i<2 || e.i>71 || e.i%8==5;}),f.edges.end());
     }
     if(i==7)f.edges.clear();
+    if(i==8)f=frame(m,86,68,false,spacing);
     route(false,capacity);
     auto a=evaluate(reference,f);
     route(true,capacity);
@@ -182,6 +188,54 @@ void check(const Model& m,const char* capacity,bool table,bool blocks,bool share
   std::cout<<"PASS step_mb="<<capacity<<" table="<<table<<" blocks="<<blocks<<" shared="<<shared
            <<" peak_scaled="<<peak<<"\n";
 }
+// The optimized path may only claim existing domain or capacity misses.
+// Reconfigure one live kernel between budgets, then compare every table
+// counter as well as the packed MPI data, local energies and total virial.
+void check_mix_misses(const Model& m) {
+  if(m.text("outer_radial_mode")!="adaptive-mix-basis" &&
+     !(m.text("outer_radial_mode")=="effect-mix-basis" && m.integer("directional_gate_l_max")))return;
+  const auto previous=std::getenv("SUS2_SL_MIX_MISSES");
+  const bool was_set=previous!=nullptr;
+  const std::string saved=was_set?previous:"";
+  route(true,"1");
+  Kernel ref(m),candidate(m);
+  const double spacing=.0025;
+  double peak=0.;
+  std::size_t memory=0,domain=0,hits=0;
+  for(std::size_t budget:{MiB,MiB/16,MiB*4}){
+    setenv("SUS2_SL_MIX_MISSES","0",1);
+    ref.configure_radial(RadialTableMode::Table,spacing,budget);
+    setenv("SUS2_SL_MIX_MISSES","1",1);
+    candidate.configure_radial(RadialTableMode::Table,spacing,budget);
+    for(int rep=0;rep<4;++rep){
+      auto f=frame(m,rep==2?9:37,rep==0?15:(rep==2?3:29),rep==3,spacing);
+      for(int i=1;i<f.n;i+=3)f.types[i]=m.species_count-1;
+      if(m.min_dist>0.1)for(std::size_t i=0;i<f.edges.size();i+=17)
+        f.edges[i].d={{.96*m.min_dist,0.,0.}};
+      auto a=evaluate(ref,f),b=evaluate(candidate,f);
+      if(a.size()!=b.size())throw std::runtime_error("Mixed radial communication changed");
+      for(std::size_t j=0;j<a.size();++j){
+        const double e=std::abs(a[j]-b[j])/(1.+std::abs(a[j]));
+        if(!std::isfinite(e) || e>1.e-9)
+          throw std::runtime_error("Packed mix analytical recovery mismatch");
+        peak=std::max(peak,e);
+      }
+      const auto x=ref.radial_stats(),y=candidate.radial_stats();
+      if(x.bytes!=y.bytes || x.tables!=y.tables || x.hits!=y.hits ||
+         x.direct_fallbacks!=y.direct_fallbacks || x.memory_fallbacks!=y.memory_fallbacks ||
+         x.domain_fallbacks!=y.domain_fallbacks || x.invalid_fallbacks!=y.invalid_fallbacks)
+        throw std::runtime_error("Packed mix recovery changed a radial table counter");
+    }
+    const auto stats=ref.radial_stats();
+    memory+=stats.memory_fallbacks;
+    domain+=stats.domain_fallbacks;
+    hits+=stats.hits;
+  }
+  if(was_set)setenv("SUS2_SL_MIX_MISSES",saved.c_str(),1);
+  else unsetenv("SUS2_SL_MIX_MISSES");
+  std::cout<<"MIX_RECOVERY hits="<<hits<<" memory="<<memory<<" domain="<<domain
+           <<" peak_scaled="<<peak<<"\n";
+}
 } // namespace
 
 int main(int argc,char** argv) try {
@@ -200,6 +254,7 @@ int main(int argc,char** argv) try {
       if(!rejected)throw std::runtime_error("invalid ordinary Adaptive model width not rejected");
     }
     std::cout<<"Testing "<<argv[i]<<"\n";
+    check_mix_misses(m);
     for(const char* size:{"0","1","128"}){
       check(m,size,false,false);
       check(m,size,true,false);

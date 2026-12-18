@@ -197,6 +197,23 @@ class MixRadial {
     else fused_impl<true,false>(r,ti,tj,curves,stage,warp);
   }
 
+  // Probe immutable rejections only.  Do not build or reserve a table
+  // here: its first request still occurs in the original edge order.
+  unsigned char analytic_mask(double r,int ti,int tj,bool gate) const {
+    const bool two=L_>1 && r<model_.angular_max_dist;
+    if(r<model_.min_dist)return two?3:1;
+    if(slots_.empty())return 0;
+    const auto k=4*(std::size_t(ti)*model_.species_count+tj)+2*int(gate);
+    return (slots_[k] && slots_[k]->state==2 ? 1:0) |
+           (two && slots_[k+1] && slots_[k+1]->state==2 ? 2:0);
+  }
+  void charge_analytic(double r,unsigned char mask) {
+    const int n=mask==3?2:1;
+    if(r<model_.min_dist)stats_.domain_fallbacks+=n;
+    else stats_.memory_fallbacks+=n;
+    stats_.direct_fallbacks+=n;
+  }
+
   // Contract analytical misses as a bank. The shell requests and the
   // choice of knots are identical to evaluate(). Partial hits still use
   // the ordinary per-shell path, including Hermite slope interpolation.

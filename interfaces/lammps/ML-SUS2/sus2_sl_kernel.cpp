@@ -381,8 +381,10 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
    fuse_mix_=m==RadialTableMode::Direct && mix_->can_fuse();
    mix_banks_=m!=RadialTableMode::Direct && mix_banks_allowed_ && mix_->eligible();
    if(mix_banks_)mix_->index_tables();
-   mix_lanes_=mix_->enable_lanes(fuse_mix_ && mix_lanes_allowed_ && step_radial_cache_enabled_
-                                  && step_radial_budget_);
+   const bool lanes=mix_->enable_lanes((fuse_mix_ || mix_banks_) && mix_lanes_allowed_ &&
+                                       step_radial_cache_enabled_ && step_radial_budget_);
+   mix_lanes_=fuse_mix_ && lanes;
+   mix_misses_=mix_banks_ && lanes && effect_option("SUS2_SL_MIX_MISSES");
  }
  if(mix_){
    // Directional projections reuse the same ordered inner curves in the
@@ -795,10 +797,23 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
  const auto first_edge=!AdaptiveMix && mix_->cross_packed()?cached:0;
  if(first_edge)batch_cross_outer<Reverse>(list,first_edge,tile!=0);
  std::size_t filled=0;
- const auto lane_end=Gate && !Reverse && mix_lanes_ && compact
+ const auto lane_end=Gate && !Reverse && (mix_lanes_ || mix_misses_) && compact
     ?std::min(count,(mix_edge_cache_.size()-mix_tile_rows_*mix_cache_stride_)/mix_inner_stride_)
     :records;
+ constexpr std::size_t chunk=256;
+ unsigned char masks[chunk];
+ std::size_t miss_from=0,miss_end=0;
+ // The probe never builds a key or advances table accounting. A shell
+ // charged here bypasses only its own scalar evaluation. A hit in the
+ // other shell still overwrites the precomputed value and slope.
+ const bool gather=!Reverse && mix_misses_ &&
+     (mix_->stats().domain_fallbacks || mix_->stats().memory_fallbacks);
  for(std::size_t ei=first_edge;ei<count;++ei){
+  if(gather && ei>=miss_end && ei<lane_end){
+    miss_from=ei;
+    miss_end=std::min(lane_end,ei+chunk);
+    fill_split_lanes(offset+ei,ei,miss_end-ei,Gate?MixRadial::Inner:MixRadial::Outer,masks);
+  }
   if(Gate && !Reverse && mix_lanes_ && ei>=filled && ei+8<=lane_end){
    const auto stage=compact?MixRadial::Inner:MixRadial::Both;
    if(m.angular_max_dist<m.max_dist){
@@ -858,7 +873,9 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
    }
    if(Reverse)std::fill(dir_seed_.begin(),dir_seed_.end(),0.);
   }
-  const bool bank=!Reverse && mix_banks_ && curves &&
+  const unsigned char mask=ei<miss_end ? masks[ei-miss_from] : 0;
+  if(mask)mix_->charge_analytic(r,mask);
+  const bool bank=!Reverse && mix_banks_ && curves && !mask &&
       mix_->fallback_bank(r,types_[e.i],types_[e.j],Gate,curves);
   if(curves && !Gate)curves+=2*L*gate_rank_;
   if(!Gate && !AdaptiveMix){
@@ -877,7 +894,8 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
     mix_values_.resize(width);if(Reverse)mix_derivatives_.resize(width);
     values=mix_values_.data();slopes=mix_derivatives_.data();
    }
-   if(!curves || (!Reverse && !fuse_mix_ && !bank))mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse || curves,values,slopes);
+   if(!curves || (!Reverse && !fuse_mix_ && !bank && !(mask&(1<<shell))))
+    mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse || curves,values,slopes);
    if(curves)curves+=2*width;
    const int first=shell?1:0,last=shell?active:1;
    // Each harmonic and its spatial derivative are shared by all
@@ -1408,24 +1426,29 @@ bool Kernel::fill_mix_lanes(std::size_t first,std::size_t slot,MixRadial::Stage 
 // original slot. The order and handedness of the edges, angular queries
 // on the source and the forward/reverse accumulation order are unchanged.
 void Kernel::fill_split_lanes(std::size_t first,std::size_t slot,std::size_t count,
-                              MixRadial::Stage stage){
+                              MixRadial::Stage stage,unsigned char* misses){
  struct Batch {
   double r[8],*values[8],*warp[8];
   int ti[8],tj[8],used=0;
  } batches[2];
  const int L=model_.lmax+1,head=4*L*L;
  const auto inner=2*std::size_t(L)*gate_rank_;
+ if(misses)std::fill_n(misses,count,0);
  for(std::size_t k=0;k<count;++k){
   const auto& e=edges_[first+k];
   const auto& d=e.d;
   const double r=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
   if(r>=model_.max_dist)continue;
+  if(misses) {
+   misses[k]=mix_->analytic_mask(r,types_[e.i],types_[e.j],stage==MixRadial::Inner);
+   if(!misses[k])continue;
+  }
   const bool scalar=r>=model_.angular_max_dist;
   auto& b=batches[scalar];
   const int p=b.used++;
   b.r[p]=r;
   b.ti[p]=types_[e.i];b.tj[p]=types_[e.j];
-  b.values[p]=stage==MixRadial::Inner
+  b.values[p]=stage==MixRadial::Inner && mix_tile_rows_
     ?inner_record(first+k)+(mix_inner_stride_>inner?head:0)
     :mix_edge_cache_.data()+(slot+k)*mix_cache_stride_+head;
   if(mix_warp_width_)b.warp[p]=inner_record(first+k)+head+inner;
@@ -1434,8 +1457,15 @@ void Kernel::fill_split_lanes(std::size_t first,std::size_t slot,std::size_t cou
    b.used=0;
   }
  }
- for(auto& b:batches)for(int p=0;p<b.used;++p)
-  mix_->fused(b.r[p],b.ti[p],b.tj[p],b.values[p],stage,mix_warp_width_?b.warp[p]:nullptr);
+ for(int shell=0;shell<2;++shell){
+  auto& b=batches[shell];
+  if(misses && b.used>=2){
+   // Pad inputs only. The transpose writes exactly b.used destinations.
+   for(int p=b.used;p<8;++p){b.r[p]=b.r[0];b.ti[p]=b.ti[0];b.tj[p]=b.tj[0];}
+   mix_->lanes(b.r,b.ti,b.tj,b.values,nullptr,stage,shell==1,b.used);
+  }else for(int p=0;p<b.used;++p)
+   mix_->fused(b.r[p],b.ti[p],b.tj[p],b.values[p],stage,mix_warp_width_?b.warp[p]:nullptr);
+ }
 }
 
 void Kernel::prepare_mix_tile(std::size_t first,std::size_t count) {
