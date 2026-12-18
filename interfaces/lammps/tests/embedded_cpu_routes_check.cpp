@@ -118,15 +118,23 @@ void check(const Model& m,const char* capacity,bool table,bool blocks) {
   double peak=0.;
   // Force switches between a partial cache, an eight-center window and
   // a full cache. Include empty centers and a final incomplete batch.
-  const bool window=!table && std::string(capacity)=="1" &&
-      m.text("outer_radial_mode")=="effect-mix-basis" &&
-      !m.integer("directional_gate_l_max");
+  const bool adaptive=m.text("outer_radial_mode")=="adaptive-coefficients";
+  const bool window=std::string(capacity)=="1" && (adaptive ||
+      (!table && m.text("outer_radial_mode")=="effect-mix-basis" &&
+       !m.integer("directional_gate_l_max")));
   for(int i=0;i<(window?8:5);++i) {
     const int n=i==2?7:(i==5?73:(i==6?31:32));
     auto f=frame(m,n,i==5?49:(i==6?11:(i%2?2:n+3)),i==4,spacing);
     if(i==5) {
       f.edges.erase(std::remove_if(f.edges.begin(),f.edges.end(),
           [](const Edge& e){return e.i%13==4 || (e.i%5==3 && e.j%4);}),f.edges.end());
+    }
+    if(adaptive && i==6) {
+      // Partial row, empty receivers and a reverse-free tail. Extra images
+      // force reuse of slots after the bounded, prefilled gate prefix.
+      f=frame(m,75,25,false,spacing);
+      f.edges.erase(std::remove_if(f.edges.begin(),f.edges.end(),
+          [](const Edge& e){return e.i<2 || e.i>71 || e.i%8==5;}),f.edges.end());
     }
     if(i==7)f.edges.clear();
     route(false,capacity);
@@ -143,10 +151,10 @@ void check(const Model& m,const char* capacity,bool table,bool blocks) {
       }
       peak=std::max(peak,error);
     }
-    if(table && m.integer("directional_gate_l_max")) {
+    if(table && (adaptive || m.integer("directional_gate_l_max"))) {
       const auto ref=reference.radial_stats(),cur=candidate.radial_stats();
       if(ref.bytes!=cur.bytes || ref.tables!=cur.tables)
-        throw std::runtime_error("Directional batching changed table admission order");
+        throw std::runtime_error("Batching changed table admission");
     }
   }
   std::cout<<"PASS step_mb="<<capacity<<" table="<<table<<" blocks="<<blocks
@@ -159,6 +167,16 @@ int main(int argc,char** argv) try {
   check_warp();
   for(int i=1;i<argc;++i) {
     Model m;m.load(argv[i]);m.validate();
+    if(m.text("outer_radial_mode")=="adaptive-coefficients"){
+      Model invalid=m;
+      invalid.fields["outer_k_rank"]=std::to_string(static_cast<long long>(m.kmax)+1);
+      bool rejected=false;
+      try{invalid.validate();}
+      catch(const std::runtime_error& ex){
+        rejected=std::string(ex.what()).find("require O <= raw K")!=std::string::npos;
+      }
+      if(!rejected)throw std::runtime_error("invalid ordinary Adaptive model width not rejected");
+    }
     std::cout<<"Testing "<<argv[i]<<"\n";
     for(const char* size:{"0","1","128"}){
       check(m,size,false,false);

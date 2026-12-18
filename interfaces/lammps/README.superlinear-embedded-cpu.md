@@ -94,7 +94,9 @@ does not imply updating unrelated training sources in an older server checkout.
 Rebuild the CPU pair style before loading a directional Effect or
 Adaptive mix-basis file (1.14.0 through 1.24.0). The model chooses the directional order
 `J = directional_gate_l_max` in the range `1..sh_l_max` (up to 4). No additional
-pair-style setting is required. The Kokkos pair style rejects these versions.
+pair-style setting is required. The [Kokkos CUDA build](README.superlinear-kokkos.md)
+routes these models to the direct native CUDA evaluator. Check the runtime
+diagnostic if a table was requested.
 
 For each directed edge the kernel contracts the source's inner moments with
 the reverse-direction harmonics. It subtracts only the current reverse image
@@ -195,6 +197,29 @@ of the specified Hermite interpolation.
   can be read from the source. All angular orders up to the configured
   directional limit remain available on a long scalar edge.
 
+### Ordinary Adaptive coefficients
+
+The outer basis depends on the ordered species pair and the physical
+cutoff. Coefficients depend on the source atom and remain dynamic.
+The table route binds a complete shell only after all of its scalar
+tables have passed the ordinary midpoint and memory checks. It reuses
+one set of Hermite weights for the shell. An asymmetric warp retains
+its channel index even when two fitted scales and shifts coincide.
+The scalar and angular grids remain distinct with split cutoffs.
+
+Disjoint, unbound tables on one grid can be transposed once into a
+distance-major panel. The old arrays are released. The temporary copy
+must fit both the remaining knot budget and a 32 MiB limit. Otherwise
+the kernel reads the original arrays. Shared or duplicate tables are
+never copied for another pair. Missing, rejected or out-of-domain data
+follow the scalar evaluator. Reconfiguration invalidates all panel views.
+
+For a full linear Adaptive projection without tensor messages, a cached
+MD edge can sum angular adjoints over the output channels before
+differentiating each real harmonic. It keeps all ordered radial responses
+and all source-feature adjoints. A request for the full Jacobian still
+uses the general evaluator.
+
 ### Bounded storage and diagnostic options
 
 Step records are invalidated on every force evaluation, including `run 0`,
@@ -206,7 +231,12 @@ to 0 or the budget to 0 to turn off this cache. The persistent radial
 tables, allocator slack, projection scratch, neighbor lists and MPI buffers
 are separate from this budget. For mix models with many edges, a compact
 inner record can be retained while outer buffers are recycled over tiles
-of whole centers. Unsorted lists and budgets too small for one center use
+of whole centers. Ordinary Adaptive can process a complete group of
+centers through the forward, product and reverse stages before reusing
+the outer basis slots. A direct gate that already produced the outer
+basis keeps its original prefix until it has been consumed. Once the
+prefix has been processed, the slots can be reused. Unsorted lists
+and budgets too small for one center use
 the ordinary prefix cache and recompute the rest.
 
 For direct Effect mix with the packed graph, a single thread, at least 16
@@ -238,6 +268,8 @@ A value of 1 cannot override a model or memory constraint.
 | `SUS2_SL_MIX_BANKS` | Full-shell table index and fused evaluation of analytical misses |
 | `SUS2_SL_ADAPTIVE_PROJECTED_COMM` | Forward projected Adaptive signals, subject to layout compatibility |
 | `SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE` | Full linear Adaptive coefficient cache |
+| `SUS2_SL_ADAPTIVE_TABLE_BATCH` | Bind qualified ordinary Adaptive tables by shell |
+| `SUS2_SL_ADAPTIVE_TILES` | Reuse ordinary Adaptive outer basis slots over complete centers |
 | `SUS2_SL_EFFECT_SOURCE_CACHE` | Per-source Effect modulation |
 | `SUS2_SL_EFFECT_FORWARD_STREAM` | Streaming Effect moments |
 
@@ -254,6 +286,12 @@ c++ -O2 -std=c++17 -I"$iface/ML-SUS2" \
   "$iface"/ML-SUS2/sus2_sl_*.cpp -o /tmp/sus2-cpu-routes
 /tmp/sus2-cpu-routes "$iface"/tests/fixtures/two_cutoff/fixtures_v2/*.mtp \
   "$iface"/tests/fixtures/effect-mix/*.sus2
+c++ -O2 -std=c++17 -I"$iface/ML-SUS2" \
+  "$iface/tests/embedded_adaptive_table_batch_check.cpp" \
+  "$iface"/ML-SUS2/sus2_sl_model.cpp \
+  "$iface"/ML-SUS2/sus2_sl_radial.cpp \
+  "$iface"/ML-SUS2/sus2_sl_radial_math.cpp -o /tmp/sus2-basis-lookup
+/tmp/sus2-basis-lookup
 ```
 
 Append paths to native directional and Adaptive models to extend coverage.
