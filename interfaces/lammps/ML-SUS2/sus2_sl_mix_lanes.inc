@@ -22,11 +22,18 @@ void lanes(const double* r,const int* ti,const int* tj,double* const* out,
     else lane_block<true,true,false>(r,ti,tj,out,keep,levels);
   }
 }
+// A reverse edge outside the current MPI domain or cache tile still
+// needs an ordered, angular-only self subtraction. Its packed destination
+// is [D',D], without the monopole or any unused high orders.
+void opposite_lanes(const double* r,const int* ti,const int* tj,double* const* out,
+                    int degree,int count) {
+  lane_block<true,false,false,true>(r,ti,tj,out,nullptr,degree+1,count);
+}
 private:
 std::vector<double> lane_work_;
-template<bool Gate,bool External,bool Adaptive>
+template<bool Gate,bool External,bool Adaptive,bool Opposite=false>
 void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
-                double* const* keep,int levels) {
+                double* const* keep,int levels,int count=8) {
   const int B=model_.radial_size,C=model_.species_count,ng=L_*G_;
   const int nw=by_k_?K_:L_*K_,width=O_*outer_stride();
   const auto span=std::size_t(C)*C;
@@ -50,9 +57,10 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       for(int p=0;p<8;++p){dst[p]=v[p];slope[p]=d[p];}
     }
   };
-  for(int k=0;k<K_;++k)for(int l=0;l<levels;++l) {
+  constexpr int initial=Opposite?1:0;
+  for(int k=0;k<K_;++k)for(int l=initial;l<levels;++l) {
     const int mu=k*L_+l,w=by_k_?k:mu;
-    if(!l || !by_k_) {
+    if(l==initial || !by_k_) {
       if(keep && !Gate){
         for(int p=0;p<8;++p){x[p]=keep[p][w];dx[p]=keep[p][w+nw];}
       }else{
@@ -67,7 +75,7 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       }
     }
     const double cutoff=l?model_.angular_max_dist:model_.max_dist;
-    if(!l || !by_k_ || (l==1 && cutoff!=model_.max_dist)) {
+    if(l==initial || !by_k_ || (l==1 && cutoff!=model_.max_dist)) {
       #pragma omp simd
       for(int p=0;p<8;++p){
         const double d=r[p]<cutoff?r[p]-cutoff:0.;
@@ -90,7 +98,10 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
       const auto* w=packed_inner()+a*((G_+3)/4)*4;
       for(int g=0;g<G_;++g) {
         auto* v=data+8*(head*G_+g);
-        contract(w+4*B*(g/4)+g%4,v,v+8*rows*G_,pair);
+        if(Opposite){
+          auto* slope=data+8*((l-1)*G_+g);
+          contract(w+4*B*(g/4)+g%4,slope+8*(levels-1)*G_,slope,pair);
+        }else contract(w+4*B*(g/4)+g%4,v,v+8*rows*G_,pair);
       }
     }
     if(!External)continue;
@@ -145,6 +156,11 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
         }
       }
     }
+  }
+  if(Opposite) {
+    fast_ops::transpose_Nx8_to_8xN(reinterpret_cast<const double (*)[8]>(data),
+                                  count,2*(levels-1)*G_,out);
+    return;
   }
   const auto store=[&](int first,int rows){
     const int end=first+2*levels*rows;

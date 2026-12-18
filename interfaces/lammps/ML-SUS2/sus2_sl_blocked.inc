@@ -551,11 +551,16 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
   // The inner pass spans the MPI exchanges, but the outer readout
   // is local to each center. If a full cache would miss over 1/3 of the
   // blocks, recycle outer records in batches of eight complete centers.
-  // Leave table lookup and thread-private accumulation on the usual path.
+  // An outer table larger than a small working set need not be copied for
+  // every edge. Its interpolants are dead after the matching tile pullback.
+  // Thread-private accumulation still uses the non-windowed route.
   std::size_t gc=cblks, oc=cblks, gc_limit=blocks, oc_limit=blocks;
-  if(mix_tiles_allowed_ && blocked_mix_->can_fast_direct_merged() &&
-     can_fused_outer_graph_ && n_threads_==1 && n>=16 &&
-     total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2){
+  const bool can_table=blocked_mix_->is_table_mode() &&
+      total_edge_blks_>1024*1024/(2*ow*sizeof(double)+1);
+  const bool can_direct=blocked_mix_->can_fast_direct_merged() &&
+      total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2;
+  if(mix_tiles_allowed_ && (can_table || can_direct) &&
+     can_fused_outer_graph_ && n_threads_==1 && n>=16){
    std::size_t max_blocks=0;
    for(int i=0;i<n;i+=8){
     std::size_t need=0;
@@ -2740,6 +2745,41 @@ void Kernel::coordinate_reverse_fast(const std::vector<double>& moment_adj, Resu
   if (total_hits) radial_.add_frozen_hits(total_hits);
 }
 
+// Contract contiguous output rows first. The main kernel still owns the
+// harmonic pullback, source scatter and the force and virial summation.
+template<int A,bool Rev>
+static inline void fold_output_rows(
+ int cnt,int l,int K,int L,const double (*__restrict sig)[8],const double* __restrict mv,
+ const double* __restrict md,double (*__restrict v)[8],double (*__restrict d)[8],
+ const double (*__restrict seed)[8],double (*__restrict ga)[8]){
+ alignas(64) double rv[8][A],rd[8][A],rs[8][A];
+ const double* vr[8],*dr[8];
+ double* sr[8];
+ for(int p=0;p<8;++p){vr[p]=rv[p];dr[p]=rd[p];sr[p]=rs[p];}
+ if(Rev)fast_ops::transpose_Nx8_to_8xN(seed,cnt,A,sr);
+ for(int p=0;p<cnt;++p) {
+  for(int a=0;a<A;++a){rv[p][a]=0.;if(Rev)rd[p][a]=0.;}
+  for(int k=0;k<K;++k){
+   const int mu=k*L+l;
+   const auto off=((p*L+l)*K+k)*A;
+   const auto* t=mv+off;
+   const auto* u=md+off;
+   const double f=sig[mu][p];
+   double g=0.;
+   #pragma omp simd reduction(+:g)
+   for(int a=0;a<A;++a){
+    rv[p][a]+=t[a]*f;
+    if(Rev){rd[p][a]+=u[a]*f;g+=t[a]*rs[p][a];}
+   }
+   if(Rev)ga[mu][p]=g;
+  }
+ }
+ fast_ops::transpose_8xN_to_Nx8(vr,cnt,A,v);
+ if(Rev){
+  fast_ops::transpose_8xN_to_Nx8(dr,cnt,A,d);
+  for(int k=0;k<K;++k)for(int p=cnt;p<8;++p)ga[k*L+l][p]=0.;
+ }
+}
 template<bool Gate, bool Reverse>
 void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
                              double* mv8_stk, double* md8_stk,
@@ -2759,6 +2799,12 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
   const int tot_w = blocked_mix_->total_rows(Gate);
   const int w0 = blocked_mix_->rows(Gate, 0);
   const int w1 = (L > 1) ? blocked_mix_->rows(Gate, 1) : 0;
+  // The outer table is contiguous in output channels. For SIMD-sized
+  // channels, retain that layout and transpose the much narrower result.
+  // All other blocks keep the existing neighbor-major SIMD contraction.
+  constexpr unsigned char cached_lanes=1, cached_rows=2;
+  const bool rows_allowed = !Gate && mix_tiles_allowed_ && blocked_mix_->is_table_mode() &&
+      effect_source_cache_ && F<=fast_ops::kMaxFastF && (rank==8 || rank==4 || rank==16);
   const bool windowed = !Gate && step_mix_window_;
   const std::size_t cblks = windowed ? step_mix_prefix_+step_mix_window_ : step_mix_aoa8_blks_;
   std::size_t tile_base=0;
@@ -2856,6 +2902,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
       const double* __restrict mv_ptr = nullptr;
       const double* __restrict md_ptr = nullptr;
 
+      bool row_layout = blk_cached && cache_rdy[blk]==cached_rows;
       if (blk_cached) {
         mv_ptr = cache_base_v + blk * static_cast<std::size_t>(tot_w) * 8;
         md_ptr = cache_base_d + blk * static_cast<std::size_t>(tot_w) * 8;
@@ -2875,7 +2922,10 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
           else blocked_mix_->evaluate_direct_merged_lane8<Gate, false>(r, ti_arr, tj_arr, cnt, dst_v, dst_d);
           if (blk_admitted) cache_rdy[blk] = 1;
         } else {
-          if (!blocked_mix_->evaluate_table_lane8<Gate>(r, ti_arr, tj_arr, cnt, need_d, dst_v, dst_d, th_hits)) {
+          if (rows_allowed && blk_admitted && blocked_mix_->evaluate_outer_rows(
+              r,ti_arr,tj_arr,cnt,dst_v,dst_d,th_hits)) {
+            row_layout=true;
+          } else if (!blocked_mix_->evaluate_table_lane8<Gate>(r, ti_arr, tj_arr, cnt, need_d, dst_v, dst_d, th_hits)) {
             #pragma omp critical(sus2_mix_fb)
             {
             for (int p = 0; p < cnt; ++p) {
@@ -2907,7 +2957,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
               for (int idx = 0; idx < tot_w; ++idx) { dst_v[idx * 8 + p] = 0.0; if (need_d) dst_d[idx * 8 + p] = 0.0; }
             }
           }
-          if (blk_admitted) cache_rdy[blk] = 1;
+          if (blk_admitted) cache_rdy[blk] = row_layout ? cached_rows : cached_lanes;
         }
         mv_ptr = dst_v;
         md_ptr = dst_d;
@@ -3079,7 +3129,11 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
               }
             }
 
-            for (int k = 0; k < stride; ++k) {
+            if(row_layout) {
+              if(rank==8)fold_output_rows<8,Reverse>(cnt,l,K,L,sig_blk,mv_ptr,md_ptr,v8,d8,aseed8,ga_blk);
+              else if(rank==4)fold_output_rows<4,Reverse>(cnt,l,K,L,sig_blk,mv_ptr,md_ptr,v8,d8,aseed8,ga_blk);
+              else fold_output_rows<16,Reverse>(cnt,l,K,L,sig_blk,mv_ptr,md_ptr,v8,d8,aseed8,ga_blk);
+            } else for (int k = 0; k < stride; ++k) {
               const int mu = k * L + l;
               alignas(64) double sig8_loc[8];
               const double* __restrict sig8 = nullptr;
@@ -3358,8 +3412,10 @@ void Kernel::mix_outer_windowed(int stride) {
  for(int i=0;i<owned_;i+=8){
   const int stop=std::min(i+8,owned_);
   std::fill_n(step_mix_outer_blk_rdy_.begin()+step_mix_prefix_,step_mix_window_,0);
+  unsigned long long hits=0;
   mix_edges_range<false,false>(i,stop,outer_moments_.data(),nullptr,nullptr,
-                               nullptr,nullptr,nullptr,nullptr);
+                               nullptr,nullptr,nullptr,&hits);
+  if(hits)blocked_mix_->add_shared_hits(hits);
   stage(1);
   graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work);
   stage(2);

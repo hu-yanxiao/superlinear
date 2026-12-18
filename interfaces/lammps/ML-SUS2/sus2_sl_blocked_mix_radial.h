@@ -442,6 +442,37 @@ class BlockedMixRadial {
     }
     return true;
   }
+  // Reuse an entire row directly for the projection on outer channels.
+  // Do not emit partial rows if an unseen pair takes the on-demand path.
+  bool evaluate_outer_rows(const double r[8],const int ti[8],const int tj[8],int cnt,
+                           double* __restrict v,double* __restrict d,
+                           unsigned long long& hits)const {
+    const int width=total_rows(false);
+    if(!fast_cheb_sss_ || !single_cutoff() || shared_merged_.empty())return false;
+    const auto C=static_cast<std::size_t>(model_.species_count);
+    for(int p=0;p<cnt;++p){
+      if(!(r[p]>=model_.min_dist && r[p]<model_.max_dist &&
+          shared_merged_[2*(ti[p]*C+tj[p])].state==1))return false;
+    }
+    for(int p=0;p<cnt;++p){
+      const auto& st=shared_merged_[2*(ti[p]*C+tj[p])];
+      CurveSlot s;
+      s.set(st.knots,width,st.intervals,st.step,st.inv_step,r[p]-model_.min_dist,true);
+      const double* __restrict a=s.a;
+      const double* __restrict ad=a+width;
+      const double* __restrict b=ad+width;
+      const double* __restrict bd=b+width;
+      double* __restrict val=v+p*width;
+      double* __restrict der=d+p*width;
+      #pragma omp simd
+      for(int j=0;j<width;++j){
+         val[j]=s.av*a[j]+s.ad*ad[j]+s.bv*b[j]+s.bd*bd[j];
+         der[j]=s.dv*(b[j]-a[j])+s.da*ad[j]+s.db*bd[j];
+      }
+    }
+    hits+=cnt*(L_>1?2:1);
+    return true;
+  }
   void add_shared_hits(unsigned long long hits) { stats_.hits += hits; }
 
   struct Table {int state=0; std::size_t intervals=0; double step=0; std::vector<double> knots;};

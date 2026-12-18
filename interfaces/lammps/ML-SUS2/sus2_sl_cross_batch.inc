@@ -314,11 +314,14 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
   if(work) {
     const auto* w=dir_weights_.data();
     const int G=gate_rank_,shell=mix_->rows(true,1);
+    const bool opposite=mix_lanes_ && dir_lmax_<=model_.lmax;
     for(std::size_t start=0;start<end;) {
       int n=0,np=0,second[128];
       std::size_t index[128];
       double radius[128];
       cross_tile::Image img[128];
+      int need=0,ti[8],tj[8];
+      double rs[8],*dest[8];
       while(start<end && n<tile) {
         const auto ei=start++;
         const int partner=ei<dir_partner_.size()?dir_partner_[ei]:0;
@@ -349,6 +352,12 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
               const double* b=other?other+4*H+2*G:a;
               std::copy_n(b,nf,polar);
               std::copy_n(b+shell,nf,slope);
+            } else if(opposite) {
+              rs[need]=r;ti[need]=types_[e.j];tj[need]=types_[e.i];dest[need]=slope;
+              if(++need==8){
+                mix_->opposite_lanes(rs,ti,tj,dest,dir_lmax_,8);
+                need=0;
+              }
             } else {
               mix_->evaluate(r,types_[e.j],types_[e.i],true,1,true,dir_self_.data(),dir_self_dr_.data());
               std::copy_n(dir_self_.data(),nf,polar);
@@ -357,6 +366,10 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
           }
         }
         ++n;
+      }
+      if(!Reverse && need){
+        for(int p=need;p<8;++p){rs[p]=rs[0];ti[p]=ti[0];tj[p]=tj[0];dest[p]=dest[0];}
+        mix_->opposite_lanes(rs,ti,tj,dest,dir_lmax_,need);
       }
       if(!n)continue;
       auto geometry=[&](){

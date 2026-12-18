@@ -101,12 +101,20 @@ std::vector<double> evaluate(Kernel& k,const Frame& f) {
   return buffer;
 }
 
-void check(const Model& m,const char* capacity,bool table,bool blocks) {
+void check(const Model& m,const char* capacity,bool table,bool blocks,bool shared=false) {
   const double spacing=.00355;
   const auto mode=table?RadialTableMode::Table:RadialTableMode::Direct;
   const auto configure=[&](Kernel& k){
     k.configure_species(m.species_count==1?std::vector<int>{0}:std::vector<int>{0,m.species_count-1});
-    k.configure_radial(mode,spacing,MiB);
+    k.configure_radial(mode,spacing,shared?128*MiB:MiB);
+    if(shared && k.uses_blocked_kernel()) {
+      // Touch both shared and on-demand rows on one kernel. Under MPI,
+      // the pair style calls this routine on the node-local communicator.
+      std::vector<unsigned char> pairs(std::size_t(m.species_count)*m.species_count);
+      pairs[0]=1;
+      pairs[m.species_count-1]=1;
+      k.prepare_shared_tables(pairs);
+    }
     if(blocks)k.enable_radial_blocks();
   };
   route(false,capacity);
@@ -119,15 +127,29 @@ void check(const Model& m,const char* capacity,bool table,bool blocks) {
   // Force switches between a partial cache, an eight-center window and
   // a full cache. Include empty centers and a final incomplete batch.
   const bool adaptive=m.text("outer_radial_mode")=="adaptive-coefficients";
-  const bool window=std::string(capacity)=="1" && (adaptive ||
-      (!table && m.text("outer_radial_mode")=="effect-mix-basis" &&
-       !m.integer("directional_gate_l_max")));
+  const bool window=shared || (std::string(capacity)=="1" && (adaptive ||
+      (m.text("outer_radial_mode")=="effect-mix-basis" &&
+       !m.integer("directional_gate_l_max"))));
   for(int i=0;i<(window?8:5);++i) {
     const int n=i==2?7:(i==5?73:(i==6?31:32));
     auto f=frame(m,n,i==5?49:(i==6?11:(i%2?2:n+3)),i==4,spacing);
     if(i==5) {
       f.edges.erase(std::remove_if(f.edges.begin(),f.edges.end(),
           [](const Edge& e){return e.i%13==4 || (e.i%5==3 && e.j%4);}),f.edges.end());
+    }
+    if(shared && (i==1 || i==3 || i==6)) {
+      // Full and partial packets for both prepared and local species.
+      // The receiver and its periodic images may repeat in one packet.
+      f=frame(m,35,i==1?8:(i==3?21:74),false,spacing);
+      for(std::size_t j=0;j<f.edges.size();++j) {
+        auto& e=f.edges[j];
+        const double theta=(j%113)*.381;
+        const double len=m.min_dist+(m.max_dist-m.min_dist)*(.69+.012*(j%21));
+        const double z=(int(j%17)-8)*.105;
+        const double xy=std::sqrt(1.-z*z);
+        e.d={{len*xy*std::cos(theta),len*xy*std::sin(theta),len*z}};
+      }
+      if(i==3)for(int a=0;a<35;++a)if(a%7==1)f.types[a]=m.species_count-1;
     }
     if(adaptive && i==6) {
       // Partial row, empty receivers and a reverse-free tail. Extra images
@@ -157,7 +179,7 @@ void check(const Model& m,const char* capacity,bool table,bool blocks) {
         throw std::runtime_error("Batching changed table admission");
     }
   }
-  std::cout<<"PASS step_mb="<<capacity<<" table="<<table<<" blocks="<<blocks
+  std::cout<<"PASS step_mb="<<capacity<<" table="<<table<<" blocks="<<blocks<<" shared="<<shared
            <<" peak_scaled="<<peak<<"\n";
 }
 } // namespace
@@ -182,6 +204,9 @@ int main(int argc,char** argv) try {
       check(m,size,false,false);
       check(m,size,true,false);
       if(m.integer("directional_gate_l_max"))check(m,size,true,true);
+      if(std::string(size)!="0" && m.text("outer_radial_mode")=="effect-mix-basis" &&
+         !m.integer("directional_gate_l_max") && m.angular_max_dist==m.max_dist &&
+         m.integer("outer_k_rank")>=4)check(m,size,true,false,true);
     }
   }
   return 0;

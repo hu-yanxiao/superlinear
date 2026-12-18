@@ -173,6 +173,10 @@ class Kernel {
   std::size_t step_adaptive_width_=0;
   bool adaptive_tiles_allowed_=false;
   std::size_t adaptive_tile_rows_=0;
+  bool adaptive_pull_lanes_=false;
+  bool pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const;
+  bool adaptive_asym_=false,adaptive_lanes_=false;
+  template<bool OuterOnly> void prefill_adaptive_gate(std::size_t first);
   bool adaptive_fast_=false,adaptive_same_scale_=false;
   bool profile_enabled_=false;
   std::array<double,5> outer_profile_{};
