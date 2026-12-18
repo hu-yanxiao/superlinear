@@ -2,7 +2,7 @@
 // the temporary accumulators are transposed. Angular cutoffs are applied
 // to the envelope, while K can reuse a warp across both shells.
 bool enable_lanes(bool request) {
-  if(!request || !can_fuse() || cross_packed() || model_.radial_size>64)return false;
+  if(!request || !eligible() || cross_packed() || model_.radial_size>64)return false;
   // Reserve only a bounded working area, independent of the number of atoms.
   const std::size_t need=16*std::size_t(L_)*(G_+std::size_t(O_)*outer_stride());
   if(need>256u*1024u/sizeof(double))return false;
@@ -11,15 +11,15 @@ bool enable_lanes(bool request) {
   return true;
 }
 void lanes(const double* r,const int* ti,const int* tj,double* const* out,
-           double* const* keep,Stage stage,bool scalar_shell=false) {
+           double* const* keep,Stage stage,bool scalar_shell=false,int count=8) {
   const int levels=scalar_shell?1:L_;
-  if(stage==Inner)lane_block<true,false,false>(r,ti,tj,out,keep,levels);
+  if(stage==Inner)lane_block<true,false,false>(r,ti,tj,out,keep,levels,count);
   else if(stage==Outer){
-    if(adaptive_)lane_block<false,true,true>(r,ti,tj,out,keep,levels);
-    else lane_block<false,true,false>(r,ti,tj,out,keep,levels);
+    if(adaptive_)lane_block<false,true,true>(r,ti,tj,out,keep,levels,count);
+    else lane_block<false,true,false>(r,ti,tj,out,keep,levels,count);
   }else {
-    if(adaptive_)lane_block<true,true,true>(r,ti,tj,out,keep,levels);
-    else lane_block<true,true,false>(r,ti,tj,out,keep,levels);
+    if(adaptive_)lane_block<true,true,true>(r,ti,tj,out,keep,levels,count);
+    else lane_block<true,true,false>(r,ti,tj,out,keep,levels,count);
   }
 }
 // A reverse edge outside the current MPI domain or cache tile still
@@ -165,11 +165,11 @@ void lane_block(const double* r,const int* ti,const int* tj,double* const* out,
   const auto store=[&](int first,int rows){
     const int end=first+2*levels*rows;
     double* dest[8];
-    for(int p=0;p<8;++p)dest[p]=out[p]+first;
+    for(int p=0;p<count;++p)dest[p]=out[p]+first;
     fast_ops::transpose_Nx8_to_8xN(
-        reinterpret_cast<const double (*)[8]>(data+8*first),8,end-first,dest);
+        reinterpret_cast<const double (*)[8]>(data+8*first),count,end-first,dest);
     // A reused record may previously have held a short edge.
-    if(levels<L_)for(int p=0;p<8;++p)std::fill_n(out[p]+end,2*(L_-levels)*rows,0.);
+    if(levels<L_)for(int p=0;p<count;++p)std::fill_n(out[p]+end,2*(L_-levels)*rows,0.);
   };
   if(Gate)store(0,G_);
   if(External)store(2*ng,width);

@@ -283,6 +283,32 @@ Adaptive mix broadcasts shared amplitude coefficients across the radial
 batch. Element-specific amplitudes use a broadcast for a common source
 species and independent lookups for heterogeneous batches.
 
+For grouped Adaptive mix or directional Effect lists, the footprint
+estimate uses the whole local edge list and the record width from the
+loaded model. Above 16 MiB the kernel targets 576 KiB of outer records
+per tile, rounded to accommodate the largest complete center and limited
+by the configured budget. It can reconstruct low-order harmonics locally.
+If retaining a warp also requires harmonic storage, both are charged.
+Small lists that fit stay in one batch to retain more reverse-image pairs.
+Each unpaired edge is evaluated with its own ordered radial data.
+
+For eligible output ranks 4 through 16, the general Effect mix route
+contracts a contiguous row of outputs at once. The Adaptive mix table
+route can use the same layout for scalar gates with at most 64 amplitude
+lanes. The source projection is transposed once locally, and both values
+and adjoints are restored before subsequent communication. A shared
+output uses a broadcast. Wider and tensor projections keep their normal
+loop. These optimizations leave the serialized model and MPI payload
+unchanged.
+
+The general mix table route can also batch previously resolved analytical
+misses, using up to 8 edges at a time within a 256-edge window. The probe
+reads only existing capacity rejections and the lower distance boundary.
+A hit in the other shell still interpolates its own value and slope.
+Unseen keys and invalid grids follow ordinary lookup in edge order.
+The temporary storage shares the existing lane buffer. Shell-local
+counters and table admission remain unchanged.
+
 The following controls are for paired diagnostics. Leave them unset for
 automatic selection. A value of 0 disables the indicated optimization.
 A value of 1 cannot override a model or memory constraint.
@@ -292,7 +318,9 @@ A value of 1 cannot override a model or memory constraint.
 | `SUS2_SL_CPU_FAST` | Blocked processing and related optimized loops |
 | `SUS2_SL_PAIR_CROSS` | Local reverse-image reuse in 1.24.0 |
 | `SUS2_SL_CROSS_SIMD` | Four-image directional transform and its adjoint |
-| `SUS2_SL_MIX_LANES` | Eight-edge direct curve batches with at most 256 KiB of working rows |
+| `SUS2_SL_MIX_LANES` | Eight-edge curve batches with at most 256 KiB of working rows |
+| `SUS2_SL_MIX_CHANNEL_SIMD` | Contiguous output rows on eligible mix paths |
+| `SUS2_SL_MIX_MISSES` | Batch known analytical misses in cached general mix tables |
 | `SUS2_SL_MIX_TILES` | Complete-center outer tiles for eligible Effect, directional and Adaptive mix |
 | `SUS2_SL_MIX_WARP_CACHE` | Retain eligible tiled coordinates and derivatives |
 | `SUS2_SL_MIX_REDUCE` | Group angular pullbacks by degree |
