@@ -156,6 +156,7 @@ list, MPI buffers and other working storage. Each process has its own budget.
 | Native | `SUS2_SL_STEP_ANGULAR_CACHE_MB=16` | Bound step-local angular rows |
 | Native | `SUS2_SL_CROSS_PAIR_CACHE_MB=32` | Bound paired responses and adjoints |
 | LAMMPS CPU | `SUS2_SL_CPU_FAST=0` | Disable packed and fused CPU paths |
+| LAMMPS CPU | `SUS2_SL_ADAPTIVE_LANES=0`, `SUS2_SL_ADAPTIVE_PULL=0` | Disable ordinary Adaptive radial SIMD or the batched harmonic pullback |
 | LAMMPS CPU | `SUS2_SL_PAIR_CROSS=0` | Evaluate each directed edge independently |
 | LAMMPS CPU | `SUS2_SL_CROSS_PROJECTION=0` | Disable the tiled 1.24 directional projection |
 | LAMMPS CPU | `SUS2_SL_CROSS_BATCH=0` | Retain full 1.24 Effect outer radial curves when caching |

@@ -239,6 +239,17 @@ prefix has been processed, the slots can be reused. Unsorted lists
 and budgets too small for one center use
 the ordinary prefix cache and recompute the rest.
 
+For ordinary Adaptive, one inner radial value and slope per channel
+survive the two halo exchanges. The remaining budget is used to store
+the wider outer basis only until the corresponding adjoint pass.
+Sorted centers can reuse those rows in a ring. The direct path evaluates
+up to eight independent ordered edges at once for the legacy cutoff and
+both SSS warps (L through 4, up to 128 radial functions and the basis limit
+in `fast_ops::kMaxFastR`). The pullback batches eight neighbors of one
+receiver and accumulates a single seed per harmonic before applying its
+derivative. Other dimensions and incomplete batches use the scalar path.
+Each periodic image keeps its own displacement and force contribution.
+
 For direct Effect mix with the packed graph, a single thread, at least 16
 owned centers and eligible grouped radial blocks, the kernel switches to an
 eight-center outer window if more than one third of the blocks would miss
@@ -246,7 +257,19 @@ the step cache. The window must cover a complete batch. Each batch finishes
 its local energy and adjoints before its outer records are reused. Gate
 records still use the global edge order across MPI exchanges. Identical
 asymmetric inner and outer warps can retain a prefix for joint evaluation.
-Table mode retains its original block layout and interpolation order.
+The same outer window is available in table mode if the full outer
+interpolants would exceed 1 MiB. For an eligible shared single-cutoff
+Effect mix table with 4, 8 or 16 outputs, the kernel keeps contiguous
+interpolated output rows through the contraction. A partially covered
+batch uses the ordinary table or direct fallback as a unit. The spacing,
+hit checks and ordered species keys stay the same.
+
+In the directional cross projector, the two ordered self terms may
+belong to different MPI ranks or cache tiles. For unlike elements
+with no matched reverse edge, the direct SIMD route batches the missing
+angular curves using reversed species indices and the same cutoff.
+The block includes the derivatives and skips the monopole. It does
+not merge periodic images or average the two single-ended signals.
 
 Adaptive mix broadcasts shared amplitude coefficients across the radial
 batch. Element-specific amplitudes use a broadcast for a common source
@@ -270,6 +293,8 @@ A value of 1 cannot override a model or memory constraint.
 | `SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE` | Full linear Adaptive coefficient cache |
 | `SUS2_SL_ADAPTIVE_TABLE_BATCH` | Bind qualified ordinary Adaptive tables by shell |
 | `SUS2_SL_ADAPTIVE_TILES` | Reuse ordinary Adaptive outer basis slots over complete centers |
+| `SUS2_SL_ADAPTIVE_LANES` | Batch ordinary Adaptive gate and outer radial evaluations in direct mode |
+| `SUS2_SL_ADAPTIVE_PULL` | Batch ordinary Adaptive inner harmonic adjoints on cached direct or table edges |
 | `SUS2_SL_EFFECT_SOURCE_CACHE` | Per-source Effect modulation |
 | `SUS2_SL_EFFECT_FORWARD_STREAM` | Streaming Effect moments |
 
