@@ -272,7 +272,8 @@ struct ZBLInitOptions {
 	double inner = DefaultZBLInnerCutoff();
 	double outer = DefaultZBLOuterCutoff();
 	bool typewise = false;
-	double typewise_factor = DefaultZBLTypewiseCutoffFactor();
+	ZBLRadiusTable radius_table = ZBLRadiusTable::Legacy;
+	double typewise_factor = DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable::Legacy);
 	std::vector<int> atomic_numbers;
 };
 
@@ -281,6 +282,7 @@ bool HasAnyZBLOpt(const std::map<std::string, std::string>& opts)
 	return HasOpt(opts, "zbl-elements")
 	    || HasOpt(opts, "zbl-inner")
 	    || HasOpt(opts, "zbl-outer")
+	    || HasOpt(opts, "zbl-radius-table")
 	    || HasOpt(opts, "zbl-typewise-cutoff-factor");
 }
 
@@ -306,11 +308,17 @@ ZBLInitOptions ParseZBLInitOptions(const std::map<std::string, std::string>& opt
 		ERROR("--zbl-inner should be finite and non-negative.");
 	if (!std::isfinite(zbl.outer) || zbl.outer <= 0.0)
 		ERROR("--zbl-outer should be finite and positive.");
-	zbl.typewise = HasOpt(opts, "zbl-typewise-cutoff-factor");
+	const bool explicit_table = HasOpt(opts, "zbl-radius-table");
+	const bool explicit_factor = HasOpt(opts, "zbl-typewise-cutoff-factor");
+	zbl.typewise = explicit_table || explicit_factor || !HasOpt(opts, "zbl-inner");
 	if (zbl.typewise) {
-		zbl.typewise_factor =
-			ParseStrictDoubleOption(opts.find("zbl-typewise-cutoff-factor")->second,
-			                        "--zbl-typewise-cutoff-factor");
+		zbl.radius_table = explicit_table ? ParseZBLRadiusTable(opts.at("zbl-radius-table"))
+		                                 : ZBLRadiusTable::V1;
+		for (int z : zbl.atomic_numbers) ZBLRadius(z, zbl.radius_table);
+		zbl.typewise_factor = explicit_factor ?
+			ParseStrictDoubleOption(opts.at("zbl-typewise-cutoff-factor"),
+			                        "--zbl-typewise-cutoff-factor")
+			: DefaultZBLTypewiseCutoffFactor(zbl.radius_table);
 		if (!std::isfinite(zbl.typewise_factor) || zbl.typewise_factor < 0.5)
 			ERROR("--zbl-typewise-cutoff-factor should be finite and >= 0.5.");
 	} else if (zbl.outer <= zbl.inner) {
@@ -329,13 +337,7 @@ void WriteZBLSection(std::ofstream& ofs, const ZBLInitOptions& zbl)
 	ofs << "zbl_typewise_cutoff_enabled = "
 	    << (zbl.typewise ? "true" : "false") << "\n";
 	ofs << "zbl_typewise_cutoff_factor = " << zbl.typewise_factor << "\n";
-	ofs << "zbl_atomic_numbers = {";
-	for (size_t i = 0; i < zbl.atomic_numbers.size(); ++i) {
-		if (i != 0)
-			ofs << ", ";
-		ofs << zbl.atomic_numbers[i];
-	}
-	ofs << "}\n";
+	WriteZBLElements(ofs, zbl.atomic_numbers, zbl.radius_table);
 }
 
 SHFactorPruning ParseFactorPruningValue(const std::string& value,

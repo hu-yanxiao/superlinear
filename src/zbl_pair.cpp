@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 #include <string>
 
@@ -23,7 +24,26 @@ const double kZBLCovalentRadius[94] = {
 	1.73333,  1.81333,  1.74667, 1.84,    1.89333, 2.68,    2.41333,  2.22667, 2.10667,
 		2.02667,  2.04,     2.05333, 2.06667};
 
-const char* const kZBLElementSymbols[94] = {
+// Frozen effective radii in 1e-4 angstrom. See docs/zbl-radii-v1.md.
+// SHA-256 of the comma-separated ticks: efc7e4f2fb90982d4a00fcbd45b0939b9f48f19e389f3bee58927c9c0808349b
+constexpr int kV1Ticks[] = {
+    2560, 3680, 10640, 7970, 6748, 5832, 5323, 4939, 5120, 5360,
+    12400, 11120, 10080, 9280, 8880, 8240, 7920, 7680, 15680, 13680,
+    11840, 10880, 10720, 9760, 9520, 9280, 8880, 8800, 8960, 9440,
+    9920, 9680, 9680, 9280, 9120, 9360, 16800, 14800, 13040, 12320,
+    11760, 11040, 10240, 10000, 10000, 9600, 10240, 10880, 11360, 11200,
+    11200, 10880, 10640, 10480, 18560, 15680, 14400, 13040, 14080, 13920,
+    13840, 13760, 13440, 13520, 13440, 13360, 13280, 13200, 13120, 13600,
+    12960, 12160, 11680, 10960, 10480, 10320, 9760, 9840, 9920, 10640,
+    11520, 11520, 12080, 11600, 11760, 11360, 17840, 16080, 14880, 14000,
+    13520, 13600, 13680, 13760, 13280, 13280, 13440, 13440, 13200, 13360,
+    13840, 14080, 12880, 12560, 11920, 11440, 11280, 10720, 10320, 10240,
+    9680, 9760, 10880, 11440, 12960, 14000, 13200, 12560,
+};
+static_assert(sizeof(kV1Ticks) / sizeof(*kV1Ticks) == 118, "incomplete ZBL table");
+constexpr const char* kV1Name = "sl-zbl-radii-v1";
+
+const char* const kZBLElementSymbols[118] = {
 	"H",  "He", "Li", "Be", "B",  "C",  "N",  "O",  "F",  "Ne",
 	"Na", "Mg", "Al", "Si", "P",  "S",  "Cl", "Ar", "K",  "Ca",
 	"Sc", "Ti", "V",  "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
@@ -33,7 +53,9 @@ const char* const kZBLElementSymbols[94] = {
 	"Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
 	"Lu", "Hf", "Ta", "W",  "Re", "Os", "Ir", "Pt", "Au", "Hg",
 	"Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
-	"Pa", "U",  "Np", "Pu"};
+	"Pa", "U",  "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
+    "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
+    "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og"};
 
 bool UseTypewiseZBLCutoff(double typewise_cutoff_factor)
 {
@@ -65,9 +87,42 @@ double DefaultZBLOuterCutoff()
 	return 1.4;
 }
 
-double DefaultZBLTypewiseCutoffFactor()
+ZBLRadiusTable ParseZBLRadiusTable(const std::string& name)
 {
-	return 0.7;
+	if (name == kV1Name) return ZBLRadiusTable::V1;
+	if (name == "legacy") return ZBLRadiusTable::Legacy;
+	ERROR("Unknown ZBL radius table: " + name);
+	return ZBLRadiusTable::Legacy;
+}
+
+double DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable table)
+{
+	return table == ZBLRadiusTable::V1 ? 1.0 : 0.7;
+}
+
+double ZBLRadius(int atomic_number, ZBLRadiusTable table)
+{
+	if (table == ZBLRadiusTable::Legacy) return ZBLCovalentRadius(atomic_number);
+	if (table != ZBLRadiusTable::V1 || atomic_number < 1 || atomic_number > 118)
+		ERROR("sl-zbl-radii-v1 requires atomic numbers in [1, 118].");
+	return kV1Ticks[atomic_number - 1] / 10000.0;
+}
+
+void WriteZBLElements(std::ostream& out, const std::vector<int>& numbers, ZBLRadiusTable table)
+{
+	const bool v1 = table == ZBLRadiusTable::V1;
+	if (v1) out << "zbl_radius_table = " << kV1Name << '\n';
+	out << (v1 ? "zbl_atomic_numbers_v2 = {" : "zbl_atomic_numbers = {");
+	for (size_t i = 0; i < numbers.size(); ++i)
+		out << (i ? ", " : "") << numbers[i];
+	out << "}\n";
+	if (v1) {
+		std::ostringstream line;
+		line << "zbl_effective_radii = {" << std::scientific << std::setprecision(15);
+		for (size_t i = 0; i < numbers.size(); ++i)
+			line << (i ? ", " : "") << ZBLRadius(numbers[i], table);
+		out << line.str() << "}\n";
+	}
 }
 
 int ZBLAtomicNumberFromSymbol(const std::string& symbol)
@@ -80,11 +135,11 @@ int ZBLAtomicNumberFromSymbol(const std::string& symbol)
 		digits = digits && std::isdigit(static_cast<unsigned char>(ch));
 	if (digits) {
 		const int atomic_number = std::stoi(token);
-		if (atomic_number < 1 || atomic_number > 94)
-			ERROR("ZBL atomic numbers should be in [1, 94].");
+		if (atomic_number < 1 || atomic_number > 118)
+			ERROR("ZBL atomic numbers should be in [1, 118].");
 		return atomic_number;
 	}
-	for (int i = 0; i < 94; ++i)
+	for (int i = 0; i < 118; ++i)
 		if (token == kZBLElementSymbols[i])
 			return i + 1;
 	ERROR("Unknown ZBL element symbol: " + token);
@@ -113,14 +168,15 @@ double ZBLCovalentRadius(int atomic_number)
 double ZBLTypewiseOuterCutoff(int atomic_number_i,
                               int atomic_number_j,
                               double global_outer_cutoff,
-                              double typewise_cutoff_factor)
+                              double typewise_cutoff_factor,
+                              ZBLRadiusTable table)
 {
-	if (global_outer_cutoff <= 0.0)
+	if (!std::isfinite(global_outer_cutoff) || global_outer_cutoff <= 0.0)
 		ERROR("ZBL outer cutoff should be positive.");
-	if (typewise_cutoff_factor < 0.5)
+	if (!std::isfinite(typewise_cutoff_factor) || typewise_cutoff_factor < 0.5)
 		ERROR("ZBL typewise cutoff factor should be at least 0.5.");
 	const double pair_outer = typewise_cutoff_factor *
-		(ZBLCovalentRadius(atomic_number_i) + ZBLCovalentRadius(atomic_number_j));
+		(ZBLRadius(atomic_number_i, table) + ZBLRadius(atomic_number_j, table));
 	return std::min(global_outer_cutoff, pair_outer);
 }
 
@@ -131,17 +187,18 @@ void FillZBLPairCutoffTables(const std::vector<int>& atomic_numbers,
                              double typewise_cutoff_factor,
                              std::vector<double>& pair_inner_cutoffs,
                              std::vector<double>& pair_outer_cutoffs,
-                             std::vector<double>& pair_outer_sq)
+                             std::vector<double>& pair_outer_sq,
+                             ZBLRadiusTable table)
 {
 	const int species_count = static_cast<int>(atomic_numbers.size());
 	if (species_count <= 0)
 		ERROR("ZBL requires one atomic number per model species.");
-	if (global_inner_cutoff < 0.0)
+	if (!std::isfinite(global_inner_cutoff) || global_inner_cutoff < 0.0)
 		ERROR("ZBL inner cutoff should be non-negative.");
-	if (global_outer_cutoff <= 0.0)
+	if (!std::isfinite(global_outer_cutoff) || global_outer_cutoff <= 0.0)
 		ERROR("ZBL outer cutoff should be positive.");
 	if (typewise_cutoff_enabled) {
-		if (typewise_cutoff_factor < 0.5)
+		if (!std::isfinite(typewise_cutoff_factor) || typewise_cutoff_factor < 0.5)
 			ERROR("ZBL typewise cutoff factor should be at least 0.5.");
 	} else if (global_outer_cutoff <= global_inner_cutoff) {
 		ERROR("ZBL cutoffs should satisfy 0 <= inner < outer.");
@@ -155,7 +212,7 @@ void FillZBLPairCutoffTables(const std::vector<int>& atomic_numbers,
 		if (Zi <= 0)
 			ERROR("ZBL atomic numbers should be positive.");
 		if (typewise_cutoff_enabled)
-			ZBLCovalentRadius(Zi);
+			ZBLRadius(Zi, table);
 		for (int j = 0; j < species_count; ++j) {
 			const int Zj = atomic_numbers[j];
 			if (Zj <= 0)
@@ -164,7 +221,7 @@ void FillZBLPairCutoffTables(const std::vector<int>& atomic_numbers,
 				typewise_cutoff_enabled ? 0.0 : global_inner_cutoff;
 			const double pair_outer = typewise_cutoff_enabled ?
 				ZBLTypewiseOuterCutoff(Zi, Zj, global_outer_cutoff,
-				                       typewise_cutoff_factor) :
+				                       typewise_cutoff_factor, table) :
 				global_outer_cutoff;
 			const size_t pair_index = static_cast<size_t>(i) * species_count + j;
 			pair_inner_cutoffs[pair_index] = pair_inner;
@@ -286,7 +343,8 @@ ZBLPairValue ComputeZBLPair(int atomic_number_i,
                             double distance,
                             double inner_cutoff,
                             double outer_cutoff,
-                            double typewise_cutoff_factor)
+                            double typewise_cutoff_factor,
+                            ZBLRadiusTable table)
 {
 	if (atomic_number_i <= 0 || atomic_number_j <= 0)
 		ERROR("ZBL atomic numbers should be positive.");
@@ -300,7 +358,7 @@ ZBLPairValue ComputeZBLPair(int atomic_number_i,
 	if (UseTypewiseZBLCutoff(typewise_cutoff_factor)) {
 		inner_cutoff = 0.0;
 		outer_cutoff = ZBLTypewiseOuterCutoff(atomic_number_i, atomic_number_j,
-		                                      outer_cutoff, typewise_cutoff_factor);
+		                                      outer_cutoff, typewise_cutoff_factor, table);
 	} else if (outer_cutoff <= inner_cutoff) {
 		ERROR("ZBL cutoffs should satisfy 0 <= inner < outer.");
 	}

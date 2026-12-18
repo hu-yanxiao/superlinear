@@ -59,6 +59,7 @@ bool HasSphericalHarmonicInitOptions(const map<string, string>& opts)
 			"zbl-inner",
 			"zbl-outer",
 			"zbl-typewise-cutoff-factor",
+			"zbl-radius-table",
 				"scaling",
 			"potential-name",
 			"inline-sh-model",
@@ -674,11 +675,13 @@ bool Commands(const string& command, vector<string>& args, map<string, string>& 
 				"    --atomic-energy-weight=<double>: BFGS penalty weight for --atomic-energies.\n"
 			"                                     Default=1e8\n"
 			"    --zbl-elements=<e0,e1,...>: enable fixed ZBL short-range repulsion with\n"
-			"        one element symbol or atomic number per model species.\n"
-			"    --zbl-inner=<double>: fixed-cutoff ZBL inner radius. Default=0.7\n"
+			"        one element per species. Fresh models use sl-zbl-radii-v1 by default.\n"
+			"    --zbl-inner=<double>: set an explicit fixed inner cutoff (e.g. 0.7).\n"
 			"    --zbl-outer=<double>: global ZBL outer cutoff. Default=1.4\n"
-			"    --zbl-typewise-cutoff-factor=<double>: use NEP-style typewise ZBL cutoffs,\n"
-			"        inner=0 and outer_ij=min(zbl_outer, factor*(Rcov_i+Rcov_j)).\n"
+			"    --zbl-radius-table=<sl-zbl-radii-v1|legacy>: enable typewise ZBL.\n"
+			"        The extra factor defaults to 1 for V1 and 0.7 for legacy.\n"
+			"    --zbl-typewise-cutoff-factor=<double>: use typewise ZBL (default V1),\n"
+			"        inner=0 and outer_ij=min(zbl_outer, factor*(rho_i+rho_j)).\n"
 			"    --weighting=<string>: how to weight configuration wtih different sizes\n"
 		"        relative to each other. Default=vibrations. Other=molecules, structures.\n"
 		"    --init-params=same|random: nonlinear parameter initialization. Default=same:\n"

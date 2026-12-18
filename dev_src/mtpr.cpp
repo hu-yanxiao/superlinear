@@ -785,6 +785,21 @@ std::string ReadAssignmentTail(const std::string& line)
 	return TrimCopy(line.substr(pos + 1));
 }
 
+template<typename T>
+void ReadZBLList(std::istream& input, std::vector<T>& values, int count, const std::string& key)
+{
+	if (count < 1) ERROR("Missing ZBL species");
+	char eq, open;
+	if (!(input >> eq >> open) || eq != '=' || open != '{')
+		ERROR("Malformed ZBL list: " + key);
+	values.resize(count);
+	for (int i = 0; i < count; ++i) {
+		char delim;
+		if (!(input >> values[i] >> delim) || delim != (i + 1 == count ? '}' : ','))
+			ERROR("Malformed or wrong-length ZBL list: " + key);
+	}
+}
+
 void ReadIntList(std::ifstream& ifs, std::vector<int>& values, int count)
 {
 	values.assign(count, 0);
@@ -4696,7 +4711,7 @@ void MLMTPR::PruneSpecies(const std::vector<int>& old_species_indices)
 			for (int index : old_species_indices)
 				kept_atomic_numbers.push_back(ZBL().AtomicNumbers()[index]);
 			ConfigureZBL(kept_atomic_numbers, ZBL().InnerCutoff(), ZBL().OuterCutoff(),
-				ZBL().TypewiseCutoffEnabled(), ZBL().TypewiseCutoffFactor());
+				ZBL().TypewiseCutoffEnabled(), ZBL().TypewiseCutoffFactor(), ZBL().RadiusTable());
 		}
 		std::vector<std::string> kept;
 		for (int index : old_species_indices) kept.push_back(scaling_elements_[index]);
@@ -5175,7 +5190,7 @@ void MLMTPR::Load(const string& filename)
 				double zbl_inner = DefaultZBLInnerCutoff();
 				double zbl_outer = DefaultZBLOuterCutoff();
 				bool zbl_typewise = false;
-				double zbl_typewise_factor = DefaultZBLTypewiseCutoffFactor();
+				double zbl_typewise_factor = DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable::Legacy);
 				std::vector<int> zbl_atomic_numbers;
 
 				if (tmpstr != "zbl_inner")
@@ -5199,15 +5214,41 @@ void MLMTPR::Load(const string& filename)
 				ifs.ignore(2);
 				ifs >> zbl_typewise_factor;
 				ifs >> tmpstr;
-				if (tmpstr != "zbl_atomic_numbers")
-					ERROR("ZBL section is missing zbl_atomic_numbers");
-				ReadIntList(ifs, zbl_atomic_numbers, species_count);
-				ifs.ignore(1000, '\n');
+				if (!ifs || !std::isfinite(zbl_inner) || !std::isfinite(zbl_outer)
+				        || !std::isfinite(zbl_typewise_factor))
+					ERROR("Malformed ZBL cutoffs");
+				ZBLRadiusTable table = ZBLRadiusTable::Legacy;
+				if (tmpstr == "zbl_radius_table") {
+					std::string name;
+					char eq;
+					if (!(ifs >> eq >> name) || eq != '=' || !zbl_typewise || zbl_inner != 0.0)
+						ERROR("V1 requires typewise ZBL with zero inner cutoff");
+					table = ParseZBLRadiusTable(name);
+					if (table != ZBLRadiusTable::V1)
+						ERROR("Legacy ZBL files must use the original unversioned header");
+					if (!(ifs >> tmpstr) || tmpstr != "zbl_atomic_numbers_v2")
+						ERROR("Missing zbl_atomic_numbers_v2");
+					ReadZBLList(ifs, zbl_atomic_numbers, species_count, tmpstr);
+					if (!(ifs >> tmpstr) || tmpstr != "zbl_effective_radii")
+						ERROR("Missing zbl_effective_radii");
+					std::vector<double> radii;
+					ReadZBLList(ifs, radii, species_count, tmpstr);
+					for (int i = 0; i < species_count; ++i)
+						if (!std::isfinite(radii[i])
+						    || std::abs(radii[i] - ZBLRadius(zbl_atomic_numbers[i], table)) > 1.e-12)
+							ERROR("ZBL V1 radius disagrees with its atomic number");
+				} else {
+					if (tmpstr != "zbl_atomic_numbers")
+						ERROR("ZBL section is missing zbl_atomic_numbers");
+					ReadZBLList(ifs, zbl_atomic_numbers, species_count, tmpstr);
+				}
 				ConfigureZBL(zbl_atomic_numbers, zbl_inner, zbl_outer,
-				             zbl_typewise, zbl_typewise_factor);
+				             zbl_typewise, zbl_typewise_factor, table);
 				ifs >> tmpstr;
 			}
 		}
+		if (tmpstr.compare(0, 4, "zbl_") == 0)
+			ERROR("Unknown, misplaced or duplicate ZBL field: " + tmpstr);
 		if (tmpstr == "potential_tag")
 		{
 			getline(ifs, tmpstr);
@@ -6964,6 +7005,9 @@ void MLMTPR::Load(const string& filename)
     {
         std::string trailing_line;
         while (std::getline(ifs, trailing_line)) {
+            const size_t start = trailing_line.find_first_not_of(" \t\r");
+            if (start != std::string::npos && trailing_line.compare(start, 4, "zbl_") == 0)
+                ERROR("Duplicate or misplaced ZBL metadata");
             if (trailing_line.find("two_layer_gate_readout_") != std::string::npos)
                 ERROR("Readout metadata must precede species_coeffs and moment_coeffs");
         }
@@ -7479,14 +7523,7 @@ void MLMTPR::Save(const string& filename)
 		    << (zbl.TypewiseCutoffEnabled() ? "true" : "false") << '\n';
 		ofs << "zbl_typewise_cutoff_factor = "
 		    << zbl.TypewiseCutoffFactor() << '\n';
-		ofs << "zbl_atomic_numbers = {";
-		const std::vector<int>& atomic_numbers = zbl.AtomicNumbers();
-		for (size_t i = 0; i < atomic_numbers.size(); ++i) {
-			if (i != 0)
-				ofs << ", ";
-			ofs << atomic_numbers[i];
-		}
-		ofs << "}\n";
+		WriteZBLElements(ofs, zbl.AtomicNumbers(), zbl.RadiusTable());
 	}
 	if (is_sh_potential_)
 	{

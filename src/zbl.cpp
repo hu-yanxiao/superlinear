@@ -41,7 +41,7 @@ ZBLPotential::ZBLPotential()
 	  outer_cutoff_(DefaultZBLOuterCutoff()),
 	  max_outer_cutoff_(DefaultZBLOuterCutoff()),
 	  typewise_cutoff_enabled_(false),
-	  typewise_cutoff_factor_(DefaultZBLTypewiseCutoffFactor())
+	  typewise_cutoff_factor_(DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable::Legacy))
 {
 }
 
@@ -88,7 +88,8 @@ void ZBLPotential::Clear()
 	outer_cutoff_ = DefaultZBLOuterCutoff();
 	max_outer_cutoff_ = DefaultZBLOuterCutoff();
 	typewise_cutoff_enabled_ = false;
-	typewise_cutoff_factor_ = DefaultZBLTypewiseCutoffFactor();
+	radius_table_ = ZBLRadiusTable::Legacy;
+	typewise_cutoff_factor_ = DefaultZBLTypewiseCutoffFactor(radius_table_);
 	pair_inner_cutoffs_.clear();
 	pair_outer_cutoffs_.clear();
 	pair_outer_sq_.clear();
@@ -99,16 +100,17 @@ void ZBLPotential::Configure(const std::vector<int>& atomic_numbers,
                              double inner_cutoff,
                              double outer_cutoff,
                              bool typewise_cutoff_enabled,
-                             double typewise_cutoff_factor)
+                             double typewise_cutoff_factor,
+                             ZBLRadiusTable table)
 {
 	if (atomic_numbers.empty())
 		ERROR("ZBL requires one atomic number per model species.");
-	if (inner_cutoff < 0.0)
+	if (!std::isfinite(inner_cutoff) || inner_cutoff < 0.0)
 		ERROR("ZBL inner cutoff should be non-negative.");
-	if (outer_cutoff <= 0.0)
+	if (!std::isfinite(outer_cutoff) || outer_cutoff <= 0.0)
 		ERROR("ZBL outer cutoff should be positive.");
 	if (typewise_cutoff_enabled) {
-		if (typewise_cutoff_factor < 0.5)
+		if (!std::isfinite(typewise_cutoff_factor) || typewise_cutoff_factor < 0.5)
 			ERROR("ZBL typewise cutoff factor should be at least 0.5.");
 	} else if (outer_cutoff <= inner_cutoff) {
 		ERROR("ZBL cutoffs should satisfy 0 <= inner < outer.");
@@ -117,7 +119,7 @@ void ZBLPotential::Configure(const std::vector<int>& atomic_numbers,
 		if (atomic_number <= 0)
 			ERROR("ZBL atomic numbers should be positive.");
 		if (typewise_cutoff_enabled)
-			ZBLCovalentRadius(atomic_number);
+			ZBLRadius(atomic_number, table);
 	}
 
 	atomic_numbers_ = atomic_numbers;
@@ -125,10 +127,11 @@ void ZBLPotential::Configure(const std::vector<int>& atomic_numbers,
 	outer_cutoff_ = outer_cutoff;
 	typewise_cutoff_enabled_ = typewise_cutoff_enabled;
 	typewise_cutoff_factor_ = typewise_cutoff_factor;
+	radius_table_ = typewise_cutoff_enabled ? table : ZBLRadiusTable::Legacy;
 	FillZBLPairCutoffTables(atomic_numbers_, inner_cutoff, outer_cutoff,
 	                        typewise_cutoff_enabled_,
 	                        typewise_cutoff_enabled_ ? typewise_cutoff_factor_ : 0.0,
-	                        pair_inner_cutoffs_, pair_outer_cutoffs_, pair_outer_sq_);
+	                        pair_inner_cutoffs_, pair_outer_cutoffs_, pair_outer_sq_, radius_table_);
 	max_outer_cutoff_ = 0.0;
 	for (double pair_outer : pair_outer_cutoffs_)
 		max_outer_cutoff_ = std::max(max_outer_cutoff_, pair_outer);

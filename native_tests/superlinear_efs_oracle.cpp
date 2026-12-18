@@ -29,7 +29,7 @@ void write_record(const char* model, const char* path) {
         const auto& ids=z.AtomicNumbers();
         std::vector<double> inner,outer,outer_sq;
         FillZBLPairCutoffTables(ids,z.InnerCutoff(),z.OuterCutoff(),
-            z.TypewiseCutoffEnabled(),z.TypewiseCutoffFactor(),inner,outer,outer_sq);
+            z.TypewiseCutoffEnabled(),z.TypewiseCutoffFactor(),inner,outer,outer_sq,z.RadiusTable());
         const Neighborhoods graph(c,z.MaxOuterCutoff());
         for (int i=0;i<c.size();++i) {
             const auto& nb=graph[i];
