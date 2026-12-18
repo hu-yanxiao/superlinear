@@ -360,7 +360,10 @@ def main():
     run("prune-reload", "roundtrip-model-dev", pruned, out / "prune-reloaded.sus2")
     assert (
         "scaling_elements = {O}" in pruned.read_text()
-        and "zbl_atomic_numbers = {8}" in pruned.read_text()
+        and "zbl_radius_table = sl-zbl-radii-v1" in pruned.read_text()
+        and "zbl_atomic_numbers_v2 = {8}" in pruned.read_text()
+        and "zbl_atomic_numbers =" not in pruned.read_text()
+        and "zbl_effective_radii" in pruned.read_text()
     )
     if a.old_binary:
         run(
