@@ -191,6 +191,13 @@ void low_harmonics(const std::array<double,3>& edge,double r,int L,std::vector<d
 }
 double at(const std::vector<double>& v,int i,double fallback=0) { return i>=0&&i<int(v.size())?v[i]:fallback; }
 }
+static bool effect_option(const char* name){
+  const char* value=std::getenv(name);
+  if(value && std::string(value)!="0" && std::string(value)!="1")
+   throw std::runtime_error(std::string(name)+" must be 0 or 1");
+  return !value || std::string(value)=="1";
+}
+
 Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.min_dist,m.max_dist,m.radial_size,m.scaling,m.text("radial_cutoff_type","legacy"),m.integer("radial_cutoff_p",5),m.angular_max_dist,m.kmax) {
  m.validate(); gated_=m.boolean("two_layer_gate_enabled");
  gate_rank_=m.integer("two_layer_gate_k_rank"); outer_rank_=m.boolean("outer_k_rank1_enabled")?m.integer("outer_k_rank",1):0;
@@ -212,12 +219,6 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  dir_joint_=m.directional_joint();
  pure_=mix_ || m.text("outer_radial_mode")=="pure-matrix";mixing_=m.text("two_layer_gate_radial_mixing","none")=="full";
  adaptive_mode_=adaptive_mix || m.text("outer_radial_mode")=="adaptive-coefficients";feature_width_=gated_?m.radial_funcs:0;
- const auto effect_option=[](const char* name){
-  const char* value=std::getenv(name);
-  if(value && std::string(value)!="0" && std::string(value)!="1")
-   throw std::runtime_error(std::string(name)+" must be 0 or 1");
-  return !value || std::string(value)=="1";
- };
  mix_banks_allowed_=effect_option("SUS2_SL_MIX_BANKS");
  mix_lanes_allowed_=effect_option("SUS2_SL_MIX_LANES");
  mix_reduce_=effect_option("SUS2_SL_CPU_FAST") && effect_option("SUS2_SL_MIX_REDUCE") && m.lmax<=4;
@@ -364,6 +365,9 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
  if(blocked_mix_)blocked_mix_->configure(m,s,n);
  if(mix_) {
    mix_->configure(m,s,n);
+   mix_contiguous_=mix_reduce_ && outer_rank_>=4 && outer_rank_<=16 &&
+     (!adaptive_ || (m!=RadialTableMode::Direct && !dir_lmax_ && !adaptive_->has_tensor() && mix_->outer_stride()<=65)) &&
+     effect_option("SUS2_SL_MIX_CHANNEL_SIMD");
    const auto option=std::getenv("SUS2_SL_CPU_FAST");
    bool pack=false;
 #if defined(SUS2_SL_MKL_ILP64) || defined(SUS2_SL_CBLAS)
@@ -660,6 +664,106 @@ void Kernel::directional_reverse(const Edge&e,double r,const double* y,const dou
 
 #include "sus2_sl_cross_batch.inc"
 
+// A full set of output channels shares the same harmonic and radial
+// source row. Lane order is n,o locally and o,n on the wire.
+static void reorder_adaptive_columns(double* values,int atoms,int L,int O,int N,bool reverse,
+                                     const unsigned char* active) {
+ alignas(64) double tmp[64*16];
+ for(int i=0;i<atoms;++i){
+  if(active && !active[i])continue;
+  for(int l=0;l<L;++l){
+   auto* q=values+(std::size_t(i)*L+l)*O*N;
+   if(reverse)for(int o=0;o<O;++o)for(int t=0;t<N;++t)tmp[o*N+t]=q[t*O+o];
+   else for(int t=0;t<N;++t)for(int o=0;o<O;++o)tmp[t*O+o]=q[o*N+t];
+   std::copy_n(tmp,std::size_t(O)*N,q);
+  }
+ }
+}
+
+template<int Channels,bool Reverse,bool AdaptiveMix>
+static inline void contract_output_channels(
+ int rank,int width,int l,int L,int H,const double* __restrict values,const double* __restrict slopes,
+ double* __restrict direction_adj,
+ const std::array<double,4>* __restrict coeff,double* __restrict gate_adj,
+ const double* __restrict signals,double* __restrict signals_adj,bool shared,
+ const double* __restrict y,const double* __restrict dy,const double* __restrict d,
+ double r,double* __restrict row,double* __restrict gradient) {
+ const int O=Channels?Channels:rank;
+ const int nm=2*l+1;
+ const int base=O*(H-l*l);
+ alignas(64) double val[16]={},slope[16]={},seed[16]={};
+ if(Reverse)for(int a=0;a<O;++a){
+  const auto* h=row+base-(a+1)*nm;
+  for(int j=0;j<nm;++j)seed[a]+=h[j]*y[j];
+ }
+ if(AdaptiveMix){
+  for(int a=0;a<O;++a){
+   val[a]=values[a];
+   if(Reverse)slope[a]=slopes[a];
+  }
+  for(int lane=0;lane<width-1;++lane){
+   const int start=(lane+1)*O;
+   if(shared){
+    const double signal=signals[lane];
+    double g=0.;
+    #pragma omp simd reduction(+:g)
+    for(int a=0;a<O;++a){
+     val[a]+=signal*values[start+a];
+     if(Reverse){
+      slope[a]+=signal*slopes[start+a];
+      g+=seed[a]*values[start+a];
+     }
+    }
+    if(Reverse)signals_adj[lane]+=g;
+   }else{
+    #pragma omp simd
+    for(int a=0;a<O;++a){
+     const int pos=lane*O+a;
+     const double signal=signals[pos];
+     val[a]+=signal*values[start+a];
+     if(Reverse){
+      slope[a]+=signal*slopes[start+a];
+      signals_adj[pos]+=seed[a]*values[start+a];
+     }
+    }
+   }
+  }
+ }else{
+  for(int k=0;k<width;++k){
+   const int mu=k*L+l,idx=k*O;
+   const auto& c=coeff[mu];
+   const double signal=c[0]*c[3],coupling=c[0]*c[2];
+   double g=0.;
+   #pragma omp simd reduction(+:g)
+   for(int a=0;a<O;++a){
+    const double v=values[idx+a];
+    val[a]+=signal*v;
+    if(Reverse){
+     slope[a]+=signal*slopes[idx+a];
+     g+=seed[a]*coupling*v;
+    }
+   }
+   if(Reverse){
+    gate_adj[mu]+=g;
+    if(direction_adj)direction_adj[k]+=g;
+   }
+  }
+ }
+ if(Reverse){
+  double da[9]{},dr=0.;
+  for(int a=0;a<O;++a){
+   dr+=seed[a]*slope[a];
+   const auto* h=row+base-(a+1)*nm;
+   for(int j=0;j<nm;++j)da[j]+=val[a]*h[j];
+  }
+  for(int q=0;q<3;++q)gradient[q]+=dr*d[q]/r;
+  for(int j=0;j<nm;++j)for(int q=0;q<3;++q)gradient[q]+=da[j]*dy[3*j+q];
+ }else for(int a=0;a<O;++a){
+  auto* h=row+base-(a+1)*nm;
+  for(int j=0;j<nm;++j)h[j]+=val[a]*y[j];
+ }
+}
+
 template<bool Gate,bool Reverse,bool AdaptiveMix>
 void Kernel::mix_edges(std::size_t offset,std::size_t count){
  const Edge* list=offset?edges_.data()+offset:edges_.data();
@@ -798,6 +902,26 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
       dr+=dv*slopes[idx];
      }
      pull(l,dr,da);
+    }
+    continue;
+   }
+   if(!Gate && mix_contiguous_){
+    const bool shared=AdaptiveMix && !adaptive_->mix_projection_start(0,1);
+    for(int l=first;l<last;++l){
+     const auto src=AdaptiveMix?std::size_t(e.j)*pw+adaptive_->mix_projection_start(l,0):0;
+     const int row_offset=(l-first)*stride*rank;
+     const auto run=[&](auto channels){
+      contract_output_channels<decltype(channels)::value,Reverse,AdaptiveMix>(
+        rank,stride,l,L,H,values+row_offset,Reverse?slopes+row_offset:nullptr,
+        !AdaptiveMix && Reverse && dir_lmax_?dir_seed_.data()+l*stride:nullptr,
+        edge_coeff_scratch_.data(),!AdaptiveMix && Reverse?gate_adj_.data()+e.j*F:nullptr,
+        AdaptiveMix?adaptive_projected_.data()+src:nullptr,
+        AdaptiveMix && Reverse?adaptive_projected_adj_.data()+src:nullptr,shared,
+        y+l*l,Reverse?dy+3*l*l:nullptr,e.d.data(),r,row,gradient.data());
+     };
+     if(rank==8)run(std::integral_constant<int,8>{});
+     else if(rank==16)run(std::integral_constant<int,16>{});
+     else run(std::integral_constant<int,0>{});
     }
     continue;
    }
@@ -1593,6 +1717,12 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
   adaptive_->project_cloud(int(types_.size()),active.data(),types_.data(),gate_.data(),
        projected.data(),nullptr,nullptr,projection_batch_);
  }
+ const bool transpose=adaptive_ && mix_contiguous_ && adaptive_->mix_projection_start(0,1);
+ const auto reorder=[&](std::vector<double>& buffer,bool restore){
+  reorder_adaptive_columns(buffer.data(),int(types_.size()),model_.lmax+1,outer_rank_,mix_->outer_stride()-1,
+                           restore,adaptive_projected_comm_?nullptr:active.data());
+ };
+ if(transpose)reorder(projected,false);
  if(effect_source_cache_){
   for(const auto&e:edges_)if(!effect_source_ready_[e.j]){
    const std::size_t row=std::size_t(e.j)*F,type=std::size_t(types_[e.j])*F;
@@ -1721,6 +1851,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,true>(e,v,d,s);std::array<double,3>g{{0,0,0}};for(std::size_t b=0;b<v.size();++b){double adj=outer_adj_[e.i*M+outer_begin_+b];if(gated_)for(int mu=0;mu<F;++mu)gate_adj_[e.j*F+mu]+=adj*s[b*F+mu];for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];}add_force(partial_,e,g);}
  if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_reverse(k,0);
  }
+ if(transpose){reorder(projected,true);reorder(projected_adj,true);}
  // Reduce to the original q-width signal before the existing reverse MPI exchange.
  if(PW && !adaptive_projected_comm_){
   adaptive_->project_cloud(int(types_.size()),active.data(),types_.data(),gate_.data(),
