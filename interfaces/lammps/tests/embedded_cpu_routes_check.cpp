@@ -138,6 +138,16 @@ void check(const Model& m,const char* capacity,bool table,bool blocks,bool share
   for(int i=0;i<(stream?9:(window?8:5));++i) {
     const int n=i==2?7:(i==5?73:(i==6?31:32));
     auto f=frame(m,n,i==5?49:(i==6?11:(i%2?2:n+3)),i==4,spacing);
+    if(i==3 && !table && m.directional_channels_cross()) {
+      // Reuse a live bank for a 128-row projection and a one-edge tail.
+      // The last active row can drop to monopole only on a split cutoff.
+      f=frame(m,43,3,false,spacing);
+      const double rc=m.angular_max_dist;
+      f.edges[126].d={0.,0.,std::nextafter(rc,0.)};
+      f.edges[127]={42,f.n,{0.,m.max_dist,0.}};
+      f.edges[128]={42,f.n,{.5*(rc+m.max_dist),0.,0.}};
+      if(rc==m.max_dist)f.edges[128].d={.57*rc,-.32*rc,.49*rc};
+    }
     if(i==5) {
       f.edges.erase(std::remove_if(f.edges.begin(),f.edges.end(),
           [](const Edge& e){return e.i%13==4 || (e.i%5==3 && e.j%4);}),f.edges.end());
