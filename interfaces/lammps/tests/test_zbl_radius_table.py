@@ -69,6 +69,8 @@ int main() {
   reject(legacy);
   legacy[3]="zbl_typewise_cutoff_enabled=false";
   check(!read(legacy).typewise && !read(legacy).v1,"fixed");
+  legacy[4]="zbl_typewise_cutoff_factor=0";
+  check(!read(legacy).typewise && read(legacy).factor==0.,"fixed ignores typewise factor");
   check(!read({}).enabled && !read({"zbl_enabled=false"}).enabled, "off");
   std::ostringstream z,r,s;
   z << "zbl_atomic_numbers_v2={";
