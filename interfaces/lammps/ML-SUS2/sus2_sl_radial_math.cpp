@@ -87,7 +87,7 @@ bool AnyRadialBasis::InferenceKnots(const std::vector<InferenceKey>& keys,
 	const std::size_t n=keys.size(), width=2*std::size_t(rb_size);
 	std::vector<HermiteTable*> tabs;
 	tabs.reserve(n);
-	bool eligible=n>2;
+	bool eligible=n>2, have_grid=false;
 	for (auto& q:keys) {
 		// Match RB_CalcForCutoff. An asymmetric channel must remain distinct.
 		int k=split_cutoff_enabled_&&!channel_dependent_warp_?0:q.k;
@@ -96,8 +96,16 @@ bool AnyRadialBasis::InferenceKnots(const std::vector<InferenceKey>& keys,
 		const auto p=inference_tables_.find(key);
 		if (p==inference_tables_.end()) return false;
 		auto& t=p->second;
-		if (t.knots.empty() && !t.panel) return false;
-		if (!tabs.empty() && (intervals!=t.intervals || step!=t.step)) return false;
+		if (t.knots.empty() && !t.panel) {
+			// No storage was admitted for this key. Its value remains
+			// analytical even when other channels have Hermite knots.
+			if (!t.memory_rejected) return false;
+			tabs.push_back(nullptr);
+			eligible=false;
+			continue;
+		}
+		if (have_grid && (intervals!=t.intervals || step!=t.step)) return false;
+		have_grid=true;
 		intervals=t.intervals;
 		step=t.step;
 		eligible=eligible && t.pitch==0;
@@ -126,6 +134,7 @@ bool AnyRadialBasis::InferenceKnots(const std::vector<InferenceKey>& keys,
 		}
 	}
 	for (std::size_t i=0;i<n;++i) {
+		if (!tabs[i]) {out[i]={nullptr,0};continue;}
 		auto& t=*tabs[i];
 		if (!t.pitch) t.pitch=width;
 		out[i]={t.data(),t.pitch};

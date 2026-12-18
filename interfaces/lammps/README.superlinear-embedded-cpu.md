@@ -247,8 +247,17 @@ up to eight independent ordered edges at once for the legacy cutoff and
 both SSS warps (L through 4, up to 128 radial functions and the basis limit
 in `fast_ops::kMaxFastR`). The pullback batches eight neighbors of one
 receiver and accumulates a single seed per harmonic before applying its
-derivative. Other dimensions and incomplete batches use the scalar path.
+derivative. Larger dimensions and incomplete gate batches use the scalar path.
 Each periodic image keeps its own displacement and force contribution.
+
+In table mode these same basis lanes can evaluate known capacity misses
+and distances below the first knot. Within a tile of complete centers,
+the probe reads only previously resolved keys. A partial group keeps its
+analytical values and slopes for rejected channels and replaces table hits
+with their normal Hermite interpolants. Unseen and invalid grids follow
+the original admission and validation order. This leaves the spacing,
+interpolation, allocation policy and memory, domain and invalid counters
+unchanged. No new edge records are allocated for the fallback.
 
 For direct Effect mix with the packed graph, a single thread, at least 16
 owned centers and eligible grouped radial blocks, the kernel switches to an
@@ -257,8 +266,7 @@ the step cache. The window must cover a complete batch. Each batch finishes
 its local energy and adjoints before its outer records are reused. Gate
 records still use the global edge order across MPI exchanges. Identical
 asymmetric inner and outer warps can retain a prefix for joint evaluation.
-The same outer window is available in table mode if the full outer
-interpolants would exceed 1 MiB. For an eligible shared single-cutoff
+Table mode keeps its normal cache layout. For an eligible shared single-cutoff
 Effect mix table with 4, 8 or 16 outputs, the kernel keeps contiguous
 interpolated output rows through the contraction. A partially covered
 batch uses the ordinary table or direct fallback as a unit. The spacing,
@@ -293,7 +301,8 @@ A value of 1 cannot override a model or memory constraint.
 | `SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE` | Full linear Adaptive coefficient cache |
 | `SUS2_SL_ADAPTIVE_TABLE_BATCH` | Bind qualified ordinary Adaptive tables by shell |
 | `SUS2_SL_ADAPTIVE_TILES` | Reuse ordinary Adaptive outer basis slots over complete centers |
-| `SUS2_SL_ADAPTIVE_LANES` | Batch ordinary Adaptive gate and outer radial evaluations in direct mode |
+| `SUS2_SL_ADAPTIVE_LANES` | Batch ordinary Adaptive direct radial evaluations, including eligible table misses |
+| `SUS2_SL_ADAPTIVE_MISSES` | Batch known capacity and sub-grid misses within ordinary Adaptive table tiles |
 | `SUS2_SL_ADAPTIVE_PULL` | Batch ordinary Adaptive inner harmonic adjoints on cached direct or table edges |
 | `SUS2_SL_EFFECT_SOURCE_CACHE` | Per-source Effect modulation |
 | `SUS2_SL_EFFECT_FORWARD_STREAM` | Streaming Effect moments |

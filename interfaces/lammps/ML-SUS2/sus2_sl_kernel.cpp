@@ -233,6 +233,8 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
     m.radial_funcs<=kAdaptiveLaneF && gate_type_.size()==std::size_t(m.species_count)*m.radial_funcs &&
     effect_option("SUS2_SL_ADAPTIVE_PULL");
  adaptive_tiles_allowed_=adaptive_fast_ && !mixing_ && effect_option("SUS2_SL_ADAPTIVE_TILES");
+ adaptive_misses_=adaptive_lanes_ && outer_rank_>0 && outer_rank_<=m.kmax &&
+    effect_option("SUS2_SL_ADAPTIVE_MISSES");
  adaptive_same_scale_=adaptive_fast_ && outer_rank_>0 && outer_rank_<=m.kmax && (gate_scal_.empty() || gate_scal_==scal_);
  const bool effect=gated_ && !adaptive_mode_ && (!pure_ || mix_);
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
@@ -1018,15 +1020,16 @@ void Kernel::prepare_edge_coefficients(const Edge&e){
 // endpoints can have unrelated species and need not share the same receiver.
 // Only the warp, recurrence and radial contraction are batched. Accumulation
 // into receiver moments and all force/virial reductions remain in edge order.
-template<bool OuterOnly>
-void Kernel::prefill_adaptive_gate(std::size_t first) {
+template<bool OuterOnly,bool Scatter>
+void Kernel::prefill_adaptive_gate(std::size_t first,const std::size_t* ids,int cnt) {
+ static_assert(OuterOnly || !Scatter,"Only outer bases can use scattered records");
  const Model& m=model_;
  const int L=m.lmax+1, F=m.radial_funcs, R=m.radial_size, C=m.species_count;
- const auto& scale=gate_scal_.empty()?scal_:gate_scal_;
+ const auto& scale=OuterOnly || gate_scal_.empty()?scal_:gate_scal_;
  const std::size_t capacity=!step_fixed_ready_.empty() && step_adaptive_width_ ?
      step_adaptive_radial_.size()/step_adaptive_width_:0;
  if(!OuterOnly && adaptive_same_scale_ && first<capacity && first+8>capacity)return;
- const bool outer=adaptive_same_scale_ && (OuterOnly || first<capacity);
+ const bool outer=OuterOnly || (adaptive_same_scale_ && first<capacity);
  const auto& coeff=gate_radial_.empty()?m.radial_coeffs:gate_radial_;
  const int stride=gate_radial_.empty()?R+C:R;
  const bool split=m.angular_max_dist!=m.max_dist;
@@ -1036,7 +1039,7 @@ void Kernel::prefill_adaptive_gate(std::size_t first) {
  int pair[8];
  double *val[8],*der[8];
  for(int p=0;p<8;++p) {
-  const auto& e=edges_[first+p];
+  const auto& e=edges_[Scatter ? ids[p<cnt?p:0] : first+p];
   double r2=0.;for(double x:e.d)r2+=x*x;
   r[p]=std::sqrt(r2);
   if(!(r[p]>0.))throw std::runtime_error("distributed EFS neighborhood contains an invalid source or distance");
@@ -1058,15 +1061,15 @@ void Kernel::prefill_adaptive_gate(std::size_t first) {
   if(outer && k<outer_rank_){
    const int shell=scaling_mode_==2?int(l>0 && split):l;
    if(shell==l){
-    for(int p=0;p<8;++p){
+    for(int p=0;p<(Scatter?cnt:8);++p){
      const auto id=first+p;
-     const auto slot=OuterOnly?id%capacity:id;
+     const auto slot=Scatter ? ids[p]-first : (OuterOnly?id%capacity:id);
      val[p]=step_adaptive_radial_.data()+slot*step_adaptive_width_
             +std::size_t(2)*R*(shell*outer_rank_+k);
      der[p]=val[p]+R;
     }
-    fast_ops::transpose_Nx8_to_8xN(rb,8,R,val);
-    fast_ops::transpose_Nx8_to_8xN(dr,8,R,der);
+    fast_ops::transpose_Nx8_to_8xN(rb,Scatter?cnt:8,R,val);
+    fast_ops::transpose_Nx8_to_8xN(dr,Scatter?cnt:8,R,der);
    }
   }
   if(OuterOnly)continue;
@@ -1616,7 +1619,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
   return step_adaptive_radial_.data()+slot*step_adaptive_width_;
  };
  std::size_t extra=0;
- const auto adaptive_forward=[&](std::size_t id,std::size_t first){
+ const auto adaptive_forward=[&](std::size_t id,std::size_t first,bool analytical=false){
   const auto& e=edges_[id];
   double* cache=adaptive_cache(id,first);
   bool ready=prefilled && (id<capacity || id<extra);
@@ -1625,7 +1628,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
    double dist;
    if(md)dist=md->distance;
    else {double r2=0;for(double x:e.d)r2+=x*x;dist=std::sqrt(r2);}
-   ready=radial_.eval_adaptive_tables(dist,types_[e.i],types_[e.j],cache,step_adaptive_width_);
+   ready=radial_.eval_adaptive_tables(dist,types_[e.i],types_[e.j],cache,step_adaptive_width_,analytical);
   }
   auto* moments=outer_moments_.data()+e.i*M+outer_begin_;
   adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
@@ -1661,7 +1664,31 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
      extra=std::max(first,capacity);
      for(;extra+8<=stop;extra+=8)prefill_adaptive_gate<true>(extra);
     }
-    for(auto k=first;k<stop;++k)adaptive_forward(k,first);
+    if(Frozen && adaptive_misses_ && radial_.has_adaptive_fallbacks()){
+     // Group existing capacity or domain misses within a bounded tile.
+     // The normal loop still performs all first requests and all moment
+     // accumulations in edge order. No table hit becomes a direct result.
+     constexpr std::size_t batch=128;
+     for(auto start=first;start<stop;start+=batch){
+      const auto end=std::min(stop,start+batch);
+      bool ready[batch]={};
+      std::size_t ids[8];
+      int count=0;
+      for(auto k=start;k<end;++k){
+       const auto& e=edges_[k];
+       const auto* md=edge_metadata(e);
+       double r;
+       if(md)r=md->distance;
+       else {double r2=0.;for(double x:e.d)r2+=x*x;r=std::sqrt(r2);}
+       if(!radial_.adaptive_table_miss(r,types_[e.i],types_[e.j]))continue;
+       ready[k-start]=true;
+       ids[count++]=k;
+       if(count==8){prefill_adaptive_gate<true,true>(first,ids);count=0;}
+      }
+      if(count)prefill_adaptive_gate<true,true>(first,ids,count);
+      for(auto k=start;k<end;++k)adaptive_forward(k,first,ready[k-start]);
+     }
+    }else for(auto k=first;k<stop;++k)adaptive_forward(k,first);
    }else{
     prepare_mix_tile(first,stop-first);
     if(adaptive_mode_)mix_edges<false,false,true>(first,stop-first);

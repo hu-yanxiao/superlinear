@@ -175,8 +175,9 @@ class Kernel {
   std::size_t adaptive_tile_rows_=0;
   bool adaptive_pull_lanes_=false;
   bool pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const;
-  bool adaptive_asym_=false,adaptive_lanes_=false;
-  template<bool OuterOnly> void prefill_adaptive_gate(std::size_t first);
+  bool adaptive_asym_=false,adaptive_lanes_=false,adaptive_misses_=false;
+  template<bool OuterOnly,bool Scatter=false>
+  void prefill_adaptive_gate(std::size_t first,const std::size_t* ids=nullptr,int cnt=8);
   bool adaptive_fast_=false,adaptive_same_scale_=false;
   bool profile_enabled_=false;
   std::array<double,5> outer_profile_{};
