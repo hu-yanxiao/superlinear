@@ -376,10 +376,11 @@ void AnyLocalMLIP::ConfigureZBL(const std::vector<int>& atomic_numbers,
                                 double inner_cutoff,
                                 double outer_cutoff,
                                 bool typewise_cutoff_enabled,
-                                double typewise_cutoff_factor)
+                                double typewise_cutoff_factor,
+                                ZBLRadiusTable table)
 {
 	zbl_potential_.Configure(atomic_numbers, inner_cutoff, outer_cutoff,
-	                         typewise_cutoff_enabled, typewise_cutoff_factor);
+	                         typewise_cutoff_enabled, typewise_cutoff_factor, table);
 	zbl_evaluation_enabled_ = true;
 }
 

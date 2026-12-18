@@ -109,7 +109,8 @@ public:
 	void ClearZBL();
 	void ConfigureZBL(const std::vector<int>& atomic_numbers, double inner_cutoff,
 	                  double outer_cutoff, bool typewise_cutoff_enabled,
-	                  double typewise_cutoff_factor);
+	                  double typewise_cutoff_factor,
+	                  ZBLRadiusTable table = ZBLRadiusTable::V1);
 	void SetZBLEvaluationEnabled(bool enabled);
 	bool ZBLEvaluationEnabled() const;
 

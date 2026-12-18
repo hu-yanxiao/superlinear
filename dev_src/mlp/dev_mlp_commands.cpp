@@ -2665,7 +2665,8 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"         --second-layer-gate-mode=mu-body-linear-combo|mu-scalar-full,\n"
 				"         --two-layer-residual (rejected by mu-body-order gate models),\n"
 			"         --zbl-elements=<...>, --zbl-inner=<r>, --zbl-outer=<r>,\n"
-			"         --zbl-typewise-cutoff-factor=<factor>\n"
+			"         --zbl-radius-table=<sl-zbl-radii-v1|legacy>,\n"
+			"         --zbl-typewise-cutoff-factor=<factor> (V1 default 1, legacy 0.7)\n"
 		) {
 		if (args.size() != 1) {
 			std::cout << "mlp-sus2 init-sh: 1 output .sus2 argument is required\n";

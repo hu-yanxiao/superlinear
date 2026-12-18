@@ -228,7 +228,8 @@ struct ZBLTrainOptions {
 	double inner = DefaultZBLInnerCutoff();
 	double outer = DefaultZBLOuterCutoff();
 	bool typewise = false;
-	double typewise_factor = DefaultZBLTypewiseCutoffFactor();
+	ZBLRadiusTable radius_table = ZBLRadiusTable::Legacy;
+	double typewise_factor = DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable::Legacy);
 	std::vector<int> atomic_numbers;
 };
 
@@ -243,6 +244,7 @@ bool HasAnyZBLOption(const std::map<std::string, std::string>& opts)
 	return HasOption(opts, "zbl-elements")
 	    || HasOption(opts, "zbl-inner")
 	    || HasOption(opts, "zbl-outer")
+	    || HasOption(opts, "zbl-radius-table")
 	    || HasOption(opts, "zbl-typewise-cutoff-factor");
 }
 
@@ -265,11 +267,17 @@ ZBLTrainOptions ParseZBLTrainOptions(const std::map<std::string, std::string>& o
 		ERROR("--zbl-inner should be finite and non-negative.");
 	if (!std::isfinite(zbl.outer) || zbl.outer <= 0.0)
 		ERROR("--zbl-outer should be finite and positive.");
-	zbl.typewise = HasOption(opts, "zbl-typewise-cutoff-factor");
+	const bool explicit_table = HasOption(opts, "zbl-radius-table");
+	const bool explicit_factor = HasOption(opts, "zbl-typewise-cutoff-factor");
+	zbl.typewise = explicit_table || explicit_factor || !HasOption(opts, "zbl-inner");
 	if (zbl.typewise) {
-		zbl.typewise_factor =
-			ParseStrictDoubleOption(opts.find("zbl-typewise-cutoff-factor")->second,
-			                        "--zbl-typewise-cutoff-factor");
+		zbl.radius_table = explicit_table ? ParseZBLRadiusTable(opts.at("zbl-radius-table"))
+		                                 : ZBLRadiusTable::V1;
+		for (int z : zbl.atomic_numbers) ZBLRadius(z, zbl.radius_table);
+		zbl.typewise_factor = explicit_factor ?
+			ParseStrictDoubleOption(opts.at("zbl-typewise-cutoff-factor"),
+			                        "--zbl-typewise-cutoff-factor")
+			: DefaultZBLTypewiseCutoffFactor(zbl.radius_table);
 		if (!std::isfinite(zbl.typewise_factor) || zbl.typewise_factor < 0.5)
 			ERROR("--zbl-typewise-cutoff-factor should be finite and >= 0.5.");
 	} else if (zbl.outer <= zbl.inner) {
@@ -540,6 +548,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"zbl-inner",
 			"zbl-outer",
 			"zbl-typewise-cutoff-factor",
+			"zbl-radius-table",
 			"scaling",
 		"potential-name",
 				"inline-sh-model",
@@ -2345,11 +2354,23 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	if (zbl_options.enabled) {
 		if (static_cast<int>(zbl_options.atomic_numbers.size()) != mtpr.species_count)
 			ERROR("--zbl-elements count should match species_count");
-		mtpr.ConfigureZBL(zbl_options.atomic_numbers,
-		                  zbl_options.inner,
-		                  zbl_options.outer,
-		                  zbl_options.typewise,
-		                  zbl_options.typewise_factor);
+		if (mtpr.HasZBL()) {
+			// Restating the elements of a fitted potential must not change its reference.
+			const ZBLPotential& previous = mtpr.ZBL();
+			const bool has_table = HasOption(opts, "zbl-radius-table");
+			const bool has_factor = HasOption(opts, "zbl-typewise-cutoff-factor");
+			if (previous.AtomicNumbers() != zbl_options.atomic_numbers
+			    || (HasOption(opts, "zbl-outer") && std::abs(previous.OuterCutoff() - zbl_options.outer) > 1e-12)
+			    || (HasOption(opts, "zbl-inner") && !has_table && !has_factor
+			        && (previous.TypewiseCutoffEnabled() || std::abs(previous.InnerCutoff() - zbl_options.inner) > 1e-12))
+			    || ((has_table || has_factor) && !previous.TypewiseCutoffEnabled())
+			    || (has_table && previous.RadiusTable() != zbl_options.radius_table)
+			    || (has_factor && std::abs(previous.TypewiseCutoffFactor() - zbl_options.typewise_factor) > 1e-12))
+				ERROR("Requested ZBL settings conflict with the saved model.");
+		} else {
+			mtpr.ConfigureZBL(zbl_options.atomic_numbers, zbl_options.inner, zbl_options.outer,
+			                  zbl_options.typewise, zbl_options.typewise_factor, zbl_options.radius_table);
+		}
 	}
 	const bool loaded_complete_parameters = mtpr.HasCompleteParameters();
 	if (mtpr.DirectionalChannelsCross()) {

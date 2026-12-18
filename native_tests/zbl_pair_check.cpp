@@ -53,16 +53,30 @@ int main()
 {
 	CheckClose(DefaultZBLInnerCutoff(), 0.7, 1.0e-15, "default inner cutoff");
 	CheckClose(DefaultZBLOuterCutoff(), 1.4, 1.0e-15, "default outer cutoff");
-	CheckClose(DefaultZBLTypewiseCutoffFactor(), 0.7, 1.0e-15,
+	CheckClose(DefaultZBLTypewiseCutoffFactor(), 1.0, 1.0e-15,
 	           "default typewise cutoff factor");
 	CheckClose(ZBLCovalentRadius(1), 0.426667, 1.0e-15, "H covalent radius");
 	CheckClose(ZBLCovalentRadius(6), 1.0, 1.0e-15, "C covalent radius");
 
-	const double hc_typewise_outer = ZBLTypewiseOuterCutoff(1, 6, 1.4, 0.7);
+	CheckClose(DefaultZBLTypewiseCutoffFactor(ZBLRadiusTable::Legacy), 0.7, 0.0, "legacy default");
+	CheckClose(ZBLTypewiseOuterCutoff(6, 8, 1.4, 1.0), 1.0771, 1.e-14, "V1 C-O cutoff");
+	CheckClose(ComputeZBLPair(6, 8, 1.15, 0., 1.4, 1.).energy, 0., 0., "V1 C-O bonded");
+	CheckClose(ComputeZBLPair(6, 8, 1., 0., 1.4, 1.).dEdr, -6.9803904273332, 1.e-11, "V1 C-O close");
+	CheckClose(ZBLTypewiseOuterCutoff(6, 8, 1.4, 0.7, ZBLRadiusTable::Legacy), 1.288, 1.e-14, "legacy C-O");
+	CheckClose(ZBLRadius(ZBLAtomicNumberFromSymbol("Og"), ZBLRadiusTable::V1), 1.256, 1.e-15, "V1 Og");
+	for (int i = 1; i <= 118; ++i)
+		for (int j = 1; j <= i; ++j) {
+			const double r = ZBLTypewiseOuterCutoff(i, j, 1.4, 1.);
+			CheckClose(r, ZBLTypewiseOuterCutoff(j, i, 1.4, 1.), 0., "pair symmetry");
+			if (!(r > 0. && r <= 1.4)) return 2;
+			if (i <= 94 && r > ZBLTypewiseOuterCutoff(i, j, 1.4, .7, ZBLRadiusTable::Legacy) + 1.e-12)
+				return 3;
+		}
+	const double hc_typewise_outer = ZBLTypewiseOuterCutoff(1, 6, 1.4, 0.7, ZBLRadiusTable::Legacy);
 	CheckClose(hc_typewise_outer, 0.7 * (0.426667 + 1.0), 1.0e-12,
 	           "H-C typewise outer cutoff");
 	const ZBLPairValue outside_typewise =
-		ComputeZBLPair(1, 6, 1.1, 0.7, 1.4, 0.7);
+		ComputeZBLPair(1, 6, 1.1, 0.7, 1.4, 0.7, ZBLRadiusTable::Legacy);
 	CheckClose(outside_typewise.energy, 0.0, 1.0e-15,
 	           "outside typewise energy");
 	CheckClose(outside_typewise.dEdr, 0.0, 1.0e-15,
@@ -71,7 +85,7 @@ int main()
 	const ZBLPairValue typewise_reference =
 		NepReferenceZBLPair(1, 6, 0.9, 0.0, hc_typewise_outer);
 	const ZBLPairValue typewise_implementation =
-		ComputeZBLPair(1, 6, 0.9, 0.7, 1.4, 0.7);
+		ComputeZBLPair(1, 6, 0.9, 0.7, 1.4, 0.7, ZBLRadiusTable::Legacy);
 	CheckClose(typewise_implementation.energy, typewise_reference.energy, 1.0e-12,
 	           "typewise NEP energy");
 	CheckClose(typewise_implementation.dEdr, typewise_reference.dEdr, 1.0e-12,
@@ -81,7 +95,7 @@ int main()
 	std::vector<double> core_pair_outer;
 	std::vector<double> core_pair_outer_sq;
 	FillZBLPairCutoffTables(std::vector<int>{1, 6}, 0.7, 1.4, true, 0.7,
-	                        core_pair_inner, core_pair_outer, core_pair_outer_sq);
+	                        core_pair_inner, core_pair_outer, core_pair_outer_sq, ZBLRadiusTable::Legacy);
 	CheckClose(core_pair_inner[1], 0.0, 1.0e-15,
 	           "cached core H-C typewise inner");
 	CheckClose(core_pair_outer[1], hc_typewise_outer, 1.0e-12,
@@ -92,7 +106,7 @@ int main()
 	           "cached core C-C typewise outer");
 
 	FillZBLPairCutoffTables(std::vector<int>{1, 6}, 0.7, 1.4, false, 0.0,
-	                        core_pair_inner, core_pair_outer, core_pair_outer_sq);
+	                        core_pair_inner, core_pair_outer, core_pair_outer_sq, ZBLRadiusTable::Legacy);
 	CheckClose(core_pair_inner[1], 0.7, 1.0e-15,
 	           "cached core fixed inner");
 	CheckClose(core_pair_outer[1], 1.4, 1.0e-15,
