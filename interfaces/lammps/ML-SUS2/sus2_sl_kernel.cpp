@@ -1326,7 +1326,15 @@ void Kernel::plan_mix_cache() {
  auto need=count*mix_cache_stride_;
  // All edges of a center must fit together. A shuffled list, a very small
  // budget, or one unusually large environment stays on the prefix path.
- if(mix_tiles_allowed_ && count>=64 && count<N-N/5 && inner && (adaptive_mode_ || dir_lmax_)) {
+ // A complete edge array that fits in the memory budget can still be
+ // much larger than the CPU cache. Stream only large working sets.
+ // Small lists benefit more from keeping all pairs in the same batch.
+ constexpr std::size_t large=16u*1024u*1024u/sizeof(double);
+ constexpr std::size_t target=576u*1024u/sizeof(double);
+ const bool stream=N>large/mix_cache_stride_;
+ const auto hot_rows=std::max<std::size_t>(8,target/mix_cache_stride_);
+ if(mix_tiles_allowed_ && count>=64 && (stream || count<N-N/5) && inner &&
+    (adaptive_mode_ || dir_lmax_)) {
    std::size_t longest=0,run=0;
    int last=-1;
    bool grouped=true;
@@ -1336,10 +1344,12 @@ void Kernel::plan_mix_cache() {
      last=e.i;
      longest=std::max(longest,run);
    }
-   const auto reserve=std::max(longest,std::min<std::size_t>(2048,count/2));
+   const auto reserve=std::max(longest,std::min<std::size_t>(stream?hot_rows:2048,count/2));
    if(grouped && reserve<=count) {
      const auto remain=budget-reserve*mix_cache_stride_;
-     mix_inner_stride_=N<=remain/full ? full : inner;
+     // For a large list, regenerating low-degree harmonics is cheaper
+     // than carrying 4*L*L doubles per neighbor across both MPI passes.
+     mix_inner_stride_=!stream && N<=remain/full ? full : inner;
      // Caching the inexpensive symmetric warp costs more traffic than
      // recomputing it in lanes. Retain it for log-cosh or scalar Adaptive.
      const bool warp_reuse=model_.text("radial_basis_type")=="RBChebyshev_sss_asym" ||
@@ -1351,7 +1361,7 @@ void Kernel::plan_mix_cache() {
      const auto kept=std::min(N,remain/mix_inner_stride_);
      // Keep the tile small enough for hot forward data to be read again
      // immediately by the adjoint pass, including for wide models.
-     mix_tile_rows_=std::max(reserve,std::min<std::size_t>(4096,
+     mix_tile_rows_=std::max(reserve,std::min<std::size_t>(stream?hot_rows:4096,
                              (budget-kept*mix_inner_stride_)/mix_cache_stride_));
      need=mix_tile_rows_*mix_cache_stride_+kept*mix_inner_stride_;
    }
