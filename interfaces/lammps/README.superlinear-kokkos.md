@@ -1,14 +1,15 @@
 # superlinear Kokkos interface
 
-`pair_style sus2/embedded/kk` supports non-directional models. It shares
-the standalone model reader and input mapping with
-[`sus2/embedded`](README.superlinear-embedded-cpu.md). For directional
-models use [native CUDA or CPU](README.superlinear-native.md). The
-historical `sus2mtp/kk` implementation targets a different SUS2-SH format.
+`pair_style sus2/embedded/kk` shares the standalone reader and input mapping
+with [`sus2/embedded`](README.superlinear-embedded-cpu.md). New typewise
+exports default to [sl-zbl-radii-v1](../../docs/zbl-radii-v1.md). Saved
+legacy, global and disabled settings remain in force on every reload.
+Both CUDA evaluators use precomputed pair cutoffs and add ZBL once.
+The historical `sus2mtp/kk` implementation targets a different SUS2-SH format.
 Rebuild the LAMMPS style registry and pair sources together after any
 changes to the pair class headers.
 
-The implementation covers Static/plain, Effect/legacy neighbor gate, Pure-W,
+The portable implementation covers Static/plain, Effect/legacy neighbor gate, Pure-W,
 and Adaptive coefficient families, with their serialized product graphs,
 shared/species readouts, independent gate radial coefficients/warps, optional
 joint readout and ZBL. Adaptive includes full/shared-n projections,
@@ -18,8 +19,20 @@ edge-L1 gate extensions at setup. Global virial and per-atom energy are
 implemented; per-atom/centroid virial is unavailable.
 Effect mix-basis (`version = 1.12.0`) supports linear and tanh gate
 projections, K and LK warp sharing, and an independent angular cutoff for
-`RBChebyshev_sss` and `RBLaguerre_log1p`. Other Kokkos model families use a
-single cutoff. Use the CPU `sus2/embedded` interface for their dual-cutoff models.
+`RBChebyshev_sss` and `RBLaguerre_log1p`.
+
+The CUDA build also handles directional models through 1.24, asymmetric
+Chebyshev warps and non-mix models with a separate angular cutoff. These
+paths share the [native CUDA evaluator](README.superlinear-native.md) and use
+the Kokkos device neighbor list and MPI feature exchange. The diagnostic
+`SUS2_KOKKOS_NATIVE CUDA FP64 radial=direct_fp64` identifies direct evaluation,
+including when `radial_mode table` is requested for one of these layouts.
+The portable paths keep their original table policy. Use a clean rebuild
+with the updated installer so the CUDA translation unit is included.
+
+The launcher selects an installed `lmp-kokkos-v100.bin` for compute capability
+7.0. Otherwise it runs `lmp-kokkos.bin`. Set `SUS2_LAMMPS_KOKKOS_BINARY`
+to select an explicit executable.
 
 ## Build and run target
 

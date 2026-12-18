@@ -287,7 +287,15 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  gate_product_begin_=m.integer("two_layer_gate_k_rank_product_begin",0);gate_product_end_=gate_rank_?m.integer("two_layer_gate_k_rank_product_end",outer_product_):outer_product_;
  if(!outer_rank_&&!gate_rank_)gate_product_end_=m.products.size();
  if(m.boolean("joint_readout_enabled"))joint_.reset(new JointReadout(m));
- zbl_=m.boolean("zbl_enabled");if(zbl_){auto z=m.integers("zbl_atomic_numbers");int P=m.species_count*m.species_count;zbl_constants_.resize(P);zbl_inner_.resize(P);zbl_outer_.resize(P);std::vector<double>sq(P);sus2_sl_zbl::FillPairConstants(m.species_count,z.data(),zbl_constants_.data());sus2_sl_zbl::FillPairCutoffTables(m.species_count,z.data(),m.real("zbl_inner",.7),m.real("zbl_outer",1.4),m.boolean("zbl_typewise_cutoff_enabled"),m.real("zbl_typewise_cutoff_factor",.7),zbl_inner_.data(),zbl_outer_.data(),sq.data());}
+ total_cutoff_=m.max_dist;
+ zbl_=m.boolean("zbl_enabled");
+ if(zbl_) {
+   const auto md=m.zbl();
+   m.zbl_cutoffs(md,zbl_inner_,zbl_outer_);
+   zbl_constants_.resize(zbl_outer_.size());
+   sus2_sl_zbl::FillPairConstants(m.species_count,md.z.data(),zbl_constants_.data());
+   total_cutoff_=std::max(total_cutoff_,*std::max_element(zbl_outer_.begin(),zbl_outer_.end()));
+ }
  if(m.text("outer_radial_mode","legacy-plus-mixer")!="legacy-plus-mixer"&&!pure_&&!adaptive_mode_) throw std::runtime_error("SUS2 embedded: unknown outer radial mode");
  if(m.boolean("multi_layer_gate_enabled")||m.boolean("two_layer_gate_edge_l1_enabled")||m.boolean("two_layer_residual_enabled")) throw std::runtime_error("SUS2 embedded: multilayer, tensor-edge and residual modes are not implemented yet");
  if(gated_&&m.text("two_layer_gate_site_mode","neighbor")!="neighbor") throw std::runtime_error("SUS2 embedded: center-gate mode is not implemented yet");
@@ -298,7 +306,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  // Adaptive and directional messages keep their own communication layouts.
  const auto mode=m.text("outer_radial_mode","legacy-plus-mixer");
  blocked_ = effect_option("SUS2_SL_CPU_FAST") && !adaptive_mode_ && !dir_lmax_
-     && !joint_ && (!zbl_ || m.cutoff()==m.max_dist) && !mix_tanh_ && !gate_readout_enabled_
+     && !joint_ && (total_cutoff_==m.max_dist) && !mix_tanh_ && !gate_readout_enabled_
      && (mode=="effect-mix-basis" || (mode=="legacy-plus-mixer" && !mixing_))
      && m.lmax<=4 && m.radial_funcs<=fast_ops::kMaxFastF
      && m.radial_size<=fast_ops::kMaxFastR

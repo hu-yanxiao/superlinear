@@ -42,8 +42,9 @@ class Kernel {
   int species_count() const { return model_.species_count; }
   const Model& model() const { return model_; }
   int communication_width() const;
-  double cutoff() const { return model_.cutoff(); }
+  double cutoff() const { return total_cutoff_; }
   RadialTableStats radial_stats() const { return blocked_mix_ ? blocked_mix_->stats() : (mix_ ? mix_->stats() : radial_.stats()); }
+  bool uses_blocked_kernel() const { return blocked_; }
   bool batch_blas_active() const {
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
     return batch_active_;
@@ -122,6 +123,7 @@ class Kernel {
   template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;
   bool zbl_=false;
+  double total_cutoff_=0;
   std::vector<SUS2SLZBLPairConstants> zbl_constants_;
   std::vector<double> zbl_inner_,zbl_outer_;
   std::unique_ptr<JointReadout> joint_;

@@ -99,35 +99,49 @@ def check_derivatives(calc):
                                    initial["stress"][k], atol=2e-7, rtol=2e-4)
 
 
-def test_native_warp_fallback(model, tmp_path):
+def test_asymmetric_warp_embedded_parity(model, tmp_path):
     original = model.read_text()
     token = "radial_basis_type = RBChebyshev_sss\n"
     assert original.count(token) == 1
     path = tmp_path / "asymmetric.sus2"
     path.write_text(original.replace(token, "radial_basis_type = RBChebyshev_sss_asym\n"))
     native, auto = calculator(path, "native"), calculator(path, "auto")
-    assert auto.metadata["backend"] == native.metadata["backend"] == "superlinear-cpp-in-process"
-    assert auto.metadata["backend_fallback_reason"]
-    with pytest.raises((ValueError, RuntimeError)):
-        calculator(path, "embedded")
-    check_efs(evaluate(auto, geometry()), evaluate(native, geometry()))
+    assert native.metadata["backend"] == "superlinear-cpp-in-process"
+    assert auto.metadata["backend"] == "superlinear-embedded-in-process"
+    assert not auto.metadata.get("backend_fallback_reason")
+    reference = evaluate(native, geometry())
+    for calc in (auto, calculator(path, "embedded")):
+        check_efs(evaluate(calc, geometry()), reference)
+    table = evaluate(calculator(path, "embedded-table"), geometry())
+    for key in ("energy", "forces", "virial", "stress"):
+        np.testing.assert_allclose(table[key], reference[key], atol=2e-6, rtol=1e-7)
 
 
 def test_default_blas_dispatch_and_bounded_fallbacks(model, monkeypatch):
-    for key in ("SUS2_SL_EFFECT_BATCH_BLAS", "SUS2_SL_STEP_RADIAL_CACHE",
+    for key in ("SUS2_SL_CPU_FAST", "SUS2_SL_EFFECT_BATCH_BLAS", "SUS2_SL_STEP_RADIAL_CACHE",
                 "SUS2_SL_STEP_RADIAL_CACHE_MB"):
         monkeypatch.delenv(key, raising=False)
     atoms = geometry().repeat((2, 2, 2))
     reference = evaluate(calculator(model, "native"), atoms)
     automatic = calculator(model, "auto")
     check_efs(evaluate(automatic, atoms), reference)
-    assert automatic.metadata["batch_blas_active"]
+    # Linear mix now uses the blocked CPU kernel. The tanh projection
+    # still takes the batched route. Verify both automatic choices and
+    # exercise the BLAS implementation independently of that policy.
+    assert automatic.metadata["blocked_kernel"] == (model.stem == "linear-lk")
+    assert automatic.metadata["batch_blas_active"] == (model.stem == "tanh-k")
+
+    monkeypatch.setenv("SUS2_SL_CPU_FAST", "0")
+    blas = calculator(model, "auto")
+    check_efs(evaluate(blas, atoms), reference)
+    assert not blas.metadata["blocked_kernel"] and blas.metadata["batch_blas_active"]
 
     monkeypatch.setenv("SUS2_SL_STEP_RADIAL_CACHE_MB", "0")
     limited = calculator(model, "auto")
     check_efs(evaluate(limited, atoms), reference)
     assert not limited.metadata["batch_blas_active"]
 
+    monkeypatch.delenv("SUS2_SL_CPU_FAST")
     table = calculator(model, "embedded-table")
     result = evaluate(table, atoms)
     for key in ("energy", "forces", "virial", "stress"):

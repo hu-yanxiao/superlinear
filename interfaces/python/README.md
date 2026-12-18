@@ -5,6 +5,13 @@ the same calculator. Static, coordination-effect and Adaptive models support
 shared and per-element readout. No training process or temporary CFG files are
 needed for ASE evaluations.
 
+The calculator reads the [saved ZBL interaction](../../docs/zbl-radii-v1.md).
+Inspect `calc.metadata["zbl_radius_table"]` for `sl-zbl-radii-v1`, `legacy`,
+`fixed` or `off`. Enabled models report `zbl_max_outer` in Å and typewise
+models also report `zbl_typewise_cutoff_factor`. Supply model species in
+the serialized order. Native and embedded evaluations each include the
+interaction once, including when the ZBL cutoff exceeds the learned cutoff.
+
 Adaptive `shared-o` is selected in the saved model, with no additional ASE
 flag. Rebuild this extension from the updated source; `calculator.metadata["projection"]`
 reports `"shared-o"`. See [the model configuration](../../docs/ADAPTIVE_SHARED_O.md).
@@ -19,7 +26,8 @@ calculator can follow changes of box shape, positions and composition. Unsupport
 model layouts use the native C++ evaluator. Set `backend="native"` to request
 that evaluator explicitly.
 
-Directional Effect and Adaptive mix-basis files (1.14.0 through 1.23.0) select
+Directional Effect and Adaptive mix-basis files (1.14.0 through 1.23.0)
+and cross-channel Effect (1.24.0) select
 the directional kernel automatically. Check `calc.metadata["directional_gate_l_max"]`
 for the saved order and `calc.metadata["directional_gate_transverse"]` for
 the additional two-endpoint response from version 1.16.0 onward.
@@ -35,7 +43,9 @@ Both families use the scalar CPU edge loop with analytic derivatives,
 including the source-moment, direction and reverse-pair contributions. The
 Effect batch BLAS path is disabled for these models. Directional files using
 `RBChebyshev_sss_asym` support both one and two cutoffs in direct and table
-mode. Older asymmetric files retain their native fallback. Set `backend="embedded"`
+mode. Supported asymmetric Effect mix-basis files can use the embedded
+kernel as well. Inspect `calc.metadata["blocked_kernel"]` to check which
+CPU implementation is active. Set `backend="embedded"`
 to require the embedded kernel without native fallback.
 
 For long trajectories, `backend="embedded-table"` opts into cubic Hermite

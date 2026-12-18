@@ -134,11 +134,28 @@ void list_values(const char *&p,std::vector<double> &out,const std::string &key)
 }
 }
 bool Model::has(const std::string &key) const { return fields.count(key)!=0; }
+sus2_zbl_md::Metadata Model::zbl() const {
+  return sus2_zbl_md::parse(fields,species_count);
+}
+void Model::zbl_cutoffs(const sus2_zbl_md::Metadata& md, std::vector<double>& inner,
+                        std::vector<double>& outer) const {
+  const size_t pairs=static_cast<size_t>(species_count)*species_count;
+  inner.resize(pairs);
+  outer.resize(pairs);
+  if(md.v1) {
+    md.fill_v1(inner.data(),outer.data(),nullptr);
+  } else {
+    std::vector<double> sq(pairs);
+    sus2_sl_zbl::FillPairCutoffTables(species_count,md.z.data(),md.inner,md.outer,
+                                     md.typewise,md.factor,inner.data(),outer.data(),sq.data());
+  }
+}
 double Model::cutoff() const {
   if(!boolean("zbl_enabled")) return max_dist;
-  const auto z=integers("zbl_atomic_numbers");
-  return std::max(max_dist,sus2_sl_zbl::MaxPairOuterCutoff(species_count,z.data(),
-      real("zbl_outer",1.4),boolean("zbl_typewise_cutoff_enabled"),real("zbl_typewise_cutoff_factor",.7)));
+  const auto md=zbl();
+  const double outer=md.v1 ? md.fill_v1(nullptr,nullptr,nullptr) :
+      sus2_sl_zbl::MaxPairOuterCutoff(species_count,md.z.data(),md.outer,md.typewise,md.factor);
+  return std::max(max_dist,outer);
 }
 std::string Model::text(const std::string &key,const std::string &fallback) const {
   const auto it=fields.find(key); return it==fields.end() ? fallback : it->second;
@@ -179,6 +196,7 @@ std::vector<std::vector<double> > Model::rows(const std::string &key,int width) 
 }
 void Model::load(const std::string &path) {
   *this=Model(); std::ifstream in(path.c_str()); require(bool(in),"cannot open "+path);
+  sus2_zbl_md::Order zbl_order;
   std::string line,radial_text,previous; bool radial=false,header=false; int depth=0;
   while (std::getline(in,line)) {
     line=trim(line);
@@ -208,6 +226,7 @@ void Model::load(const std::string &path) {
         require(previous==(directional_channels_cross() ? "directional_gate_limits" : "directional_gate_l_max"),"misplaced "+key);
       if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
     }
+    zbl_order.key(key);
     previous=key;
     while(depth>0 && std::getline(in,line)) {
       value+=" "+trim(line); for(char c:line) depth+=(c=='{')-(c=='}');
@@ -487,11 +506,7 @@ void Model::validate() const {
     for(int x:integers("joint_readout_scalar_mapping")) require(x>=0 && x<jm,"joint scalar out of range");
     count("joint_readout_coeffs",static_cast<size_t>(jq)*(readout=="species" ? species_count : 1));
   }
-  if(boolean("zbl_enabled")) {
-    const auto z=integers("zbl_atomic_numbers"); require(z.size()==static_cast<size_t>(species_count),"wrong ZBL atomic number count");
-    for(int n:z) require(n>0 && n<=94,"invalid ZBL atomic number");
-    require(real("zbl_inner")>=0 && real("zbl_outer")>real("zbl_inner") && real("zbl_typewise_cutoff_factor",.7)>0,"invalid ZBL cutoff");
-  }
+  zbl(); // check the table and species before building any host/device cache
   // The initialization provenance is a list of chemical symbols, not coefficients.
   if(has("scaling_elements")) {
     const auto list=text("scaling_elements");

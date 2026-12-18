@@ -3,7 +3,13 @@
    ML-SUS2 source units. There is no MLMTPR or training-library dependency. */
 #include "pair_sus2_embedded.h"
 #include "sus2_sl_kernel.h"
-#ifdef SUS2_SL_USE_CUDA
+#if defined(LMP_KOKKOS) && __has_include("sus2_sl_kokkos_native.cpp")
+#include <Kokkos_Macros.hpp>
+#ifdef KOKKOS_ENABLE_CUDA
+#define SUS2_SL_KOKKOS_CUDA 1
+#endif
+#endif
+#if defined(SUS2_SL_USE_CUDA) || defined(SUS2_SL_KOKKOS_CUDA)
 #include "sus2_sl_cuda.h"
 #include "sus2_sl_cuda_columns.h"
 #endif
@@ -68,7 +74,7 @@ double positive_number(const char* input,const std::string& key,bool zero=false)
   return value;
 }
 
-#ifdef SUS2_SL_USE_CUDA
+#if defined(SUS2_SL_USE_CUDA) || defined(SUS2_SL_KOKKOS_CUDA)
 double vec_at(const std::vector<double>& v, int i, double fallback = 0.0) {
   return (i >= 0 && i < static_cast<int>(v.size())) ? v[i] : fallback;
 }
@@ -98,8 +104,13 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   const bool pure=outer_mode=="pure-matrix";
   // Reuse the same channel-major kernel for older ranked layouts. A
   // diagonal Adaptive output has only one k per row and stays compact.
-  const bool promote=!physical_mix && (adaptive || pure || m.angular_max_dist!=m.max_dist ||
-      m.text("radial_basis_type")=="RBChebyshev_sss_asym" ||
+  // A rankless Static potential feeds the K*H raw primitives directly into
+  // the graph. It must not be lowered to a (nonexistent) ranked contraction.
+  const bool raw_static=!m.boolean("two_layer_gate_enabled") &&
+      !m.boolean("outer_k_rank1_enabled") && outer_mode=="legacy-plus-mixer";
+  const bool asymmetric=m.text("radial_basis_type")=="RBChebyshev_sss_asym";
+  const bool promote=!physical_mix && (adaptive || pure ||
+      (!raw_static && (m.angular_max_dist!=m.max_dist || asymmetric)) ||
       m.kmax>16 || m.radial_size>64 || m.radial_funcs>64 ||
       m.integer("two_layer_gate_k_rank")>8 || m.integer("outer_k_rank",1)>8);
   const bool mix_basis=physical_mix || promote;
@@ -123,7 +134,7 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   int rb_type = -1;
   if (rbt == "RBChebyshev_sss") rb_type = 0;
   else if (rbt == "RBChebyshev_sss_rational") rb_type = 1;
-  else if (mix_basis && rbt == "RBChebyshev_sss_asym") rb_type = 2;
+  else if ((mix_basis || raw_static) && asymmetric) rb_type = 2;
   else {
     reason = "radial_basis_type=" + rbt;
     return false;
@@ -438,17 +449,11 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   }
 
   if (d.zbl_enabled) {
-    const auto z = m.integers("zbl_atomic_numbers");
+    const auto md = m.zbl();
     const int P = C * C;
     std::vector<SUS2SLZBLPairConstants> zc(P);
-    std::vector<double> sq(P);
-    st.zbl_inner.resize(P);
-    st.zbl_outer.resize(P);
-    sus2_sl_zbl::FillPairConstants(C, z.data(), zc.data());
-    sus2_sl_zbl::FillPairCutoffTables(C, z.data(), m.real("zbl_inner", 0.7), m.real("zbl_outer", 1.4),
-                                      m.boolean("zbl_typewise_cutoff_enabled"),
-                                      m.real("zbl_typewise_cutoff_factor", 0.7),
-                                      st.zbl_inner.data(), st.zbl_outer.data(), sq.data());
+    sus2_sl_zbl::FillPairConstants(C, md.z.data(), zc.data());
+    m.zbl_cutoffs(md, st.zbl_inner, st.zbl_outer);
     st.zbl_consts.resize(P);
     for (int p = 0; p < P; ++p) st.zbl_consts[p] = {zc[p].screening_inv, zc[p].prefactor};
   }
@@ -488,6 +493,25 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
 }
 #endif
 }
+
+#ifdef SUS2_SL_KOKKOS_CUDA
+SUS2SL::CudaContext* SUS2SL::cuda_create_for_kokkos(const SUS2SL::Model& model,
+                                                     int device, int& width)
+{
+  CudaHostStaging staging;
+  SUS2SL::CudaModelDesc desc;
+  std::string why;
+  if (!build_cuda_model_desc(model, staging, desc, why))
+    throw std::runtime_error("Kokkos native CUDA: "+why);
+  if (desc.gated && desc.mix.comm <= 0)
+    throw std::runtime_error("Invalid native CUDA communication layout");
+  char error[512] = {}, info[256] = {};
+  auto* ctx=SUS2SL::cuda_create(desc,device,error,sizeof(error),info,sizeof(info));
+  if (!ctx) throw std::runtime_error(error);
+  width=desc.gated ? desc.mix.comm : 0;
+  return ctx;
+}
+#endif
 
 struct PairSUS2Embedded::Embedded {
   std::unique_ptr<SUS2SL::Kernel> kernel;
@@ -610,7 +634,7 @@ void PairSUS2Embedded::coeff(int narg,char** arg)
     const bool numbered_types=narg<=3;
     SUS2SL::Model model; model.load(narg==2?model_file_:arg[2]);
     std::vector<std::string> metadata;
-    const auto atomic_numbers=model.integers("zbl_atomic_numbers");
+    const auto atomic_numbers=model.zbl().z;
     if(!atomic_numbers.empty()) {
       if(static_cast<int>(atomic_numbers.size())!=model.species_count)
         throw std::runtime_error("ZBL element metadata does not match species count");

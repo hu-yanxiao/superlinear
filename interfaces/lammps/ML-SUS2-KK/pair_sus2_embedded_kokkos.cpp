@@ -20,6 +20,7 @@
 #include <type_traits>
 #ifdef KOKKOS_ENABLE_CUDA
 #include <cuda_runtime_api.h>
+#include "sus2_sl_cuda.h"
 #endif
 
 using namespace LAMMPS_NS;
@@ -28,6 +29,30 @@ struct PairSUS2EmbeddedKokkos<DeviceType>::DeviceState {
   using Engine=SUS2SL::KokkosKernel<DeviceType>;
   using I=Kokkos::View<int*,DeviceType>;
   std::unique_ptr<Engine> kernel;
+  using Signals=Kokkos::View<double**,Kokkos::LayoutRight,DeviceType,Kokkos::MemoryUnmanaged>;
+#ifdef KOKKOS_ENABLE_CUDA
+  std::unique_ptr<SUS2SL::CudaContext,decltype(&SUS2SL::cuda_destroy)> native{nullptr,SUS2SL::cuda_destroy};
+  SUS2SL::CudaDeviceStep view;
+  int width=0;
+  void prepare(int nowned, int nall, bool rebuild) {
+    char err[512]={};
+    if (!SUS2SL::cuda_prepare_device(native.get(),nowned,nall,rebuild,edges,view,err,sizeof(err)))
+      throw std::runtime_error(err);
+  }
+#endif
+  bool uses_native_cuda() const {
+#ifdef KOKKOS_ENABLE_CUDA
+    return native!=nullptr;
+#else
+    return false;
+#endif
+  }
+  Signals signals(bool reverse) const {
+#ifdef KOKKOS_ENABLE_CUDA
+    if(native) return Signals(reverse?view.adjoint:view.signal,all,width);
+#endif
+    return reverse?kernel->signal_adjoint:kernel->signal;
+  }
   I mapping,status;
   int owned=-1,all=-1,edges=0;
   NeighList* last_list=nullptr;
@@ -56,13 +81,32 @@ void PairSUS2EmbeddedKokkos<DeviceType>::coeff(int narg,char** arg)
   PairSUS2Embedded::coeff(narg,arg);
   try {
     auto next=std::make_unique<DeviceState>();
-    next->kernel=std::make_unique<typename DeviceState::Engine>(model_data());
+#ifdef KOKKOS_ENABLE_CUDA
+    if constexpr(std::is_same_v<typename DeviceType::execution_space,Kokkos::Cuda>) {
+      const auto& m=model_data();
+      const auto mode=m.text("outer_radial_mode");
+      const bool mix=mode=="effect-mix-basis" || mode=="adaptive-mix-basis";
+      const bool split=!mix && m.lmax>0 && m.angular_max_dist!=m.max_dist;
+      // These layouts have no portable Kokkos radial evaluator. Keep the
+      // existing lookup-table backend for every layout it already supports.
+      if(m.has("directional_gate_l_max") || split ||
+         m.text("radial_basis_type")=="RBChebyshev_sss_asym") {
+        int gpu=-1;
+        if(cudaGetDevice(&gpu)!=cudaSuccess)throw std::runtime_error("cannot query Kokkos CUDA device");
+        next->native.reset(SUS2SL::cuda_create_for_kokkos(model_data(),gpu,next->width));
+        comm_forward=comm_reverse=next->width;
+      }
+    }
+#endif
+    if(!next->uses_native_cuda()) {
+      next->kernel=std::make_unique<typename DeviceState::Engine>(model_data());
+      comm_forward=comm_reverse=next->kernel->communication_width();
+    }
     next->mapping=typename DeviceState::I("sus2_type_mapping",type_map_.size());
     auto h=Kokkos::create_mirror_view(next->mapping);
     for(std::size_t i=0;i<type_map_.size();++i)h(i)=type_map_[i];
     Kokkos::deep_copy(next->mapping,h);
     next->status=typename DeviceState::I("sus2_pair_status",1);
-    comm_forward=comm_reverse=next->kernel->communication_width();
     // Finite automatic budget per MPI rank. The current free device memory
     // further bounds this on CUDA; a user-supplied cap is never enlarged.
     next->table_budget=table_max_bytes_;
@@ -87,7 +131,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::init_style()
   if(sizeof(KK_FLOAT)!=sizeof(double)||sizeof(KK_ACC_FLOAT)!=sizeof(double))
     error->all(FLERR,"sus2/embedded/kk requires KOKKOS_PREC=double for FP64 coordinates, forces and accumulation");
   validate_configuration();
-  if(!device_->kernel)error->all(FLERR,"sus2/embedded/kk requires pair_coeff");
+  if(!device_->kernel&&!device_->uses_native_cuda())error->all(FLERR,"sus2/embedded/kk requires pair_coeff");
   auto request=neighbor->add_request(this,NeighConst::REQ_FULL);
   request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
                           !std::is_same_v<DeviceType,LMPDeviceType>);
@@ -101,6 +145,12 @@ void PairSUS2EmbeddedKokkos<DeviceType>::init_style()
 #endif
   if(comm->me==0)utils::logmesg(lmp,"SUS2_KOKKOS_BACKEND {}\n",
     backend);
+  if(device_->uses_native_cuda()) {
+    if(comm->me==0)utils::logmesg(lmp,
+      "SUS2_KOKKOS_NATIVE CUDA FP64 radial=direct_fp64 device_CSR=1 directional={} halo_width={}\n",
+      int(model_data().has("directional_gate_l_max")),comm_forward);
+    return;
+  }
   if(comm->me==0)utils::logmesg(lmp,
     "SUS2_KOKKOS_GENERIC_REFERENCE {}\n"
     "SUS2_KOKKOS_FORWARD_RADIAL_TILE {}\n"
@@ -183,9 +233,20 @@ void PairSUS2EmbeddedKokkos<DeviceType>::rebuild_neighbors()
   if(hs(0)||total>std::numeric_limits<int>::max())
     error->one(FLERR,"Invalid or oversized SUS2 Kokkos neighbor CSR");
   d.edges=static_cast<int>(total);
-  d.kernel->prepare(owned,all,d.edges);
-  Kokkos::deep_copy(d.kernel->offsets,offsets);
-  const auto csr=d.kernel->neighbors;
+  using Indices=Kokkos::View<int*,DeviceType,Kokkos::MemoryUnmanaged>;
+  Indices csr;
+#ifdef KOKKOS_ENABLE_CUDA
+  if(d.uses_native_cuda()) {
+    d.prepare(owned,all,true);
+    Kokkos::deep_copy(Indices(d.view.offsets,owned+1),offsets);
+    csr=Indices(d.view.neighbors,d.edges);
+  } else
+#endif
+  {
+    d.kernel->prepare(owned,all,d.edges);
+    Kokkos::deep_copy(d.kernel->offsets,offsets);
+    csr=d.kernel->neighbors;
+  }
   // Preserve skin neighbors. Filtering only by force cutoff here would lose
   // pairs that enter the cutoff between two neighbor rebuilds.
   Kokkos::parallel_for("sus2_CSR_fill",Range(0,owned),KOKKOS_LAMBDA(int i){
@@ -227,6 +288,61 @@ void PairSUS2EmbeddedKokkos<DeviceType>::update_device_species()
     radial_mode_,species.size(),count,d.table_budget);
 }
 
+#ifdef KOKKOS_ENABLE_CUDA
+// Directional graphs use the existing FP64 GPU engine. Kokkos owns the full
+// neighbor list and MPI packing. Both paths communicate the same ordered
+// [atom, feature] lanes. The fence before each call hands off to a private
+// CUDA stream; cuda_begin/outer/finish synchronize it before returning.
+template<class DeviceType>
+void PairSUS2EmbeddedKokkos<DeviceType>::compute_native_cuda(bool rebuild)
+{
+  if constexpr(std::is_same_v<typename DeviceType::execution_space,Kokkos::Cuda>) {
+    using Range=Kokkos::RangePolicy<DeviceType>;
+    auto& d=*device_;
+    if(!rebuild)d.prepare(d.owned,d.all,false);
+    auto* ak=static_cast<AtomKokkos*>(atom);
+    const auto x=ak->k_x.template view<DeviceType>();
+    const auto type=ak->k_type.template view<DeviceType>();
+    const auto f=ak->k_f.template view<DeviceType>();
+    const auto mapping=d.mapping,status=d.status;
+    const auto view=d.view;
+    const int size=static_cast<int>(mapping.extent(0));
+    Kokkos::deep_copy(status,0);
+    Kokkos::parallel_for("sus2_native_positions",Range(0,d.all),KOKKOS_LAMBDA(int i) {
+      const int t=type(i);
+      if(t<1||t>=size){Kokkos::atomic_exchange(&status(0),1);return;}
+      view.types[i]=mapping(t);
+      for(int q=0;q<3;++q)view.positions[3*static_cast<size_t>(i)+q]=x(i,q);
+    });
+    auto hs=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),status);
+    if(hs(0))throw std::runtime_error("Invalid atom type in Kokkos native CUDA pair");
+    auto* ctx=d.native.get();
+    char err[512]={};
+    Kokkos::fence();
+    if(!SUS2SL::cuda_begin(ctx,rebuild,false,nullptr,err,sizeof(err)))throw std::runtime_error(err);
+    if(comm_forward)comm->forward_comm(this);
+    Kokkos::fence();
+    if(!SUS2SL::cuda_outer(ctx,false,eflag_atom!=0,nullptr,err,sizeof(err)))throw std::runtime_error(err);
+    if(comm_reverse)comm->reverse_comm(this);
+    Kokkos::fence();
+    double energy=0.,w[6]={};
+    int atoms=0;
+    const double *ignored=nullptr,*site=nullptr;
+    if(!SUS2SL::cuda_finish(ctx,false,false,eflag_atom!=0,&ignored,&atoms,&site,&energy,w,err,sizeof(err)))
+      throw std::runtime_error(err);
+    if(atoms!=d.all)throw std::runtime_error("Kokkos native CUDA force extent mismatch");
+    Kokkos::parallel_for("sus2_native_forces",Range(0,d.all),KOKKOS_LAMBDA(int i) {
+      for(int q=0;q<3;++q)f(i,q)+=view.forces[3*static_cast<size_t>(i)+q];
+    });
+    ak->modified(execution_space,F_MASK);
+    if(eflag_global)eng_vdwl+=energy;
+    if(vflag_global)for(int q=0;q<6;++q)virial[q]+=w[q];
+    if(eflag_atom)for(int i=0;i<d.owned;++i)eatom[i]+=site[i];
+    Kokkos::fence();
+  }
+}
+#endif
+
 template<class DeviceType>
 void PairSUS2EmbeddedKokkos<DeviceType>::compute(int eflag,int vflag)
 {
@@ -241,6 +357,12 @@ void PairSUS2EmbeddedKokkos<DeviceType>::compute(int eflag,int vflag)
     const bool rebuild=neighbor->ago==0||d.last_list!=list||
       d.owned!=atom->nlocal||d.all!=atom->nlocal+atom->nghost;
     if(rebuild)rebuild_neighbors();
+#ifdef KOKKOS_ENABLE_CUDA
+    if(d.uses_native_cuda()) {
+      compute_native_cuda(rebuild);
+      return;
+    }
+#endif
     const auto x=ak->k_x.template view<DeviceType>();
     const auto type=ak->k_type.template view<DeviceType>();
     const auto f=ak->k_f.template view<DeviceType>();
@@ -318,7 +440,7 @@ int PairSUS2EmbeddedKokkos<DeviceType>::pack_forward_comm_kokkos(
 {
   const auto indices=list.template view<DeviceType>();
   const auto buf=buffer.template view<DeviceType>();
-  const auto values=device_->kernel->signal;const int w=comm_forward;
+  const auto values=device_->signals(false);const int w=comm_forward;
   if(w&&n>(std::numeric_limits<int>::max()/2)/w)
     error->one(FLERR,"SUS2 Kokkos forward halo exceeds MPI integer count limit");
   Kokkos::parallel_for("sus2_pack_signal",Kokkos::RangePolicy<DeviceType>(0,n),KOKKOS_LAMBDA(int i){
@@ -329,7 +451,7 @@ template<class DeviceType>
 void PairSUS2EmbeddedKokkos<DeviceType>::unpack_forward_comm_kokkos(
     int n,int first,DAT::tdual_double_1d& buffer)
 {
-  const auto buf=buffer.template view<DeviceType>();const auto values=device_->kernel->signal;
+  const auto buf=buffer.template view<DeviceType>();const auto values=device_->signals(false);
   const int w=comm_forward;
   if(w&&n>(std::numeric_limits<int>::max()/2)/w)
     error->one(FLERR,"SUS2 Kokkos forward halo exceeds MPI integer count limit");
@@ -346,7 +468,7 @@ template<class DeviceType>
 int PairSUS2EmbeddedKokkos<DeviceType>::pack_reverse_comm_kokkos(
     int n,int first,DAT::tdual_double_1d& buffer)
 {
-  const auto buf=buffer.template view<DeviceType>();const auto values=device_->kernel->signal_adjoint;
+  const auto buf=buffer.template view<DeviceType>();const auto values=device_->signals(true);
   const int w=comm_reverse;
   if(w&&n>(std::numeric_limits<int>::max()/2)/w)
     error->one(FLERR,"SUS2 Kokkos reverse halo exceeds MPI integer count limit");
@@ -360,7 +482,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 {
   const auto indices=list.template view<DeviceType>();
   const auto buf=buffer.template view<DeviceType>();
-  const auto values=device_->kernel->signal_adjoint;const int w=comm_reverse;
+  const auto values=device_->signals(true);const int w=comm_reverse;
   if(w&&n>(std::numeric_limits<int>::max()/2)/w)
     error->one(FLERR,"SUS2 Kokkos reverse halo exceeds MPI integer count limit");
   Kokkos::parallel_for("sus2_unpack_adjoint",Kokkos::RangePolicy<DeviceType>(0,n),KOKKOS_LAMBDA(int i){
@@ -376,7 +498,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 template<class DeviceType>
 int PairSUS2EmbeddedKokkos<DeviceType>::pack_forward_comm(int n,int* list,double* buf,int,int*)
 {
-  auto h=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),device_->kernel->signal);
+  auto h=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),device_->signals(false));
   const int w=comm_forward;
   if(w&&n>(std::numeric_limits<int>::max()/2)/w)
     error->one(FLERR,"SUS2 Kokkos forward halo exceeds MPI integer count limit");
@@ -388,7 +510,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::unpack_forward_comm(int n,int first,dou
 {
   if(comm_forward&&n>(std::numeric_limits<int>::max()/2)/comm_forward)
     error->one(FLERR,"SUS2 Kokkos forward halo exceeds MPI integer count limit");
-  auto slice=Kokkos::subview(device_->kernel->signal,std::make_pair(first,first+n),Kokkos::ALL());
+  auto slice=Kokkos::subview(device_->signals(false),std::make_pair(first,first+n),Kokkos::ALL());
   auto h=Kokkos::create_mirror_view(slice);
   for(int i=0;i<n;++i)for(int q=0;q<comm_forward;++q)h(i,q)=buf[i*comm_forward+q];
   Kokkos::deep_copy(slice,h);
@@ -398,7 +520,7 @@ int PairSUS2EmbeddedKokkos<DeviceType>::pack_reverse_comm(int n,int first,double
 {
   if(comm_reverse&&n>(std::numeric_limits<int>::max()/2)/comm_reverse)
     error->one(FLERR,"SUS2 Kokkos reverse halo exceeds MPI integer count limit");
-  auto slice=Kokkos::subview(device_->kernel->signal_adjoint,std::make_pair(first,first+n),Kokkos::ALL());
+  auto slice=Kokkos::subview(device_->signals(true),std::make_pair(first,first+n),Kokkos::ALL());
   auto h=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),slice);
   for(int i=0;i<n;++i)for(int q=0;q<comm_reverse;++q)buf[i*comm_reverse+q]=h(i,q);
   device_->signal_reverse+=n;return n*comm_reverse;
@@ -408,7 +530,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::unpack_reverse_comm(int n,int* list,dou
 {
   if(comm_reverse&&n>(std::numeric_limits<int>::max()/2)/comm_reverse)
     error->one(FLERR,"SUS2 Kokkos reverse halo exceeds MPI integer count limit");
-  const auto values=device_->kernel->signal_adjoint;
+  const auto values=device_->signals(true);
   auto h=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),values);
   for(int i=0;i<n;++i)for(int q=0;q<comm_reverse;++q)h(list[i],q)+=buf[i*comm_reverse+q];
   Kokkos::deep_copy(values,h);device_->signal_reverse+=n;
@@ -416,6 +538,11 @@ void PairSUS2EmbeddedKokkos<DeviceType>::unpack_reverse_comm(int n,int* list,dou
 template<class DeviceType>
 double PairSUS2EmbeddedKokkos<DeviceType>::memory_usage()
 {
+#ifdef KOKKOS_ENABLE_CUDA
+  if(device_->uses_native_cuda())
+    return PairSUS2Embedded::memory_usage()+SUS2SL::cuda_memory_usage(device_->native.get())+
+      sizeof(int)*(device_->mapping.size()+device_->status.size());
+#endif
   return PairSUS2Embedded::memory_usage()+(device_->kernel?device_->kernel->memory_usage():0.)+
     sizeof(int)*(device_->mapping.size()+device_->status.size());
 }

@@ -7,6 +7,14 @@ MPI feature exchanges all live in this repository's `interfaces/lammps/ML-SUS2/`
 It does not call or link the training runtime, an external native inference
 archive, Python, or an ASE calculator. No separate interface checkout is needed.
 
+## ZBL in saved potentials
+
+The [versioned radius table](../../docs/zbl-radii-v1.md) is selected by
+the model header. No new pair-style argument is needed. Species mapping,
+the maximum neighbor radius and pair cutoffs are checked on each load.
+Radial interpolation affects only the learned part. ZBL uses its analytic
+switch even in table mode. Keep the model header unchanged when restarting.
+
 ## Install and build
 
 Use a separate LAMMPS source tree. The validated route is LAMMPS **10 Dec 2025**,
@@ -106,7 +114,7 @@ most three generator powers in reverse to differentiate both endpoints and
 the bond axis. The step cache retains the same dimensions. Include
 `dev_src/sus2_sl_azimuth.h` when distributing source snapshots. Both CPU
 and Kokkos installation scripts copy it into the standalone build tree.
-The Kokkos kernel continues to reject directional files.
+Kokkos CUDA uses direct FP64 evaluation for these directional files.
 
 Versions 1.20.0 and 1.21.0 also correlate distinct degrees within a common
 |m| sector. The reverse pass differentiates each degree-lowering map.

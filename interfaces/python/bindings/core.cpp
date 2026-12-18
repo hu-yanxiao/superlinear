@@ -6,12 +6,16 @@
 #include <cmath>
 #include <chrono>
 #include <climits>
+#include <fstream>
 #include <memory>
+#include <algorithm>
+#include "src/neighborhoods.h"
 #include <stdexcept>
 #include <unordered_map>
 #include "dev_src/mtpr.h"
 #include "ase_neighbor_cache.h"
 #include "sus2_sl_kernel.h"
+#include "sus2_sl_zbl_metadata.h"
 
 namespace py = pybind11;
 namespace sl = LAMMPS_NS::SUS2SL;
@@ -20,6 +24,16 @@ template<class T> using Array = py::array_t<T, py::array::c_style | py::array::f
 static void check_finite(double x) {
     if (!std::isfinite(x)) throw std::invalid_argument("nonfinite geometry or model output");
 }
+
+// A checkout with an older native reader can still build and load historical
+// models. Never allow that reader to reinterpret a new typewise table.
+template<class Repulsion>
+auto has_v1_table(const Repulsion& z, int) -> decltype(z.RadiusTable(), bool()) {
+    using Table = decltype(z.RadiusTable());
+    return z.RadiusTable() == Table::V1;
+}
+template<class Repulsion>
+bool has_v1_table(const Repulsion&, long) { return false; }
 
 class SuperlinearModel {
     std::string path_;
@@ -32,6 +46,7 @@ class SuperlinearModel {
     std::vector<int> atom_types_;
     std::string fallback_reason_;
     bool use_table_ = false;
+    std::string zbl_table_ = "off";
 
     using Clock = std::chrono::steady_clock;
     bool profiling_ = false;
@@ -79,7 +94,30 @@ public:
             if (species[i]<1 || species[i]>118 || !types_.emplace(species[i], i).second)
                 throw std::invalid_argument("invalid or duplicate atomic number in species mapping");
         }
+        // Keep the safety check outside the embedded-to-native fallback.
+        // Otherwise a bad marker or a species permutation can go unnoticed.
+        sus2_zbl_md::Section zbl;
+        {
+            std::ifstream input(path);
+            if (!input) throw std::invalid_argument("cannot read superlinear potential");
+            std::string line;
+            while (std::getline(input, line)) zbl.line(line);
+            if (input.bad()) throw std::runtime_error("error reading superlinear potential");
+        }
+        const auto md = sus2_zbl_md::parse(zbl.fields, static_cast<int>(species.size()));
+        if (md.enabled && md.z != species)
+            throw std::invalid_argument("species order disagrees with ZBL atomic numbers");
         model_.reset(new MLMTPR(path));
+        if (model_->HasZBL() != md.enabled || (md.enabled &&
+            (model_->ZBL().AtomicNumbers() != md.z ||
+             model_->ZBL().TypewiseCutoffEnabled() != md.typewise ||
+             (md.typewise && has_v1_table(model_->ZBL(), 0) != md.v1))))
+            throw std::invalid_argument("ZBL metadata disagrees with the native reader; use a matching core");
+        if (md.enabled) zbl_table_ = !md.typewise ? "fixed" : md.v1 ? "sl-zbl-radii-v1" : "legacy";
+        // Own the analytic correction at this E/F/virial boundary. Historical
+        // native Adaptive paths may add it both in the radial evaluator and in
+        // the outer wrapper. Embedded handles it in its own pair kernel.
+        if (md.enabled) model_->SetZBLEvaluationEnabled(false);
         if (model_->species_count != static_cast<int>(species.size()))
             throw std::invalid_argument("species mapping length differs from model species_count");
         if (backend != "auto" && backend != "native" && backend != "embedded" && backend != "embedded-table")
@@ -159,7 +197,15 @@ public:
         if (kernel_) evaluate_embedded(cfg);
         else {
             const auto start = stamp();
-            model_->CalcEFS(cfg);
+            if (model_->HasZBL()) {
+                Neighborhoods neighbors(cfg, model_->CutOff());
+                model_->CalcEFS(cfg, neighbors);
+                const auto& z = model_->ZBL();
+                if (neighbors.cutoff >= z.MaxOuterCutoff()) z.AddTo(cfg, neighbors);
+                else z.AddTo(cfg);  // repulsion can extend beyond the learned cutoff
+            } else {
+                model_->CalcEFS(cfg);
+            }
             if (profiling_) kernel_seconds_ += elapsed(start);
         }
         check_finite(cfg.energy);
@@ -209,12 +255,19 @@ public:
         py::dict d;
         d["model_path"]=path_; d["atomic_numbers"]=species_;
         d["source_revision"]=SUPERLINEAR_SOURCE_REVISION;
+        d["zbl_radius_table"]=zbl_table_;
+        if (model_->HasZBL()) {
+            d["zbl_max_outer"]=model_->ZBL().MaxOuterCutoff();
+            if (model_->ZBL().TypewiseCutoffEnabled())
+                d["zbl_typewise_cutoff_factor"]=model_->ZBL().TypewiseCutoffFactor();
+        }
         d["precision"]="float64"; d["backend"]=kernel_ ? "superlinear-embedded-in-process" : "superlinear-cpp-in-process";
+        d["blocked_kernel"]=kernel_ && kernel_->uses_blocked_kernel();
         d["batch_blas_active"]=kernel_ && kernel_->batch_blas_active();
         d["radial_evaluation"]=use_table_ ? "table" : "direct";
         if (!fallback_reason_.empty()) d["backend_fallback_reason"]=fallback_reason_;
         d["is_sh_potential"]=model_->IsSHPotential();
-        d["species_count"]=model_->species_count; d["cutoff"]=model_->CutOff();
+        d["species_count"]=model_->species_count; d["cutoff"]=model_->HasZBL() ? std::max(model_->CutOff(), model_->ZBL().MaxOuterCutoff()) : model_->CutOff();
         d["radial_cutoff"]=model_->p_RadialBasis->max_dist;
         d["angular_cutoff"]=model_->p_RadialBasis->angular_max_dist;
         // L stores the angular-order count; K_ is the number of warp blocks,

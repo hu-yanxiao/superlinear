@@ -5,6 +5,11 @@ coefficients. Select a backend when building and running LAMMPS. The model file
 controls the graph, rank weights, radial sharing, activation, direction limits
 and the order of the serialized response columns.
 
+Each style applies the [saved ZBL interaction](../../docs/zbl-radii-v1.md)
+once. The reader validates the ordered species and prepares the pair cutoffs
+during setup. This also applies in radial table mode. Avoid adding a second
+ZBL pair style to a potential with built-in repulsion.
+
 ## Build
 
 Follow the [native build instructions](../../README.md#installation) for
@@ -108,8 +113,8 @@ error check. A zero table budget selects direct fallback behavior.
   edge axis, propagating both endpoint adjoints and the derivative of the
   axis. Equal cutoffs and a shared scaling map (K or pair) allow
   CUDA to form the warp and envelope once per k. With split cutoffs
-  or independent angular scales it keeps the full bank. The Kokkos
-  backend rejects directional models.
+  or independent angular scales it keeps the full bank. Kokkos CUDA dispatches
+  directional models to the same direct FP64 implementation.
 * **Asymmetric warp.** The channel index `k` selects the fixed asymmetry.
   Even when two channels have the same fitted slope and shift, their
   evaluation blocks may differ. Contributions are summed into the original
