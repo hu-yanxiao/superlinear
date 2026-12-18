@@ -25,6 +25,9 @@
 #include <stdexcept>
 namespace LAMMPS_NS { namespace SUS2SL {
 namespace {
+// Bound only the two Adaptive SIMD scratch arrays, not the model size.
+// This also covers L=4, K=16 without increasing the static kernel stack.
+constexpr int kAdaptiveLaneF=128;
 inline int sus2_omp_tid() {
 #ifdef _OPENMP
   return omp_get_thread_num();
@@ -221,6 +224,14 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  mix_warp_allowed_=effect_option("SUS2_SL_MIX_WARP_CACHE");
  mix_tiles_allowed_=effect_option("SUS2_SL_CPU_FAST") && effect_option("SUS2_SL_MIX_TILES");
  adaptive_fast_=adaptive_mode_ && !mix_ && effect_option("SUS2_SL_CPU_FAST");
+ adaptive_asym_=m.text("radial_basis_type")=="RBChebyshev_sss_asym";
+ adaptive_lanes_=adaptive_fast_ && m.lmax<=4 && m.radial_size>0 && m.radial_size<=fast_ops::kMaxFastR &&
+    m.radial_funcs==m.kmax*(m.lmax+1) && m.radial_funcs<=kAdaptiveLaneF &&
+    (adaptive_asym_ || m.text("radial_basis_type")=="RBChebyshev_sss") &&
+    m.text("radial_cutoff_type","legacy")=="legacy" && effect_option("SUS2_SL_ADAPTIVE_LANES");
+ adaptive_pull_lanes_=adaptive_fast_ && m.lmax<=4 && m.radial_funcs>0 &&
+    m.radial_funcs<=kAdaptiveLaneF && gate_type_.size()==std::size_t(m.species_count)*m.radial_funcs &&
+    effect_option("SUS2_SL_ADAPTIVE_PULL");
  adaptive_tiles_allowed_=adaptive_fast_ && !mixing_ && effect_option("SUS2_SL_ADAPTIVE_TILES");
  adaptive_same_scale_=adaptive_fast_ && outer_rank_>0 && outer_rank_<=m.kmax && (gate_scal_.empty() || gate_scal_==scal_);
  const bool effect=gated_ && !adaptive_mode_ && (!pure_ || mix_);
@@ -443,8 +454,9 @@ double Kernel::edge_basis(const Edge& e,bool gate,std::vector<double>& v,std::ve
  // adaptive basis and its slope. Preserve both in the existing edge slot.
  double* outer_basis=gate && !Frozen && cache_admitted && adaptive_same_scale_ &&
      radial_mode_==RadialTableMode::Direct ?
-     step_adaptive_radial_.data()+edge_index*step_adaptive_width_:nullptr;
- double* cached_values=cache_admitted?step_fixed_radial_.data()+cache_slot*2*std::size_t(m.radial_funcs):nullptr;
+     (edge_index*step_adaptive_width_<step_adaptive_radial_.size()?
+        step_adaptive_radial_.data()+edge_index*step_adaptive_width_:nullptr):nullptr;
+ double* cached_values=cache_admitted?step_fixed_radial_.data()+(adaptive_mode_?edge_index:cache_slot)*2*std::size_t(m.radial_funcs):nullptr;
  if(cached){
   std::copy(cached_values,cached_values+m.radial_funcs,rv.begin());
   if(Derivatives)std::copy(cached_values+m.radial_funcs,cached_values+2*m.radial_funcs,rd.begin());
@@ -1002,11 +1014,91 @@ void Kernel::prepare_edge_coefficients(const Edge&e){
    // adj*c*a*v and adj*c*signal are not reassociated or premultiplied.
    x[3]=x[1]+(gated_?x[2]*gate_[e.j*F+mu]:0);}}
 }
+// Populate exactly the same per-edge cache as the scalar first pass. The
+// endpoints can have unrelated species and need not share the same receiver.
+// Only the warp, recurrence and radial contraction are batched. Accumulation
+// into receiver moments and all force/virial reductions remain in edge order.
+template<bool OuterOnly>
+void Kernel::prefill_adaptive_gate(std::size_t first) {
+ const Model& m=model_;
+ const int L=m.lmax+1, F=m.radial_funcs, R=m.radial_size, C=m.species_count;
+ const auto& scale=gate_scal_.empty()?scal_:gate_scal_;
+ const std::size_t capacity=!step_fixed_ready_.empty() && step_adaptive_width_ ?
+     step_adaptive_radial_.size()/step_adaptive_width_:0;
+ if(!OuterOnly && adaptive_same_scale_ && first<capacity && first+8>capacity)return;
+ const bool outer=adaptive_same_scale_ && (OuterOnly || first<capacity);
+ const auto& coeff=gate_radial_.empty()?m.radial_coeffs:gate_radial_;
+ const int stride=gate_radial_.empty()?R+C:R;
+ const bool split=m.angular_max_dist!=m.max_dist;
+ alignas(64) double r[8],ra[8],slope[8],shift[8];
+ alignas(64) double rb[fast_ops::kMaxFastR][8],dr[fast_ops::kMaxFastR][8];
+ alignas(64) double rv[kAdaptiveLaneF][8],rd[kAdaptiveLaneF][8];
+ int pair[8];
+ double *val[8],*der[8];
+ for(int p=0;p<8;++p) {
+  const auto& e=edges_[first+p];
+  double r2=0.;for(double x:e.d)r2+=x*x;
+  r[p]=std::sqrt(r2);
+  if(!(r[p]>0.))throw std::runtime_error("distributed EFS neighborhood contains an invalid source or distance");
+  ra[p]=std::min(r[p],m.angular_max_dist);
+  r[p]=std::min(r[p],m.max_dist);
+  pair[p]=types_[e.i]*C+types_[e.j];
+ }
+ for(int k=0;k<(OuterOnly?outer_rank_:m.kmax);++k)for(int l=0;l<L;++l){
+  const int mu=k*L+l;
+  if(l==0||(l==1&&split)||scaling_mode_==1||scaling_mode_==3){
+   const int sb=scaling_mode_==2?k:(scaling_mode_==1?l:(scaling_mode_==0?0:mu));
+   for(int p=0;p<8;++p){
+    const int sc=2*sb*C*C+pair[p];
+    slope[p]=at(scale,sc,1);shift[p]=at(scale,sc+C*C,0);
+   }
+   fast_ops::eval_channel_lane8<true>(adaptive_asym_,k,m.kmax,l?ra:r,slope,shift,
+                  l?m.angular_max_dist:m.max_dist,m.scaling,R,rb,dr);
+  }
+  if(outer && k<outer_rank_){
+   const int shell=scaling_mode_==2?int(l>0 && split):l;
+   if(shell==l){
+    for(int p=0;p<8;++p){
+     const auto id=first+p;
+     const auto slot=OuterOnly?id%capacity:id;
+     val[p]=step_adaptive_radial_.data()+slot*step_adaptive_width_
+            +std::size_t(2)*R*(shell*outer_rank_+k);
+     der[p]=val[p]+R;
+    }
+    fast_ops::transpose_Nx8_to_8xN(rb,8,R,val);
+    fast_ops::transpose_Nx8_to_8xN(dr,8,R,der);
+   }
+  }
+  if(OuterOnly)continue;
+  const int off=mu*stride;
+  for(int p=0;p<8;++p){rv[mu][p]=0.;rd[mu][p]=0.;}
+  for(int q=0;q<R;++q){
+   const double a=at(coeff,off+q);
+   #pragma omp simd
+   for(int p=0;p<8;++p){rv[mu][p]+=a*rb[q][p];rd[mu][p]+=a*dr[q][p];}
+  }
+ }
+ if(OuterOnly)return;
+ for(int p=0;p<8;++p){
+  const auto slot=2*(first+p)+1;
+  val[p]=step_fixed_radial_.data()+(first+p)*2*F;
+  der[p]=val[p]+F;
+  step_fixed_ready_[slot]=1;
+ }
+ fast_ops::transpose_Nx8_to_8xN(rv,8,F,val);
+ fast_ops::transpose_Nx8_to_8xN(rd,8,F,der);
+}
 template<bool Frozen,bool Gate,bool Stream>
 void Kernel::forward_moments(std::vector<double>& moments){
  const int M=model_.moments;
  auto&v=v_scratch_;auto&d=d_scratch_;
+ const auto batch_end=Gate && !Frozen && adaptive_lanes_ && radial_mode_==RadialTableMode::Direct ?
+    (step_fixed_ready_.size()/2/8)*8:0;
  for(const auto&e:edges_){
+  if(Gate && !Frozen && batch_end) {
+   const auto id=std::size_t(&e-edges_.data());
+   if(id<batch_end && (id&7u)==0)prefill_adaptive_gate<false>(id);
+  }
   edge_basis<Frozen,false,!Stream>(e,Gate,v,d);
   prepare_edge_coefficients<Gate>(e);
   // The active set is empty outside the outer cutoff. Scratch values outside
@@ -1018,11 +1110,59 @@ void Kernel::forward_moments(std::vector<double>& moments){
   }
  }
 }
+// Reduce all channels that use the same harmonic before applying its
+// coordinate derivative. Use distinct slots for periodic images, and
+// accumulate endpoint forces in the original neighbor-list order.
+bool Kernel::pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const{
+ const auto& m=model_;
+ const int F=m.radial_funcs;
+ const int center=edges_[first].i;
+ const double* src[8];
+ const double* curves[8];
+ const auto* ci=gate_type_.data()+std::size_t(types_[center])*F;
+ alignas(64) double ux[8],uy[8],uz[8],ir[8],within[8];
+ for(int p=0;p<8;++p){
+  const auto id=first+p;
+  const auto& e=edges_[id];
+  if(e.i!=center || !step_fixed_ready_[2*id+1])return false;
+  double r2=0.;for(double v:e.d)r2+=v*v;
+  const double r=std::sqrt(r2);
+  if(!(r>0. && r<m.max_dist))return false;
+  ir[p]=1./r; ux[p]=e.d[0]*ir[p]; uy[p]=e.d[1]*ir[p]; uz[p]=e.d[2]*ir[p];
+  within[p]=r<m.angular_max_dist?1.:0.;
+  curves[p]=step_fixed_radial_.data()+id*2*F;
+  src[p]=gate_type_.data()+std::size_t(types_[e.j])*F;
+ }
+ alignas(64) double y[fast_ops::kMaxFastH][8],da[fast_ops::kMaxFastH][8]={};
+ alignas(64) double v[2*kAdaptiveLaneF][8],neighbor[kAdaptiveLaneF][8];
+ alignas(64) double gx[8],gy[8],gz[8],dr[8]={};
+ fast_ops::blocked_sh_lane8(m.lmax,ux,uy,uz,y);
+ fast_ops::transpose_8xN_to_Nx8(curves,8,2*F,v);
+ fast_ops::transpose_8xN_to_Nx8(src,8,F,neighbor);
+ const double* row=adj+std::size_t(center)*m.moments;
+ for(std::size_t b=0;b<basic_mu_.size();++b){
+  const int mu=basic_mu_[b],sh=basic_sh_[b];
+  const double seed=row[b]*ci[mu];
+  #pragma omp simd
+  for(int p=0;p<8;++p){
+   const double alpha=seed*neighbor[mu][p]*(sh?within[p]:1.);
+   dr[p]+=alpha*y[sh][p]*v[F+mu][p];
+   da[sh][p]+=alpha*v[mu][p];
+  }
+ }
+ fast_ops::blocked_sh_reverse_lane8(m.lmax,ux,uy,uz,ir,dr,y,da,gx,gy,gz);
+ for(int p=0;p<8;++p)add_force(out,edges_[first+p],{{gx[p],gy[p],gz[p]}});
+ return true;
+}
 template<bool Frozen,bool Stream,bool Gate>
 void Kernel::coordinate_reverse(const std::vector<double>&moment_adj,Result&result){
  const Model&m=model_;const int M=m.moments,F=m.radial_funcs;
  auto&v=v_scratch_;auto&d=d_scratch_;
- for(const auto&e:edges_){
+ const auto batch_end=Gate && adaptive_pull_lanes_ ? step_fixed_ready_.size()/2 : 0;
+ for(std::size_t id=0;id<edges_.size();){
+  if(Gate && id+8<=batch_end && edges_[id].i==edges_[id+7].i &&
+     pull_adaptive_gate(id,moment_adj.data(),result)){id+=8;continue;}
+  const auto& e=edges_[id++];
   const double r=edge_basis<Frozen,true,!Stream>(e,Gate,v,d);
   prepare_edge_coefficients<Gate>(e);
   const bool within=r<m.max_dist;std::array<double,3>g{{0,0,0}};
@@ -1269,9 +1409,9 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  step_adaptive_width_=adaptive_ && !mix_?adaptive_->cached_radial_width():0;
  if(step_radial_cache_enabled_ && !edges_.empty()){
   // Retain complete slots for a bounded prefix; all other edges evaluate normally.
-  const std::size_t fixed_width=4*std::size_t(F);
+  const std::size_t fixed_width=(adaptive_mode_?2:4)*std::size_t(F);
   const std::size_t bytes_per_edge=(fixed_width+step_adaptive_width_)*sizeof(double)+2;
-  const std::size_t cached_edges=std::min(edges_.size(),step_radial_budget_/bytes_per_edge);
+  std::size_t cached_edges=std::min(edges_.size(),step_radial_budget_/bytes_per_edge);
   // With a frozen gate, the uncontracted basis is only needed from
   // the outer forward pass until its coordinate/feature adjoints. Reuse
   // a small group of complete receivers. The direct same-scale pass,
@@ -1292,14 +1432,47 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
     adaptive_tile_rows_=std::min(cached_edges,std::max(longest,std::min<std::size_t>(512,target)));
    }
   }
+  std::size_t radial_rows=adaptive_tile_rows_ && !prefilled?adaptive_tile_rows_:cached_edges;
+  std::size_t reserved_edges=cached_edges;
+  // Inner records cross both halo exchanges. Retain as many as possible.
+  // Outer rows are much wider, but only a single tile has to stay live.
+  // Reserve inner slots in coarse blocks so small neighbor list changes
+  // do not keep reallocating the outer basis.
+  if(adaptive_tile_rows_ && cached_edges<edges_.size()){
+   const std::size_t row=step_adaptive_width_*sizeof(double);
+   const std::size_t fixed=fixed_width*sizeof(double)+2;
+   const auto limit=(step_radial_budget_-adaptive_tile_rows_*row)/fixed;
+   const auto target=(edges_.size()+1023)/1024*1024;
+   reserved_edges=std::min(target,limit);
+   cached_edges=std::min(edges_.size(),reserved_edges);
+   if(prefilled)radial_rows=(step_radial_budget_-reserved_edges*fixed)/row;
+  }
+  const std::size_t inner=reserved_edges*fixed_width,outer=radial_rows*step_adaptive_width_;
+  // A new neighbor list can change how much space belongs to each part.
+  // Release excess capacities before growing the other one, even on a
+  // transition back to an untiled neighborhood.
+  const auto ready=std::max(2*reserved_edges,step_fixed_ready_.capacity());
+  if(ready>step_radial_budget_ ||
+     std::max(inner,step_fixed_radial_.capacity())+std::max(outer,step_adaptive_radial_.capacity())>
+         (step_radial_budget_-ready)/sizeof(double)){
+   if(step_fixed_radial_.capacity()>inner)std::vector<double>().swap(step_fixed_radial_);
+   if(step_adaptive_radial_.capacity()>outer)std::vector<double>().swap(step_adaptive_radial_);
+   if(step_fixed_ready_.capacity()>2*reserved_edges)std::vector<unsigned char>().swap(step_fixed_ready_);
+  }
   const auto resize_exact=[](std::vector<double>& values,std::size_t size){
-   if(size>values.capacity())std::vector<double>(size).swap(values);
-   else values.resize(size);
+   if(size>values.capacity()){
+    std::vector<double>().swap(values);
+    values.reserve(size);
+   }
+   values.resize(size);
   };
   try{
-   resize_exact(step_fixed_radial_,cached_edges*fixed_width);
-   const auto radial_rows=adaptive_tile_rows_ && !prefilled?adaptive_tile_rows_:cached_edges;
-   resize_exact(step_adaptive_radial_,radial_rows*step_adaptive_width_);
+   resize_exact(step_fixed_radial_,inner);
+   resize_exact(step_adaptive_radial_,outer);
+   if(2*reserved_edges>step_fixed_ready_.capacity()){
+    std::vector<unsigned char>().swap(step_fixed_ready_);
+    step_fixed_ready_.reserve(2*reserved_edges);
+   }
    step_fixed_ready_.assign(2*cached_edges,0);
   }catch(const std::bad_alloc&){
    std::vector<double>().swap(step_fixed_radial_);
@@ -1433,7 +1606,8 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  for(int i=0;i<owned_;++i)contract(outer_moments_.data()+i*M,false);
  stage(0);
  const bool prefilled=!Frozen && adaptive_same_scale_ && radial_mode_==RadialTableMode::Direct;
- const auto capacity=step_fixed_ready_.size()/2;
+ const auto capacity=!step_fixed_ready_.empty() && step_adaptive_width_ ?
+     step_adaptive_radial_.size()/step_adaptive_width_:0;
  const auto adaptive_cache=[&](std::size_t id,std::size_t first)->double*{
   if(!capacity || (!adaptive_tile_rows_ && id>=capacity))return nullptr;
   // Direct gate reuse lives in the original prefix. A tile never has
@@ -1441,10 +1615,11 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
   const auto slot=prefilled?(id<capacity?id:id%capacity):id-first;
   return step_adaptive_radial_.data()+slot*step_adaptive_width_;
  };
+ std::size_t extra=0;
  const auto adaptive_forward=[&](std::size_t id,std::size_t first){
   const auto& e=edges_[id];
   double* cache=adaptive_cache(id,first);
-  bool ready=prefilled && id<capacity;
+  bool ready=prefilled && (id<capacity || id<extra);
   if(Frozen && cache && adaptive_fast_){
    const auto* md=edge_metadata(e);
    double dist;
@@ -1480,6 +1655,12 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
    while(stop>first && edges_[stop-1].i==end_atom)--stop;
    if(stop==first)throw std::logic_error("SUS2 embedded: split center in outer tile");
    if(adaptive_tile_rows_){
+    if(prefilled && adaptive_lanes_ && stop>capacity){
+     // Refill only fully consumed cache slots, then process any short tail
+     // with the scalar evaluator. No work crosses a receiver boundary.
+     extra=std::max(first,capacity);
+     for(;extra+8<=stop;extra+=8)prefill_adaptive_gate<true>(extra);
+    }
     for(auto k=first;k<stop;++k)adaptive_forward(k,first);
    }else{
     prepare_mix_tile(first,stop-first);
