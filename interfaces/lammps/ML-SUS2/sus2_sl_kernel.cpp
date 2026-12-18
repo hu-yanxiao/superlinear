@@ -1349,7 +1349,11 @@ void Kernel::plan_mix_cache() {
  // Small lists benefit more from keeping all pairs in the same batch.
  constexpr std::size_t large=16u*1024u*1024u/sizeof(double);
  constexpr std::size_t target=576u*1024u/sizeof(double);
- const bool stream=N>large/mix_cache_stride_;
+ // The packed projection already stores a short basis bank, performs a
+ // single inner/outer basis sweep, and projects batches of exact inverse
+ // images. Cutting such lists into very small center groups repeats the
+ // sweep and discards pair reuse. Preserve its full-list route if it fits.
+ const bool stream=!mix_->cross_packed() && N>large/mix_cache_stride_;
  const auto hot_rows=std::max<std::size_t>(8,target/mix_cache_stride_);
  if(mix_tiles_allowed_ && count>=64 && (stream || count<N-N/5) && inner &&
     (adaptive_mode_ || dir_lmax_)) {

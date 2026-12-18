@@ -292,6 +292,17 @@ If retaining a warp also requires harmonic storage, both are charged.
 Small lists that fit stay in one batch to retain more reverse-image pairs.
 Each unpaired edge is evaluated with its own ordered radial data.
 
+The direct 1.24 cross projection has a separate compact layout when a
+short basis bank and its projected values fit the packing criterion.
+It keeps a full list when possible, even above 16 MiB, so that the
+inner and outer layers share a basis sweep and inverse images can stay
+paired. A tight step budget still permits center tiles or a prefix cache.
+During the reverse sweep each moment adjoint contributes to both the
+radial contraction and the harmonic adjoint. The harmonic derivative is
+applied once after reduction over all output channels. Basis sizes 8
+and 10 have fixed-width loops, with a runtime-width loop for other sizes.
+Use `SUS2_SL_CROSS_BATCH=0` to compare with the ordinary contraction.
+
 For eligible output ranks 4 through 16, the general Effect mix route
 contracts a contiguous row of outputs at once. The Adaptive mix table
 route can use the same layout for scalar gates with at most 64 amplitude

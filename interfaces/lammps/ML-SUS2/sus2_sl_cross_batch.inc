@@ -544,7 +544,9 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
         factor[t*F+u]=c[0]*(c[3]+c[2]*signal[u]);
         if(Reverse)coupling[t*F+u]=c[0]*c[2];
       }
-      if(Reverse)std::fill_n(signal,F,0.);
+      // All active orders are overwritten below. Only the inactive tail
+      // of a scalar-only edge needs explicit zero adjoints.
+      if(Reverse && orders[t]<L)std::fill(signal+orders[t]*K,signal+F,0.);
     }
     for(int l=0;l<L;++l) {
       const int nm=2*l+1;
@@ -560,17 +562,45 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
         const auto* cache=record(start+t);
         if(Reverse) {
           const auto* row=moments.data()+std::size_t(e.i)*model_.moments+offset;
-          for(int o=0;o<O;++o) {
-            double a=0.;
-            for(int m=0;m<nm;++m)a+=row[(O-o-1)*nm+m]*cache[l*l+m];
-            out[t*O+o]=a;
+          // The same outer adjoint drives both the radial and angular
+          // derivatives. Accumulate dY over the channels here, before the
+          // matrix product, instead of fetching the moment rows again.
+          const auto* saved=cache+projected+l*O;
+          const auto pull=[&](auto width) {
+            constexpr int M=decltype(width)::value;
+            double dy[9]={};
+            for(int o=0;o<O;++o) {
+              const auto* a=row+(O-o-1)*M;
+              double dv=0.;
+              for(int m=0;m<M;++m) {
+                dv+=a[m]*cache[l*l+m];
+                dy[m]+=a[m]*saved[o];
+              }
+              out[t*O+o]=dv;
+            }
+            for(int m=0;m<M;++m)for(int q=0;q<3;++q)
+              gradients[t][q]+=dy[m]*cache[H+3*(l*l+m)+q];
+          };
+          switch(nm) {
+          case 1: pull(std::integral_constant<int,1>{}); break;
+          case 3: pull(std::integral_constant<int,3>{}); break;
+          case 5: pull(std::integral_constant<int,5>{}); break;
+          case 7: pull(std::integral_constant<int,7>{}); break;
+          case 9: pull(std::integral_constant<int,9>{}); break;
+          default: throw std::runtime_error("Unsupported spherical harmonic width");
           }
         } else {
-          for(int k=0;k<K;++k) {
-            const auto* raw=cache+shell+2*k*B;
-            const double a=factor[t*F+l*K+k];
-            for(int b=0;b<B;++b)x[t*W+k*B+b]=raw[b]*a;
-          }
+          const auto fill=[&](auto size) {
+            const int nb=decltype(size)::value?decltype(size)::value:B;
+            for(int k=0;k<K;++k) {
+              const auto* raw=cache+shell+2*k*nb;
+              const double a=factor[t*F+l*K+k];
+              for(int b=0;b<nb;++b)x[t*W+k*nb+b]=raw[b]*a;
+            }
+          };
+          if(B==8)fill(std::integral_constant<int,8>{});
+          else if(B==10)fill(std::integral_constant<int,10>{});
+          else fill(std::integral_constant<int,0>{});
         }
       }
       // V = (factor * B) W^T. For the adjoint U = dV W, both the
@@ -581,30 +611,33 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
         const Edge& e=edges[start+t];
         auto* row=moments.data()+std::size_t(e.i)*model_.moments+offset;
         auto* cache=record(start+t);
-        auto* saved=cache+projected+l*O;
-        for(int o=0;o<O;++o) {
-          auto* moment=row+(O-o-1)*nm;
-          if(Reverse) {
-            for(int m=0;m<nm;++m)for(int q=0;q<3;++q)
-              gradients[t][q]+=moment[m]*saved[o]*cache[H+3*(l*l+m)+q];
-          } else {
+        if(!Reverse) {
+          auto* saved=cache+projected+l*O;
+          for(int o=0;o<O;++o){
+            auto* moment=row+(O-o-1)*nm;
             saved[o]=out[t*O+o];
             for(int m=0;m<nm;++m)moment[m]+=saved[o]*cache[l*l+m];
           }
+          continue;
         }
-        if(!Reverse)continue;
         double dr=0.;
-        for(int k=0;k<K;++k) {
-          const auto* raw=cache+shell+2*k*B;
-          const auto* u=x+t*W+k*B;
-          double dv=0.,ds=0.;
-          for(int b=0;b<B;++b){dv+=raw[b]*u[b];ds+=raw[b+B]*u[b];}
-          const int a=l*K+k;
-          dr+=ds*factor[t*F+a];
-          const double g=dv*coupling[t*F+a];
-          gate_adj_[std::size_t(e.j)*F+k*L+l]+=g;
-          cache[tail+a]=g;
-        }
+        const auto radial=[&](auto size) {
+          const int nb=decltype(size)::value?decltype(size)::value:B;
+          for(int k=0;k<K;++k) {
+            const auto* raw=cache+shell+2*k*nb;
+            const auto* u=x+t*W+k*nb;
+            double dv=0.,ds=0.;
+            for(int b=0;b<nb;++b){dv+=raw[b]*u[b];ds+=raw[b+nb]*u[b];}
+            const int a=l*K+k;
+            dr+=ds*factor[t*F+a];
+            const double g=dv*coupling[t*F+a];
+            gate_adj_[std::size_t(e.j)*F+k*L+l]+=g;
+            cache[tail+a]=g;
+          }
+        };
+        if(B==8)radial(std::integral_constant<int,8>{});
+        else if(B==10)radial(std::integral_constant<int,10>{});
+        else radial(std::integral_constant<int,0>{});
         for(int q=0;q<3;++q)gradients[t][q]+=dr*e.d[q]/radius[t];
       }
     }
