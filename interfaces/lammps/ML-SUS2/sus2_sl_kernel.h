@@ -170,7 +170,9 @@ class Kernel {
   std::size_t step_radial_budget_=0;
   std::vector<double> step_fixed_radial_,step_adaptive_radial_;
   std::vector<unsigned char> step_fixed_ready_;
-  int step_adaptive_width_=0;
+  std::size_t step_adaptive_width_=0;
+  bool adaptive_tiles_allowed_=false;
+  std::size_t adaptive_tile_rows_=0;
   bool adaptive_fast_=false,adaptive_same_scale_=false;
   bool profile_enabled_=false;
   std::array<double,5> outer_profile_{};

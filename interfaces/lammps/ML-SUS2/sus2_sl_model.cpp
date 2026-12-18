@@ -51,6 +51,9 @@ void validate_index_capacity(const Model &m) {
     const bool shared=m.text("adaptive_radial_projection","full")=="shared-n";
     const int latent=shared?m.integer("adaptive_radial_shared_n_rank",1):1;
     require(O>0 && latent>0,"invalid adaptive rank");
+    // In ordinary Adaptive, output o indexes the raw k=o basis and its
+    // species amplitudes directly. Mix-basis has an independent output axis.
+    require(adaptive_mix || O<=m.kmax,"adaptive radial coefficients require O <= raw K");
     const int rows=index_product("Adaptive rows",{L,O,R});
     const bool shared_o=m.text("adaptive_radial_projection","full")=="shared-o";
     const int projection=shared?index_product("Adaptive projection rows",{L,O,latent}):shared_o?rows/O:rows;

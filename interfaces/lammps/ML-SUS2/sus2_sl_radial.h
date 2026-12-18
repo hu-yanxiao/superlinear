@@ -40,6 +40,10 @@ class Radial {
   // Frozen hits/fallbacks count scalar contraction requests; generic counts
   // count basis-vector requests. tables/bytes describe resident knot storage.
   RadialTableStats stats() const;
+  std::size_t basis_index_bytes() const;
+  // Fill an ordinary Adaptive edge record from already admitted basis tables.
+  // On a miss no counters change and the caller evaluates the usual path.
+  bool eval_adaptive_tables(double r,int ti,int tj,double* record,std::size_t width);
   // Frozen Legacy coefficient contractions. Dynamic Adaptive coefficients must
   // use eval() or eval_view(). Calling configure invalidates knots, not requests.
   void freeze(const Model& model);
@@ -91,6 +95,16 @@ class Radial {
     std::vector<FastRun> runs;
   };
   std::vector<FastGroup> fast_groups_;
+  struct BasisGroup {
+    std::vector<radial_math::AnyRadialBasis::InferenceLane> lanes;
+    bool packed=false;
+    std::size_t intervals=0, attempted=0;
+    double step=0;
+  };
+  std::vector<BasisGroup> basis_groups_;
+  int basis_orders_=0, basis_outputs_=0;
+  bool basis_by_k_=false;
+  bool basis_batch_=false;
   void compile_fast_group(std::size_t gidx, const std::size_t* handles);
   void free_shared_windows();
   struct SharedState;

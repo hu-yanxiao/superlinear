@@ -17,6 +17,8 @@
 #include <iostream>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <functional>
 #include <limits>
 
 namespace LAMMPS_NS { namespace SUS2SL { namespace radial_math {
@@ -43,6 +45,11 @@ private:
 		std::size_t intervals;
 		// Each knot stores [rb_size values, rb_size r-derivatives].
 		std::vector<double> knots;
+		// After binding an active group, storage is pinned until a full reset.
+		// A zero stride means that no view has escaped yet.
+		std::shared_ptr<const std::vector<double>> panel;
+		std::size_t index=0, pitch=0;
+		const double* data() const {return panel?panel->data()+index:knots.data();}
 	};
 	RadialTableMode inference_table_mode_ = RadialTableMode::Direct;
 	bool inference_table_active_ = false, inference_table_building_ = false;
@@ -104,6 +111,15 @@ public:
 	bool SetInferenceRadialTableActive(bool active);
 	bool IsInferenceRadialTableActive() const { return inference_table_active_; }
 	RadialTableStats GetInferenceRadialTableStats() const;
+	// Borrow from a qualified entry only. New map nodes preserve pointers.
+	// ConfigureInferenceRadialTable releases all nodes and invalidates views.
+	struct InferenceKey { double slope,shift,cutoff; int k; };
+	struct InferenceLane { const double* data; std::size_t pitch; };
+	bool InferenceKnots(const std::vector<InferenceKey>& keys,
+	                    std::vector<InferenceLane>& lanes,
+	                    std::size_t& intervals,double& step,bool& packed);
+	std::size_t InferenceTableCount() const {return inference_table_stats_.tables;}
+	void AddInferenceHits(std::size_t count) { inference_table_stats_.hits+=count; }
 
 	AnyRadialBasis(double _min_dist, double _max_dist, int _size);;
 	AnyRadialBasis(std::ifstream& ifs);

@@ -148,6 +148,7 @@ Radial::Radial(const std::string& type, double lo, double hi, int n,
   basis_->SetInferenceRadialTableActive(true);
 }
 void Radial::configure(RadialTableMode mode, double spacing, std::size_t max_bytes) {
+  basis_groups_.clear();
   basis_->ConfigureInferenceRadialTable(mode,spacing,max_bytes);
   mode_=mode;spacing_=spacing;budget_=max_bytes;
   frozen_stats_=RadialTableStats();retired_stats_=RadialTableStats();
@@ -197,7 +198,13 @@ void interpolate_four(const double* a,const double* b,const double* w,double* va
 RadialTableStats Radial::stats() const {
  auto s=basis_->GetInferenceRadialTableStats();add_stats(s,retired_stats_);add_stats(s,frozen_stats_);return s;
 }
+std::size_t Radial::basis_index_bytes() const {
+ std::size_t bytes=basis_groups_.capacity()*sizeof(BasisGroup);
+ for(const auto& q:basis_groups_)bytes+=q.lanes.capacity()*sizeof(radial_math::AnyRadialBasis::InferenceLane);
+ return bytes;
+}
 void Radial::reset_generic_budget() {
+ basis_groups_.clear();
  auto s=basis_->GetInferenceRadialTableStats();s.tables=0;s.bytes=0;add_stats(retired_stats_,s);
  basis_->ConfigureInferenceRadialTable(mode_,spacing_,budget_-frozen_stats_.bytes);
 }
@@ -210,6 +217,17 @@ void Radial::freeze(const Model& m) {
 }
 void Radial::freeze(const Model& m,const std::vector<int>& used_species) {
  configure(mode_,spacing_,budget_);
+ basis_batch_=false;
+ if(m.text("outer_radial_mode")=="adaptive-coefficients"){
+  basis_orders_=m.lmax+1;
+  basis_outputs_=m.integer("outer_k_rank",1);
+  basis_by_k_=m.text("scaling_map","LK")=="K";
+  const char* flag=std::getenv("SUS2_SL_ADAPTIVE_TABLE_BATCH");
+  if(flag&&std::strcmp(flag,"0")&&std::strcmp(flag,"1"))
+    throw std::invalid_argument("SUS2_SL_ADAPTIVE_TABLE_BATCH must be 0 or 1");
+  basis_batch_=(!flag||flag[0]=='1') && basis_outputs_>0 && basis_outputs_<=m.kmax &&
+    std::size_t(m.radial_funcs)==std::size_t(basis_orders_)*m.kmax;
+ }
  frozen_.clear();frozen_ids_.clear();frozen_tiles_.clear(); fast_groups_.clear();frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;
  if(used_species.empty()||m.species_count<=0||m.radial_funcs<=0||m.radial_size<=0||m.lmax<0)return;
  try {
@@ -252,6 +270,87 @@ void Radial::freeze(const Model& m,const std::vector<int>& used_species) {
  frozen_tiles_.clear(); fast_groups_.clear();
  }catch(const std::bad_alloc&){std::vector<Frozen>().swap(frozen_);std::vector<std::size_t>().swap(frozen_ids_);std::vector<Tile>().swap(frozen_tiles_);frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;}
  catch(const std::length_error&){std::vector<Frozen>().swap(frozen_);std::vector<std::size_t>().swap(frozen_ids_);std::vector<Tile>().swap(frozen_tiles_);frozen_species_slots_.clear();frozen_pairs_=0;frozen_model_pairs_=0;frozen_used_species_=0;frozen_model_species_=0;frozen_funcs_=0;}
+}
+namespace {
+template<int Fixed>
+inline void basis_interpolate(const double* a, const double* b, int n, const double* w,
+                              double* __restrict values) {
+ const int R=Fixed?Fixed:n;
+ double* slopes=values+R;
+ for(int q=0;q<R;++q){
+  const double l=a[q],dl=a[R+q],h=b[q],dh=b[R+q];
+  values[q]=w[0]*l+w[1]*dl+w[2]*h+w[3]*dh;
+  slopes[q]=w[4]*l+w[5]*dl+w[6]*h+w[7]*dh;
+ }
+}
+template<int Fixed>
+void basis_batch(const radial_math::AnyRadialBasis::InferenceLane* lanes,int count,
+                 int n,std::size_t node,const double* w,bool packed,double* __restrict dst) {
+ const int R=Fixed?Fixed:n;
+ if(packed){
+  const double* row=lanes[0].data+node*lanes[0].pitch;
+  const double* next=row+lanes[0].pitch;
+  for(int j=0;j<count;++j){
+   const auto pos=std::size_t(j)*2*R;
+   basis_interpolate<Fixed>(row+pos,next+pos,R,w,dst+pos);
+  }
+ }else for(int j=0;j<count;++j){
+  const double* a=lanes[j].data+node*lanes[j].pitch;
+  basis_interpolate<Fixed>(a,a+lanes[j].pitch,R,w,dst+std::size_t(j)*2*R);
+ }
+}
+}
+bool Radial::eval_adaptive_tables(double r,int ti,int tj,double* record,std::size_t width){
+ if(!basis_batch_ || !record || frozen_ids_.empty() || mode_==RadialTableMode::Direct ||
+    ti<0 || tj<0 || ti>=frozen_model_species_ || tj>=frozen_model_species_)return false;
+ const int a=frozen_species_slots_[ti],b=frozen_species_slots_[tj];
+ const double lo=std::max(0.,basis_->min_dist);
+ if(a<0 || b<0 || !(r>=lo && r<basis_->max_dist))return false;
+ const bool split=angular_cutoff_!=basis_->max_dist;
+ const int R=basis_->rb_size,O=basis_outputs_;
+ const int shells=basis_by_k_?(split?2:1):basis_orders_;
+ if(width!=std::size_t(2)*R*O*shells)return false;
+ // Nothing to read before the ordinary evaluator has populated the cache.
+ const auto tables=basis_->InferenceTableCount();
+ if(!tables)return false;
+ const std::size_t pair=std::size_t(a)*frozen_used_species_+b;
+ const auto* ids=frozen_ids_.data()+pair*frozen_funcs_;
+ const int groups=(split && r<angular_cutoff_ && basis_orders_>1)?2:1;
+ // Bind the full shell before writing a value. Never build a new knot,
+ // consume table budget, or change the order of lazy table admission.
+ try{
+  if(basis_groups_.empty())basis_groups_.resize(frozen_pairs_*(split?2:1));
+  auto* bg=basis_groups_.data()+pair*(split?2:1);
+  for(int s=0;s<groups;++s){
+   auto& q=bg[s];
+   if(!q.lanes.empty())continue;
+   if(q.attempted==tables)return false;
+   q.attempted=tables;
+   const int count=O*(split ? (s?shells-1:1) : shells);
+   std::vector<radial_math::AnyRadialBasis::InferenceKey> keys(count);
+   for(int i=0;i<count;++i){
+    const auto& f=frozen_[ids[(i%O)*basis_orders_+s+i/O]];
+    keys[i]={f.slope,f.shift,f.cutoff,f.channel};
+   }
+   if(!basis_->InferenceKnots(keys,q.lanes,q.intervals,q.step,q.packed))return false;
+  }
+  for(int s=0;s<groups;++s){
+   const auto& q=bg[s];
+   const auto i=std::min(std::size_t((r-lo)/q.step),q.intervals-1);
+   const double h=q.step,t=(r-(lo+i*h))/h,t2=t*t,t3=t2*t;
+   const double w[8]={2*t3-3*t2+1,(t3-2*t2+t)*h,-2*t3+3*t2,(t3-t2)*h,
+                      (6*t2-6*t)/h,3*t2-4*t+1,(-6*t2+6*t)/h,3*t2-2*t};
+   const int count=int(q.lanes.size());
+   double* output=record+std::size_t(s)*2*O*R;
+   if(R==8)basis_batch<8>(q.lanes.data(),count,R,i,w,q.packed,output);
+   else if(R==10)basis_batch<10>(q.lanes.data(),count,R,i,w,q.packed,output);
+   else basis_batch<0>(q.lanes.data(),count,R,i,w,q.packed,output);
+   basis_->AddInferenceHits(count);
+  }
+  return true;
+ }catch(const std::bad_alloc&){basis_batch_=false;}
+ catch(const std::length_error&){basis_batch_=false;}
+ return false;
 }
 void Radial::pack_frozen(Frozen& f) {
  if(!tiled_)return;

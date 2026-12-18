@@ -9,9 +9,54 @@
 #include <cmath>
 #include "sus2_sl_fast_ops.h"
 #include <stdexcept>
+#include <type_traits>
 namespace LAMMPS_NS { namespace SUS2SL {
 namespace {
 int node(int rank,int H,int l,int a,int m){return rank*(H-(l+1)*(l+1))+(rank-1-a)*(2*l+1)+m+l;}
+// The full linear projection already supplies base + amplitude * h_j.
+// Reduce the derivative of each real harmonic across o before multiplying
+// by its three coordinate derivatives. Keep the original projected adjoint
+// (including the amplitude) on every edge, including ghost sources.
+template<bool Reverse, int Fixed>
+inline void cached_scalar_edge(const Model& m,int active_L,int O,bool by_k,bool split,int ti,int tj,
+    const double* rb_all,const double* projected,const double* amp,const double* y,const double* dy,
+    const std::array<double,3>& d,double r,const double* adj,double* pa,double* moments,
+    std::array<double,3>* gradient){
+ const int L=m.lmax+1,H=L*L,R=Fixed?Fixed:m.radial_size,C=m.species_count;
+ double radial_seed=0.;
+ for(int l=0;l<active_L;++l){
+  const int shell=by_k?int(split && l>0):l;
+  const int width=2*l+1;
+  double angular_seed[9]={}; // Model::validate requires l <= 4
+  for(int o=0;o<O;++o){
+   const auto row=std::size_t(l*O+o)*R;
+   const double* rb=rb_all+std::size_t(shell*O+o)*2*R;
+   const double* coeff=projected+row;
+   const double* s=m.radial_coeffs.data()+std::size_t(o*L+l)*(R+C)+R;
+   const double species=s[ti]*s[tj];
+   double rv=0.,rd=0.;
+   for(int n=0;n<R;++n){
+    rv+=coeff[n]*rb[n];
+    if(Reverse)rd+=coeff[n]*rb[R+n];
+   }
+   const double scale=species*rv;
+   const int base=node(O,H,l,o,-l);
+   if(Reverse){
+    double value=0.;
+    for(int j=0;j<width;++j){
+     value+=adj[base+j]*y[l*l+j];
+     angular_seed[j]+=adj[base+j]*scale;
+    }
+    const double seed=species*value;
+    radial_seed+=seed*rd;
+    for(int n=0;n<R;++n)pa[row+n]+=seed*rb[n]*amp[row+n];
+   }else for(int j=0;j<width;++j)moments[base+j]+=scale*y[l*l+j];
+  }
+  if(Reverse)for(int j=0;j<width;++j)for(int a=0;a<3;++a)
+   (*gradient)[a]+=angular_seed[j]*dy[3*(l*l+j)+a];
+ }
+ if(Reverse)for(int a=0;a<3;++a)(*gradient)[a]+=radial_seed*d[a]/r;
+}
 }
 Adaptive::Adaptive(const Model&m):model_(m),q_(m.integer("two_layer_gate_scalar_count")),o_(m.integer("outer_k_rank",1)),g_(m.integer("two_layer_gate_k_rank")),tl_(m.integer("tensor_message_lmax")),latent_(1),rows_((m.lmax+1)*o_*m.radial_size),width_(q_),shared_n_(m.text("adaptive_radial_projection","full")=="shared-n"),species_(m.text("adaptive_radial_amplitude_mode","shared")=="species"),tanh_(m.text("adaptive_radial_activation","none")=="tanh") {
  m.validate();mix_=m.text("outer_radial_mode")=="adaptive-mix-basis";if(!mix_ && m.text("outer_radial_mode")!="adaptive-coefficients")throw std::runtime_error("Adaptive requires adaptive-coefficients model");
@@ -121,9 +166,9 @@ double Adaptive::mix_tensor(int l,int o,int component,const double* raw,double a
  return value;
 }
 int Adaptive::signal_width()const{return width_;}
-int Adaptive::cached_radial_width()const {
+std::size_t Adaptive::cached_radial_width()const {
  const int shells=scaling_map_==2?(model_.angular_max_dist==model_.max_dist?1:2):model_.lmax+1;
- return 2*model_.radial_size*o_*shells;
+ return std::size_t(2)*model_.radial_size*o_*shells;
 }
 int Adaptive::feature_moment_index(int f)const{
  if(f<0 || f>=width_)throw std::runtime_error("adaptive feature index out of range");
@@ -172,6 +217,20 @@ void Adaptive::edge(Radial&radial,const std::array<double,3>&d,int ti,int tj,con
  const auto* amp=amplitude_.data()+(species_?tj*rows_*latent_:0);
  const bool by_k=scaling_map_==2;
  const bool split=m.angular_max_dist!=m.max_dist;
+ if(effective && cached_radial && cached_ready &&
+    ((moments && !derivatives && !adj) || (gradient && adj && projected_adj))){
+  auto apply=[&](auto size){
+   constexpr int fixed=decltype(size)::value;
+   if(gradient)cached_scalar_edge<true,fixed>(m,active_L,o_,by_k,split,ti,tj,cached_radial,projected,
+       amp,y_.data(),dy_.data(),d,r,adj,pa,moments,gradient);
+   else cached_scalar_edge<false,fixed>(m,active_L,o_,by_k,split,ti,tj,cached_radial,projected,
+       amp,y_.data(),nullptr,d,r,nullptr,nullptr,moments,nullptr);
+  };
+  if(R==8)apply(std::integral_constant<int,8>{});
+  else if(R==10)apply(std::integral_constant<int,10>{});
+  else apply(std::integral_constant<int,0>{});
+  return;
+ }
  const bool need_dr=derivatives || cached_radial;
  // With K scaling only the scalar shell and the first angular shell
  // can differ. Read cached basis vectors in place in both passes.

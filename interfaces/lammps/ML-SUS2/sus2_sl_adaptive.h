@@ -14,7 +14,7 @@ class Adaptive {
            sizeof(int)*(gate_nodes_.capacity()+model_.scalar_mapping.capacity())+
            sizeof(Product)*model_.products.capacity()+sizeof(std::array<int,3>)*model_.basic.capacity();
   }
-  int cached_radial_width() const;
+  std::size_t cached_radial_width() const;
   int projection_width() const { return projection_rows_; }
   void project(const double*, double*) const;
   void project_cloud(int n,const unsigned char* active,const int* types,const double* raw,

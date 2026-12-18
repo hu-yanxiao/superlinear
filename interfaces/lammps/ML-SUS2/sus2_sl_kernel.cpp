@@ -221,6 +221,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  mix_warp_allowed_=effect_option("SUS2_SL_MIX_WARP_CACHE");
  mix_tiles_allowed_=effect_option("SUS2_SL_CPU_FAST") && effect_option("SUS2_SL_MIX_TILES");
  adaptive_fast_=adaptive_mode_ && !mix_ && effect_option("SUS2_SL_CPU_FAST");
+ adaptive_tiles_allowed_=adaptive_fast_ && !mixing_ && effect_option("SUS2_SL_ADAPTIVE_TILES");
  adaptive_same_scale_=adaptive_fast_ && outer_rank_>0 && outer_rank_<=m.kmax && (gate_scal_.empty() || gate_scal_==scal_);
  const bool effect=gated_ && !adaptive_mode_ && (!pure_ || mix_);
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
@@ -1264,22 +1265,45 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  // every slot is written before use. Clearing them forces a redundant
  // zero-fill of up to the entire per-rank budget on the next resize.
  step_fixed_ready_.clear();
+ adaptive_tile_rows_=0;
  step_adaptive_width_=adaptive_ && !mix_?adaptive_->cached_radial_width():0;
  if(step_radial_cache_enabled_ && !edges_.empty()){
   // Retain complete slots for a bounded prefix; all other edges evaluate normally.
   const std::size_t fixed_width=4*std::size_t(F);
   const std::size_t bytes_per_edge=(fixed_width+step_adaptive_width_)*sizeof(double)+2;
   const std::size_t cached_edges=std::min(edges_.size(),step_radial_budget_/bytes_per_edge);
+  // With a frozen gate, the uncontracted basis is only needed from
+  // the outer forward pass until its coordinate/feature adjoints. Reuse
+  // a small group of complete receivers. The direct same-scale pass,
+  // by contrast, writes these slots during the inner gate evaluation.
+  const bool prefilled=!Frozen && adaptive_same_scale_ && radial_mode_==RadialTableMode::Direct;
+  if(adaptive_tiles_allowed_ && step_adaptive_width_>0 && cached_edges){
+   std::size_t run=0,longest=0;
+   int last=-1;
+   bool grouped=true;
+   for(const auto& edge:edges_){
+    if(edge.i<last){grouped=false;break;}
+    run=edge.i==last?run+1:1;
+    last=edge.i;
+    longest=std::max(longest,run);
+   }
+   if(grouped && longest<=cached_edges){
+    const auto target=(640u*1024u)/sizeof(double)/step_adaptive_width_;
+    adaptive_tile_rows_=std::min(cached_edges,std::max(longest,std::min<std::size_t>(512,target)));
+   }
+  }
   const auto resize_exact=[](std::vector<double>& values,std::size_t size){
    if(size>values.capacity())std::vector<double>(size).swap(values);
    else values.resize(size);
   };
   try{
    resize_exact(step_fixed_radial_,cached_edges*fixed_width);
-   resize_exact(step_adaptive_radial_,cached_edges*step_adaptive_width_);
+   const auto radial_rows=adaptive_tile_rows_ && !prefilled?adaptive_tile_rows_:cached_edges;
+   resize_exact(step_adaptive_radial_,radial_rows*step_adaptive_width_);
    step_fixed_ready_.assign(2*cached_edges,0);
   }catch(const std::bad_alloc&){
    std::vector<double>().swap(step_fixed_radial_);
+   adaptive_tile_rows_=0;
    std::vector<double>().swap(step_adaptive_radial_);
    std::vector<unsigned char>().swap(step_fixed_ready_);
   }
@@ -1408,21 +1432,66 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  auto&v=v_scratch_;auto&d=d_scratch_;auto&s=s_scratch_;
  for(int i=0;i<owned_;++i)contract(outer_moments_.data()+i*M,false);
  stage(0);
- if(mix_tile_rows_){
+ const bool prefilled=!Frozen && adaptive_same_scale_ && radial_mode_==RadialTableMode::Direct;
+ const auto capacity=step_fixed_ready_.size()/2;
+ const auto adaptive_cache=[&](std::size_t id,std::size_t first)->double*{
+  if(!capacity || (!adaptive_tile_rows_ && id>=capacity))return nullptr;
+  // Direct gate reuse lives in the original prefix. A tile never has
+  // more edges than slots, so only previously consumed slots can wrap.
+  const auto slot=prefilled?(id<capacity?id:id%capacity):id-first;
+  return step_adaptive_radial_.data()+slot*step_adaptive_width_;
+ };
+ const auto adaptive_forward=[&](std::size_t id,std::size_t first){
+  const auto& e=edges_[id];
+  double* cache=adaptive_cache(id,first);
+  bool ready=prefilled && id<capacity;
+  if(Frozen && cache && adaptive_fast_){
+   const auto* md=edge_metadata(e);
+   double dist;
+   if(md)dist=md->distance;
+   else {double r2=0;for(double x:e.d)r2+=x*x;dist=std::sqrt(r2);}
+   ready=radial_.eval_adaptive_tables(dist,types_[e.i],types_[e.j],cache,step_adaptive_width_);
+  }
+  auto* moments=outer_moments_.data()+e.i*M+outer_begin_;
+  adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
+                  v,d,s,false,nullptr,nullptr,projected.data()+e.j*PW,nullptr,
+                  cache,ready,
+                  adaptive_fast_?moments:nullptr);
+  if(!adaptive_fast_)for(std::size_t b=0;b<v.size();++b)moments[b]+=v[b];
+ };
+ const auto adaptive_reverse=[&](std::size_t id,std::size_t first){
+  const auto& e=edges_[id];
+  double* cache=adaptive_cache(id,first);
+  const auto* adj=outer_adj_.data()+e.i*M+outer_begin_;
+  std::array<double,3>g{{0,0,0}};
+  adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
+                  v,d,s,true,adj,gate_adj_.data()+e.j*feature_width_,projected.data()+e.j*PW,
+                  projected_adj.data()+e.j*PW,cache,true,nullptr,adaptive_fast_?&g:nullptr);
+  if(!adaptive_fast_)for(std::size_t b=0;b<v.size();++b)for(int q=0;q<3;++q)g[q]+=adj[b]*d[3*b+q];
+  add_force(partial_,e,g);
+ };
+ const auto tile_rows=adaptive_tile_rows_?adaptive_tile_rows_:mix_tile_rows_;
+ if(tile_rows){
   std::size_t first=0;
   int start_atom=0;
   while(first<edges_.size()) {
-   std::size_t stop=first+std::min(mix_tile_rows_,edges_.size()-first);
+   std::size_t stop=first+std::min(tile_rows,edges_.size()-first);
    const int end_atom=stop==edges_.size()?owned_:edges_[stop].i;
    while(stop>first && edges_[stop-1].i==end_atom)--stop;
-   if(stop==first)throw std::logic_error("SUS2 embedded: split center in mix tile");
-   prepare_mix_tile(first,stop-first);
-   if(adaptive_mode_)mix_edges<false,false,true>(first,stop-first);
-   else mix_edges<false,false>(first,stop-first);
+   if(stop==first)throw std::logic_error("SUS2 embedded: split center in outer tile");
+   if(adaptive_tile_rows_){
+    for(auto k=first;k<stop;++k)adaptive_forward(k,first);
+   }else{
+    prepare_mix_tile(first,stop-first);
+    if(adaptive_mode_)mix_edges<false,false,true>(first,stop-first);
+    else mix_edges<false,false>(first,stop-first);
+   }
    stage(1);
    outer_rows(start_atom,end_atom);
    stage(2);
-   if(adaptive_mode_)mix_edges<false,true,true>(first,stop-first);
+   if(adaptive_tile_rows_){
+    for(auto k=first;k<stop;++k)adaptive_reverse(k,first);
+   }else if(adaptive_mode_)mix_edges<false,true,true>(first,stop-first);
    else mix_edges<false,true>(first,stop-first);
    stage(4);
    start_atom=end_atom;
@@ -1432,16 +1501,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  if(mix_ && adaptive_mode_)mix_edges<false,false,true>();
  else if(mix_)mix_edges<false,false>();
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,false>(e,v,d,s);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
- if(adaptive_ && !mix_)for(const auto&e:edges_){
-  const auto id=std::size_t(&e-edges_.data());
-  double* cache=id<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+id*step_adaptive_width_:nullptr;
-  auto* moments=outer_moments_.data()+e.i*M+outer_begin_;
-  adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
-                  v,d,s,false,nullptr,nullptr,projected.data()+e.j*PW,nullptr,
-                  cache,!Frozen && adaptive_same_scale_ && radial_mode_==RadialTableMode::Direct,
-                  adaptive_fast_?moments:nullptr);
-  if(!adaptive_fast_)for(std::size_t b=0;b<v.size();++b)moments[b]+=v[b];
- }
+ if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_forward(k,0);
  stage(1);
  outer_rows(0,owned_);
  stage(2);
@@ -1451,17 +1511,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  if(mix_ && adaptive_mode_)mix_edges<false,true,true>();
  else if(mix_)mix_edges<false,true>();
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,true>(e,v,d,s);std::array<double,3>g{{0,0,0}};for(std::size_t b=0;b<v.size();++b){double adj=outer_adj_[e.i*M+outer_begin_+b];if(gated_)for(int mu=0;mu<F;++mu)gate_adj_[e.j*F+mu]+=adj*s[b*F+mu];for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];}add_force(partial_,e,g);}
- if(adaptive_ && !mix_)for(const auto&e:edges_){
-  const auto id=std::size_t(&e-edges_.data());
-  double* cache=id<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+id*step_adaptive_width_:nullptr;
-  const auto* adj=outer_adj_.data()+e.i*M+outer_begin_;
-  std::array<double,3>g{{0,0,0}};
-  adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
-                  v,d,s,true,adj,gate_adj_.data()+e.j*feature_width_,projected.data()+e.j*PW,
-                  projected_adj.data()+e.j*PW,cache,true,nullptr,adaptive_fast_?&g:nullptr);
-  if(!adaptive_fast_)for(std::size_t b=0;b<v.size();++b)for(int q=0;q<3;++q)g[q]+=adj[b]*d[3*b+q];
-  add_force(partial_,e,g);
- }
+ if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_reverse(k,0);
  }
  // Reduce to the original q-width signal before the existing reverse MPI exchange.
  if(PW && !adaptive_projected_comm_){
@@ -1541,7 +1591,7 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
 
 double Kernel::memory_usage() const {
  const std::vector<double>* arrays[]={&dir_forward_,&dir_forward_dr_,&dir_polar_,&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
- std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes;
+ std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes+radial_.basis_index_bytes();
  // Report allocated capacities after the initial force evaluation. The
  // interpolation knots are already in radial_stats().bytes, including any
  // node-shared tables. Do not add the same storage a second time here.
