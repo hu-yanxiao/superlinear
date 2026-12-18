@@ -7948,8 +7948,6 @@ access to the buffer size that is not provided in PFR.
           zbl_inner = md.inner;
           zbl_outer = md.outer;
           zbl_typewise_cutoff_factor = md.factor;
-          if (!md.v1 && md.factor < 0.5)
-            error->one(FLERR, "SUS2 legacy ZBL cutoff factor should be >= 0.5.");
           memory->create(zbl_atomic_numbers, species_count, "zbl_atomic_numbers");
           std::copy(md.z.begin(), md.z.end(), zbl_atomic_numbers);
           zbl_max_outer = md.v1 ? md.fill_v1(nullptr, nullptr, nullptr) :
