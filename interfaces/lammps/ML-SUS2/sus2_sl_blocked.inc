@@ -551,16 +551,11 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
   // The inner pass spans the MPI exchanges, but the outer readout
   // is local to each center. If a full cache would miss over 1/3 of the
   // blocks, recycle outer records in batches of eight complete centers.
-  // An outer table larger than a small working set need not be copied for
-  // every edge. Its interpolants are dead after the matching tile pullback.
-  // Thread-private accumulation still uses the non-windowed route.
+  // Leave table lookup and thread-private accumulation on the usual path.
   std::size_t gc=cblks, oc=cblks, gc_limit=blocks, oc_limit=blocks;
-  const bool can_table=blocked_mix_->is_table_mode() &&
-      total_edge_blks_>1024*1024/(2*ow*sizeof(double)+1);
-  const bool can_direct=blocked_mix_->can_fast_direct_merged() &&
-      total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2;
-  if(mix_tiles_allowed_ && (can_table || can_direct) &&
-     can_fused_outer_graph_ && n_threads_==1 && n>=16){
+  if(mix_tiles_allowed_ && blocked_mix_->can_fast_direct_merged() &&
+     can_fused_outer_graph_ && n_threads_==1 && n>=16 &&
+     total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2){
    std::size_t max_blocks=0;
    for(int i=0;i<n;i+=8){
     std::size_t need=0;

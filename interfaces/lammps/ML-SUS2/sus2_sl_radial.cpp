@@ -300,18 +300,39 @@ void basis_batch(const radial_math::AnyRadialBasis::InferenceLane* lanes,int cou
  }
 }
 }
-bool Radial::eval_adaptive_tables(double r,int ti,int tj,double* record,std::size_t width){
+// Read-only probe. Do not bind, reorder or make a lazy request here. Only
+// a group whose members have already resolved can use the batched fallback.
+bool Radial::adaptive_table_miss(double r,int ti,int tj) const {
+ if(!basis_batch_ || frozen_ids_.empty() || mode_==RadialTableMode::Direct ||
+    ti<0 || tj<0 || ti>=frozen_model_species_ || tj>=frozen_model_species_ ||
+    !(r>0 && r<basis_->max_dist))return false;
+ const int a=frozen_species_slots_[ti],b=frozen_species_slots_[tj];
+ if(a<0 || b<0)return false;
+ if(r<basis_->min_dist)return true;
+ if(basis_groups_.empty())return false;
+ const bool split=angular_cutoff_!=basis_->max_dist;
+ const auto* q=basis_groups_.data()+(std::size_t(a)*frozen_used_species_+b)*(split?2:1);
+ const bool second=split && r<angular_cutoff_ && basis_orders_>1;
+ return !q[0].lanes.empty() && (!second || !q[1].lanes.empty()) &&
+        (q[0].missing || (second && q[1].missing));
+}
+bool Radial::eval_adaptive_tables(double r,int ti,int tj,double* record,std::size_t width,
+                                  bool direct_ready){
  if(!basis_batch_ || !record || frozen_ids_.empty() || mode_==RadialTableMode::Direct ||
     ti<0 || tj<0 || ti>=frozen_model_species_ || tj>=frozen_model_species_)return false;
  const int a=frozen_species_slots_[ti],b=frozen_species_slots_[tj];
  const double lo=std::max(0.,basis_->min_dist);
- if(a<0 || b<0 || !(r>=lo && r<basis_->max_dist))return false;
+ if(a<0 || b<0 || !(r>0 && r<basis_->max_dist))return false;
  const bool split=angular_cutoff_!=basis_->max_dist;
  const int R=basis_->rb_size,O=basis_outputs_;
  const int shells=basis_by_k_?(split?2:1):basis_orders_;
  if(width!=std::size_t(2)*R*O*shells)return false;
+ if(r<lo){
+  if(direct_ready)basis_->AddInferenceFallbacks(O*(r<angular_cutoff_?shells:1),true);
+  return direct_ready;
+ }
  // Nothing to read before the ordinary evaluator has populated the cache.
- const auto tables=basis_->InferenceTableCount();
+ const auto tables=basis_->InferenceEntryCount();
  if(!tables)return false;
  const std::size_t pair=std::size_t(a)*frozen_used_species_+b;
  const auto* ids=frozen_ids_.data()+pair*frozen_funcs_;
@@ -333,19 +354,33 @@ bool Radial::eval_adaptive_tables(double r,int ti,int tj,double* record,std::siz
     keys[i]={f.slope,f.shift,f.cutoff,f.channel};
    }
    if(!basis_->InferenceKnots(keys,q.lanes,q.intervals,q.step,q.packed))return false;
+   q.missing=0;
+   for(const auto& lane:q.lanes)q.missing+=!lane.data;
   }
+  for(int s=0;s<groups;++s)if(bg[s].missing && !direct_ready)return false;
   for(int s=0;s<groups;++s){
    const auto& q=bg[s];
+   if(q.missing){
+    basis_->AddInferenceFallbacks(q.missing,false);
+    if(q.missing==q.lanes.size())continue;
+   }
    const auto i=std::min(std::size_t((r-lo)/q.step),q.intervals-1);
    const double h=q.step,t=(r-(lo+i*h))/h,t2=t*t,t3=t2*t;
    const double w[8]={2*t3-3*t2+1,(t3-2*t2+t)*h,-2*t3+3*t2,(t3-t2)*h,
                       (6*t2-6*t)/h,3*t2-4*t+1,(-6*t2+6*t)/h,3*t2-2*t};
    const int count=int(q.lanes.size());
    double* output=record+std::size_t(s)*2*O*R;
-   if(R==8)basis_batch<8>(q.lanes.data(),count,R,i,w,q.packed,output);
+   if(q.missing){
+    // Keep the analytical channels in place. Only overwrite table hits.
+    for(int j=0;j<count;++j)if(q.lanes[j].data){
+     const auto& lane=q.lanes[j];
+     const double* left=lane.data+i*lane.pitch;
+     basis_interpolate<0>(left,left+lane.pitch,R,w,output+std::size_t(j)*2*R);
+    }
+   }else if(R==8)basis_batch<8>(q.lanes.data(),count,R,i,w,q.packed,output);
    else if(R==10)basis_batch<10>(q.lanes.data(),count,R,i,w,q.packed,output);
    else basis_batch<0>(q.lanes.data(),count,R,i,w,q.packed,output);
-   basis_->AddInferenceHits(count);
+   basis_->AddInferenceHits(count-q.missing);
   }
   return true;
  }catch(const std::bad_alloc&){basis_batch_=false;}

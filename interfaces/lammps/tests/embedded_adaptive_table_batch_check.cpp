@@ -118,6 +118,53 @@ void run(const std::string& map, bool split, bool asym, int R, int L, int K, int
   m.fields["scal_coeffs"]=coeff;
   radial.configure(RadialTableMode::Direct);
   miss(1.1,1,0);
+  // The small budget admits exactly one curve. Other keys either reuse
+  // its knots or must keep the direct result. Test partially bound shells,
+  // domains below the first knot, and a completely exhausted table.
+  for(const double r:{.2743,1.23345,2.57123}){
+    radial.configure(RadialTableMode::Direct);
+    const auto direct=references(r,2,0);
+    for(bool one:{false,true}){
+      radial.configure(RadialTableMode::Table,.004,one?2*R*805*sizeof(double):1);
+      radial.freeze(m,{0,2});
+      if(r>=m.min_dist)check(!radial.adaptive_table_miss(r,2,0),"inferred a cold miss");
+      auto old=radial.stats();
+      const auto expected=references(r,2,0);
+      auto base=radial.stats();
+      check(!base.invalid_fallbacks,"capacity test rejected its grid");
+      const bool needs=base.direct_fallbacks!=old.direct_fallbacks;
+      if(needs)miss(r,2,0);
+      else test(r,2,0);
+      if(radial.adaptive_table_miss(r,2,0)!=needs){
+        std::cerr<<map<<" split="<<split<<" asym="<<asym<<" R="<<R
+                 <<" distance="<<r<<" one="<<one<<" required="<<needs
+                 <<" tables="<<base.tables<<" hits="<<base.hits<<" domain="<<base.domain_fallbacks
+                 <<" memory="<<base.memory_fallbacks<<" invalid="<<base.invalid_fallbacks<<'\n';
+        throw std::runtime_error("wrong set of analytical lanes");
+      }
+      auto v=direct;
+      const auto before=radial.stats();
+      check(radial.eval_adaptive_tables(r,2,0,v.data(),width,needs),"partial lookup failed");
+      const auto after=radial.stats();
+      check(after.tables==before.tables && after.bytes==before.bytes,"rebound a curve");
+      check(after.hits-before.hits==base.hits-old.hits &&
+            after.direct_fallbacks-before.direct_fallbacks==base.direct_fallbacks-old.direct_fallbacks &&
+            after.memory_fallbacks-before.memory_fallbacks==base.memory_fallbacks-old.memory_fallbacks &&
+            after.domain_fallbacks-before.domain_fallbacks==base.domain_fallbacks-old.domain_fallbacks,
+            "analytical fallback counters changed");
+      for(std::size_t j=0;j<width;++j)
+        check(std::abs(v[j]-expected[j])<5.e-13*(1+std::abs(expected[j])),"partial values or slopes");
+    }
+  }
+  // A failed grid validation must not be mistaken for an out-of-memory
+  // cache miss. The usual scalar fallback remains responsible for it.
+  radial.configure(RadialTableMode::Table,.5,32u<<20);
+  radial.freeze(m,{0,2});
+  references(1.23345,2,0);
+  if(radial.stats().invalid_fallbacks){
+    miss(1.23345,2,0);
+    check(!radial.adaptive_table_miss(1.23345,2,0),"invalid table was eligible for batching");
+  }
 }
 }
 int main(){

@@ -118,8 +118,15 @@ public:
 	bool InferenceKnots(const std::vector<InferenceKey>& keys,
 	                    std::vector<InferenceLane>& lanes,
 	                    std::size_t& intervals,double& step,bool& packed);
-	std::size_t InferenceTableCount() const {return inference_table_stats_.tables;}
+	// A memoized capacity rejection resolves a request too. A group waiting
+	// for the last key needs to see these transitions as well as new knots.
+	std::size_t InferenceEntryCount() const {return inference_tables_.size();}
 	void AddInferenceHits(std::size_t count) { inference_table_stats_.hits+=count; }
+	void AddInferenceFallbacks(std::size_t count,bool domain) {
+		inference_table_stats_.direct_fallbacks+=count;
+		if(domain)inference_table_stats_.domain_fallbacks+=count;
+		else inference_table_stats_.memory_fallbacks+=count;
+	}
 
 	AnyRadialBasis(double _min_dist, double _max_dist, int _size);;
 	AnyRadialBasis(std::ifstream& ifs);
