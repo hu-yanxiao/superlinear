@@ -26,6 +26,16 @@ def sample(calc):
     return a
 
 
+def test_cpu_target(calc):
+    from importlib.util import find_spec
+    target = calc.metadata["cpu_target"]
+    assert target in {"avx2-fma", "generic"}
+    if find_spec("pysuperlinear._cpu") is not None:
+        from pysuperlinear._cpu import avx2_fma
+        accelerated = avx2_fma and os.environ.get("PYSUPERLINEAR_DISABLE_AVX2") != "1"
+        assert target == ("avx2-fma" if accelerated else "generic")
+
+
 def test_ase_cache_and_geometry_invalidation(calc):
     a = sample(calc)
     e = a.get_potential_energy()

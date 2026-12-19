@@ -109,9 +109,14 @@ Use `./interfaces/python` without `[phonon]` for ASE only.
 The phonon extra requires phonopy 2.x (≥2.45) and phono3py 3.x (≥3.21);
 the workflow was checked with phonopy 2.45.1 and phono3py 3.21.0.
 
-For a dedicated x86-64 installation on AVX2/FMA hosts, add
-`-Ccmake.define.PYSUPERLINEAR_AVX2=ON` to the install command. Leave it
-off for a portable build. Both builds use float64 and the same model format.
+The default build is portable. On x86-64 with a GNU-compatible compiler,
+add `-Ccmake.define.PYSUPERLINEAR_CPU_DISPATCH=ON` to package the portable
+and AVX2/FMA cores together. The extension checks CPU support at import.
+Set `PYSUPERLINEAR_DISABLE_AVX2=1` before starting Python to force the
+portable core in this build. For a dedicated AVX2/FMA installation, use
+`-Ccmake.define.PYSUPERLINEAR_AVX2=ON` alone. The fixed-target build requires
+AVX2/FMA on every host. Check `calc.metadata["cpu_target"]` for the loaded
+target. Both implementations use float64 and the same model format.
 A separate interface copy needs
 `-Ccmake.define.SUPERLINEAR_SOURCE_DIR=/absolute/path/to/superlinear`.
 The package is independent of `pysus2sh`.

@@ -325,6 +325,11 @@ public:
         d["descriptor_backend"]=kernel_ && kernel_->supports_descriptors() ? "embedded" : "native";
         d["outer_descriptor_count"]=model_->alpha_scalar_moments;
         d["source_revision"]=SUPERLINEAR_SOURCE_REVISION;
+#ifdef PYSUPERLINEAR_TARGET_AVX2
+        d["cpu_target"]="avx2-fma";
+#else
+        d["cpu_target"]="generic";
+#endif
         d["zbl_radius_table"]=zbl_table_;
         if (model_->HasZBL()) {
             d["zbl_max_outer"]=model_->ZBL().MaxOuterCutoff();
