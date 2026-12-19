@@ -822,7 +822,7 @@ void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_fun
  }
  stage(4);
 }
-template<bool Frozen>
+template<bool Frozen,bool Moment>
 const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;Result&out=partial_;
  if(adaptive_projected_comm_){
   const std::size_t width=adaptive_->projection_width();
@@ -831,52 +831,55 @@ const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.
  }
  const auto&species=species_;const auto&bias=bias_;bool sp=species_readout_;
  const bool use_omp_fin = (n_threads_ > 1 && owned_ >= 16);
- if(outer_energy_fused_){
-  const int nown = owned_;
-  const int* __restrict tdata = types_.data();
-  const double* __restrict sdata = species_.data();
-  const int ssz = static_cast<int>(species_.size());
-  const double* __restrict bdata = bias_.data();
-  const int bsz = static_cast<int>(bias_.size());
-  const double* __restrict exdata = extra_energy_.data();
-  const double* __restrict odot = outer_site_dot_.data();
-  double* __restrict se_out = out.site_energy.data();
-  for(int i=0;i<nown;++i){
-   const int ti = tdata[i];
-   const double sv = (ti >= 0 && ti < ssz) ? sdata[ti] : 0.0;
-   const double bv = (ti >= 0 && ti < bsz) ? bdata[ti] : 0.0;
-   se_out[i] = sv + bv + exdata[i] + odot[i];
+ const auto& gate_readout=gate_readout_;
+ if(!Moment){
+  if(outer_energy_fused_){
+   const int nown = owned_;
+   const int* __restrict tdata = types_.data();
+   const double* __restrict sdata = species_.data();
+   const int ssz = static_cast<int>(species_.size());
+   const double* __restrict bdata = bias_.data();
+   const int bsz = static_cast<int>(bias_.size());
+   const double* __restrict exdata = extra_energy_.data();
+   const double* __restrict odot = outer_site_dot_.data();
+   double* __restrict se_out = out.site_energy.data();
+   for(int i=0;i<nown;++i){
+    const int ti = tdata[i];
+    const double sv = (ti >= 0 && ti < ssz) ? sdata[ti] : 0.0;
+    const double bv = (ti >= 0 && ti < bsz) ? bdata[ti] : 0.0;
+    se_out[i] = sv + bv + exdata[i] + odot[i];
+   }
+  } else if(use_omp_fin){
+   const int nown = owned_;
+   const int sc = m.scalar_count;
+   const int* __restrict smap = m.scalar_mapping.data();
+   const int* __restrict tdata = types_.data();
+   const double* __restrict sdata = species_.data();
+   const int ssz = static_cast<int>(species_.size());
+   const double* __restrict bdata = bias_.data();
+   const int bsz = static_cast<int>(bias_.size());
+   const double* __restrict exdata = extra_energy_.data();
+   const double* __restrict ldata = linear_.data();
+   const double* __restrict omdata = outer_moments_.data();
+   double* __restrict se_out = out.site_energy.data();
+   #pragma omp parallel for num_threads(n_threads_) schedule(static)
+   for(int i=0;i<nown;++i){
+    const int ti = tdata[i];
+    const double sv = (ti >= 0 && ti < ssz) ? sdata[ti] : 0.0;
+    const double bv = (ti >= 0 && ti < bsz) ? bdata[ti] : 0.0;
+    double E = sv + bv + exdata[i];
+    const double sp_fac = sp ? 1.0 : sv;
+    const double* __restrict lrow = ldata + (sp ? std::size_t(ti)*sc : 0);
+    const double* __restrict om = omdata + std::size_t(i)*M;
+    for(int q=0;q<sc;++q) E += sp_fac * lrow[q] * om[smap[q]];
+    se_out[i] = E;
+   }
+  } else {
+   for(int i=0;i<owned_;++i){double E=at(species,types_[i])+at(bias,types_[i])+extra_energy_[i];for(int q=0;q<m.scalar_count;++q)E+=(sp?1:at(species,types_[i]))*linear_[(sp?types_[i]*m.scalar_count:0)+q]*outer_moments_[std::size_t(i)*M+m.scalar_mapping[q]];out.site_energy[i]=E;}
   }
- } else if(use_omp_fin){
-  const int nown = owned_;
-  const int sc = m.scalar_count;
-  const int* __restrict smap = m.scalar_mapping.data();
-  const int* __restrict tdata = types_.data();
-  const double* __restrict sdata = species_.data();
-  const int ssz = static_cast<int>(species_.size());
-  const double* __restrict bdata = bias_.data();
-  const int bsz = static_cast<int>(bias_.size());
-  const double* __restrict exdata = extra_energy_.data();
-  const double* __restrict ldata = linear_.data();
-  const double* __restrict omdata = outer_moments_.data();
-  double* __restrict se_out = out.site_energy.data();
-  #pragma omp parallel for num_threads(n_threads_) schedule(static)
-  for(int i=0;i<nown;++i){
-   const int ti = tdata[i];
-   const double sv = (ti >= 0 && ti < ssz) ? sdata[ti] : 0.0;
-   const double bv = (ti >= 0 && ti < bsz) ? bdata[ti] : 0.0;
-   double E = sv + bv + exdata[i];
-   const double sp_fac = sp ? 1.0 : sv;
-   const double* __restrict lrow = ldata + (sp ? std::size_t(ti)*sc : 0);
-   const double* __restrict om = omdata + std::size_t(i)*M;
-   for(int q=0;q<sc;++q) E += sp_fac * lrow[q] * om[smap[q]];
-   se_out[i] = E;
-  }
- } else {
-  for(int i=0;i<owned_;++i){double E=at(species,types_[i])+at(bias,types_[i])+extra_energy_[i];for(int q=0;q<m.scalar_count;++q)E+=(sp?1:at(species,types_[i]))*linear_[(sp?types_[i]*m.scalar_count:0)+q]*outer_moments_[std::size_t(i)*M+m.scalar_mapping[q]];out.site_energy[i]=E;}
+  for(int i=0;i<owned_;++i) out.energy+=out.site_energy[i];
+  if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
  }
- for(int i=0;i<owned_;++i) out.energy+=out.site_energy[i];
- const auto&gate_readout=gate_readout_;if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
  if(gated_){
   if(gate_graph_fused_active_){
    const int gate_stride = primitive_width(m,gate_rank_);
@@ -902,7 +905,7 @@ const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.
     const double* __restrict sdata=species_.data();
     const int ssz=static_cast<int>(species_.size());
     const double* __restrict grdata=gate_readout_.data();
-    const bool gr_en=gate_readout_enabled_;
+    const bool gr_en=!Moment && gate_readout_enabled_;
     #pragma omp parallel num_threads(n_threads_)
     {
      std::vector<double> gnv_vec(Q > 512 ? Q : 0);
@@ -930,7 +933,7 @@ const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.
    } else {
     for(int i=0;i<owned_;++i){
      double*a=adj.data()+i*M;
-     if(joint_)std::copy(local_gate_adj_.begin()+i*M,local_gate_adj_.begin()+(i+1)*M,a);
+     if(!Moment && joint_)std::copy(local_gate_adj_.begin()+i*M,local_gate_adj_.begin()+(i+1)*M,a);
      if(adaptive_mode_)for(int q=0;q<feature_width_;++q)a[feature_nodes_[q]]+=gate_adj_[i*feature_width_+q];
      else if(mix_tanh_)project_mix_tanh<true>(i,a);
      else {
@@ -947,7 +950,7 @@ const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.
       }
       for(std::size_t q=0;q<Q;++q) a[gate_nodes_[q]]+=gnv[q];
      }
-     if(gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q);
+     if(!Moment && gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q);
     }
    }
    if(!fast_products_.empty() && (gate_product_end_-gate_product_begin_)>=150 && owned_>=2 && M<=4096) graph_batch8_rev(adj.data(), gate_moments_.data(), M, owned_, true);
@@ -963,7 +966,7 @@ const Result& Kernel::finish_blocked(){const Model&m=model_;int M=m.moments,F=m.
    else coordinate_reverse<Frozen,false,true>(adj,out);
   }
  }
- if(zbl_)add_zbl(out);
+ if(!Moment && zbl_)add_zbl(out);
  return out;
 }
 void Kernel::graph_fast(double* __restrict v, bool gate, bool reverse, const double* __restrict values) const {
@@ -2067,10 +2070,11 @@ void Kernel::forward_moments_fast(std::vector<double>& moments) {
   if (total_hits) radial_.add_frozen_hits(total_hits);
 }
 
-template<bool Frozen, bool Gate>
+template<bool Frozen, bool Gate, bool Tally>
 void Kernel::coordinate_reverse_range(int i_beg, int i_end, const double* adj_ptr,
                                       std::array<double, 3>* f_dst, double* ga_dst,
                                       double vir_out[6], unsigned long long* hits_out) {
+  auto* site=Tally ? &tally_->slice(sus2_omp_tid()) : nullptr;
   const Model& m = model_;
   const int M = m.moments, F = m.radial_funcs, R = m.radial_size, C = m.species_count;
   const int L = m.lmax + 1, K = m.kmax, H = L * L;
@@ -2550,6 +2554,7 @@ void Kernel::coordinate_reverse_range(int i_beg, int i_end, const double* adj_pt
           }
           for (int p = cnt; p < 8; ++p) { act[p] = 0; gadd_rows[p] = gadd_rows[0]; gd_rows[p] = gd_rows[0]; }
           fast_ops::transpose_Nx8_fma_scatter(ga_blk, ci_row, gadd_rows, gd_rows, act, cnt, F);
+          if(Tally)site->packed(e0,cnt,F,j_idx,act,edx,edy,edz,ga_blk,ci_row,gadd_rows);
         }
       } else {
         for (int h_i = 0; h_i < H; ++h_i) {
@@ -2630,6 +2635,7 @@ void Kernel::coordinate_reverse_range(int i_beg, int i_end, const double* adj_pt
           }
           for (int p = cnt; p < 8; ++p) { act[p] = 0; gadd_rows[p] = gadd_rows[0]; gd_rows[p] = gd_rows[0]; }
           fast_ops::transpose_Nx8_fma_scatter(ga_blk, ci_row, gadd_rows, gd_rows, act, cnt, F);
+          if(Tally)site->packed(e0,cnt,F,j_idx,act,edx,edy,edz,ga_blk,ci_row,gadd_rows);
         }
       }
 
@@ -2646,6 +2652,7 @@ void Kernel::coordinate_reverse_range(int i_beg, int i_end, const double* adj_pt
         f_dst[j][1] -= gy;
         f_dst[j][2] -= gz;
         const double d0 = edx[ek], d1 = edy[ek], d2 = edz[ek];
+        if(Tally)site->endpoint(j,d0,d1,d2,gx,gy,gz);
         v0 -= d0 * gx; v1 -= d1 * gy; v2 -= d2 * gz;
         v3 -= d0 * gy; v4 -= d0 * gz; v5 -= d1 * gz;
       }
@@ -2702,7 +2709,8 @@ void Kernel::coordinate_reverse_fast(const std::vector<double>& moment_adj, Resu
       const int i1 = (nown * (tid + 1)) / nt;
       unsigned long long th_hits = 0;
       if (i0 < i1) {
-        coordinate_reverse_range<Frozen, Gate>(i0, i1, adj_ptr, f_dst, ga_dst, vp, &th_hits);
+        if(tally_)coordinate_reverse_range<Frozen, Gate,true>(i0, i1, adj_ptr, f_dst, ga_dst, vp, &th_hits);
+        else coordinate_reverse_range<Frozen, Gate,false>(i0, i1, adj_ptr, f_dst, ga_dst, vp, &th_hits);
       }
       if (th_hits) {
         #pragma omp atomic
@@ -2734,7 +2742,8 @@ void Kernel::coordinate_reverse_fast(const std::vector<double>& moment_adj, Resu
     }
   } else {
     double vir[6] = {0, 0, 0, 0, 0, 0};
-    coordinate_reverse_range<Frozen, Gate>(0, owned_, adj_ptr, result.force.data(), gate_adj_.data(), vir, &total_hits);
+    if(tally_)coordinate_reverse_range<Frozen, Gate,true>(0, owned_, adj_ptr, result.force.data(), gate_adj_.data(), vir, &total_hits);
+    else coordinate_reverse_range<Frozen, Gate,false>(0, owned_, adj_ptr, result.force.data(), gate_adj_.data(), vir, &total_hits);
     for (int q = 0; q < 6; ++q) result.virial[q] += vir[q];
   }
   if (total_hits) radial_.add_frozen_hits(total_hits);
@@ -2775,11 +2784,12 @@ static inline void fold_output_rows(
   for(int k=0;k<K;++k)for(int p=cnt;p<8;++p)ga[k*L+l][p]=0.;
  }
 }
-template<bool Gate, bool Reverse>
+template<bool Gate, bool Reverse, bool Tally>
 void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
                              double* mv8_stk, double* md8_stk,
                              std::array<double, 3>* f_dst, double* ga_dst,
                              double vir_out[6], unsigned long long* hits_out) {
+  auto* site=Tally ? &tally_->slice(sus2_omp_tid()) : nullptr;
   const auto& m = model_;
   const int L = m.lmax + 1, H = L * L, K = m.kmax, F = m.radial_funcs, M = m.moments;
   const int rank = Gate ? gate_rank_ : outer_rank_;
@@ -3176,8 +3186,14 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
                   const double c0 = ci_row[mu];
                   for (int p = 0; p < cnt; ++p) {
                     if (r[p] < rc) {
-                      ga_dst[std::size_t(j_idx[p]) * F + mu] +=
-                          (c0 * effect_gate_add_[std::size_t(tj_arr[p]) * F + mu]) * ga_k[p];
+                      const auto k=std::size_t(j_idx[p])*F+mu;
+                      const double seed=(c0*effect_gate_add_[std::size_t(tj_arr[p])*F+mu])*ga_k[p];
+                      ga_dst[k]+=seed;
+                      if(Tally) {
+                        site->gate[0][k]+=edx[e0+p]*seed;
+                        site->gate[1][k]+=edy[e0+p]*seed;
+                        site->gate[2][k]+=edz[e0+p]*seed;
+                      }
                     }
                   }
                 }
@@ -3233,6 +3249,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
           }
           for (int p = cnt; p < 8; ++p) { act[p] = 0; gadd_rows[p] = gadd_rows[0]; gd_rows[p] = gd_rows[0]; }
           fast_ops::transpose_Nx8_fma_scatter(ga_blk, ci_row, gadd_rows, gd_rows, act, cnt, F);
+          if(Tally)site->packed(e0,cnt,F,j_idx,act,edx,edy,edz,ga_blk,ci_row,gadd_rows);
         }
       }
 
@@ -3249,6 +3266,7 @@ void Kernel::mix_edges_range(int i_beg, int i_end, double* array_ptr,
           f_dst[j][1] -= gy;
           f_dst[j][2] -= gz;
           const double d0 = edx[ek], d1 = edy[ek], d2 = edz[ek];
+          if(Tally)site->endpoint(j,d0,d1,d2,gx,gy,gz);
           vir0 -= d0 * gx; vir1 -= d1 * gy; vir2 -= d2 * gz;
           vir3 -= d0 * gy; vir4 -= d0 * gz; vir5 -= d1 * gz;
         }
@@ -3339,7 +3357,8 @@ void Kernel::mix_edges_fast() {
       const int i1 = (nown * (tid + 1)) / nt;
       unsigned long long th_hits = 0;
       if (i0 < i1) {
-        mix_edges_range<Gate, Reverse>(i0, i1, array_ptr, mv8_stk, md8_stk, f_dst, ga_dst, vp, &th_hits);
+        if(Reverse && tally_)mix_edges_range<Gate, Reverse,true>(i0, i1, array_ptr, mv8_stk, md8_stk, f_dst, ga_dst, vp, &th_hits);
+        else mix_edges_range<Gate, Reverse,false>(i0, i1, array_ptr, mv8_stk, md8_stk, f_dst, ga_dst, vp, &th_hits);
       }
       if (th_hits) {
         #pragma omp atomic
@@ -3374,7 +3393,11 @@ void Kernel::mix_edges_fast() {
     }
   } else {
     double vir[6] = {0, 0, 0, 0, 0, 0};
-    mix_edges_range<Gate, Reverse>(0, owned_, array_ptr, mv8_all, md8_all,
+    if(Reverse && tally_)mix_edges_range<Gate, Reverse,true>(0, owned_, array_ptr, mv8_all, md8_all,
+                                   Reverse ? partial_.force.data() : nullptr,
+                                   emit_ga ? gate_adj_.data() : nullptr,
+                                   Reverse ? vir : nullptr, &total_hits);
+    else mix_edges_range<Gate, Reverse,false>(0, owned_, array_ptr, mv8_all, md8_all,
                                    Reverse ? partial_.force.data() : nullptr,
                                    emit_ga ? gate_adj_.data() : nullptr,
                                    Reverse ? vir : nullptr, &total_hits);
@@ -3408,14 +3431,16 @@ void Kernel::mix_outer_windowed(int stride) {
   const int stop=std::min(i+8,owned_);
   std::fill_n(step_mix_outer_blk_rdy_.begin()+step_mix_prefix_,step_mix_window_,0);
   unsigned long long hits=0;
-  mix_edges_range<false,false>(i,stop,outer_moments_.data(),nullptr,nullptr,
+  mix_edges_range<false,false,false>(i,stop,outer_moments_.data(),nullptr,nullptr,
                                nullptr,nullptr,nullptr,&hits);
   if(hits)blocked_mix_->add_shared_hits(hits);
   stage(1);
   graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work);
   stage(2);
   double vir[6]={};
-  mix_edges_range<false,true>(i,stop,outer_adj_.data(),nullptr,nullptr,partial_.force.data(),
+  if(tally_)mix_edges_range<false,true,true>(i,stop,outer_adj_.data(),nullptr,nullptr,partial_.force.data(),
+                              gate_adj_.data(),vir,nullptr);
+  else mix_edges_range<false,true,false>(i,stop,outer_adj_.data(),nullptr,nullptr,partial_.force.data(),
                               gate_adj_.data(),vir,nullptr);
   for(int q=0;q<6;++q)partial_.virial[q]+=vir[q];
   stage(4);

@@ -520,6 +520,7 @@ struct PairSUS2Embedded::Embedded {
   std::vector<int> active_species_flags;
   std::vector<unsigned char> pair_seen;
   bool shared_tables_primed = false;
+  bool virial_reported = false;
 #ifdef SUS2_SL_USE_CUDA
   SUS2SL::CudaContext* cuda_ctx = nullptr;
   std::string cuda_info;
@@ -559,7 +560,7 @@ struct PairSUS2Embedded::Embedded {
 PairSUS2Embedded::PairSUS2Embedded(LAMMPS* lmp) : Pair(lmp),embedded_(new Embedded)
 {
   single_enable=0; restartinfo=0; one_coeff=1; manybody_flag=1;
-  centroidstressflag=CENTROID_NOTAVAIL;
+  centroidstressflag=CENTROID_AVAIL;
   no_virial_fdotr_compute=1;
 }
 PairSUS2Embedded::~PairSUS2Embedded()
@@ -877,8 +878,7 @@ double PairSUS2Embedded::init_one(int i,int j)
 void PairSUS2Embedded::compute(int eflag,int vflag)
 {
   ev_init(eflag,vflag);
-  if(vflag_atom || cvflag_atom)
-    error->all(FLERR,"sus2/embedded supports global virial only; per-atom and centroid virials are not implemented");
+  const bool site_virial=vflag_atom || cvflag_atom;
   try {
     double stamp=profile_every_?MPI_Wtime():0.;
     const auto stage=[&](int index) {
@@ -890,6 +890,8 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
 
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
+      if(site_virial)
+        error->all(FLERR,"sus2/embedded native CUDA does not implement site virials; use device cpu for stress/atom or centroid/stress/atom");
       SUS2SL::CudaContext* ctx = embedded_->cuda_ctx;
       char err_buf[512] = {0};
       const int nghost = atom->nghost;
@@ -1080,6 +1082,7 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     // CPU execution path
     if(neighbor->ago==0)update_table_species();
     auto& kernel=*embedded_->kernel;
+    kernel.request_atom_virial(site_virial,nlocal,nall);
     if(kernel.supports_lammps_soa()) {
       // Only the initial shared-table allocation has a rank-independent
       // budget. Subsequent newly encountered pairs can use lazy local tables.
@@ -1150,6 +1153,23 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     if(comm_reverse) comm->reverse_comm(this);
     stage(4);
     const auto& result=kernel.finish();
+    if(site_virial) {
+      if(kernel.start_atom_virial()) {
+        for(int axis=0;axis<3;++axis) {
+          kernel.seed_atom_virial(axis);
+          if(comm_reverse)comm->reverse_comm(this);
+          kernel.pull_atom_virial(axis);
+        }
+      }
+      // The stress computes perform their own ghost-to-owner reduction.
+      kernel.emit_atom_virial(vflag_atom?vatom:nullptr,cvflag_atom?cvatom:nullptr);
+      if(!embedded_->virial_reported) {
+        if(comm->me==0)utils::logmesg(lmp,
+          "SUS2 embedded CPU: stress/atom gives sym(W); use centroid/stress/atom NULL virial "
+          "with heat/flux for the full GPUMD many-body current.\n");
+        embedded_->virial_reported=true;
+      }
+    }
     stage(5);
     for(int i=0;i<nall;++i) for(int a=0;a<3;++a) atom->f[i][a]+=result.force[i][a];
     if(eflag_global) eng_vdwl+=result.energy;

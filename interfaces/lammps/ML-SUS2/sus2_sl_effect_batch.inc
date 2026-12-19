@@ -172,8 +172,12 @@ void Kernel::batch_mix_edges() {
             }
             const auto feature = k * orders + l;
             radial_gradient += batch_factor_[i * features + feature] * basis_gradient;
-            if (!Gate)
-              gate_adj_[std::size_t(edge.j) * features + feature] += batch_coupling_[i * features + feature] * signal_gradient;
+            if (!Gate) {
+              const auto index=std::size_t(edge.j) * features + feature;
+              const double seed=batch_coupling_[i*features+feature]*signal_gradient;
+              gate_adj_[index]+=seed;
+              if(tally_)tally_->feature(index,edge.d,seed);
+            }
           }
           for (int axis = 0; axis < 3; ++axis) gradients[i][axis] += radial_gradient * edge.d[axis] / distances[i];
         }

@@ -543,18 +543,119 @@ and all-rank table counters; leave it at its default zero for fair speed tests.
   coefficients/warps, Adaptive projections, joint/tensor paths and ZBL.
 - `L=0..4`; valid K/radial/gate/outer dimensions follow native graph rules,
   not a benchmark-shape whitelist.
-- Global virial and per-atom energy are supported. Per-atom/centroid virial,
-  hybrid/NULL mappings, excluded or scaled neighborhoods, and old residual,
-  multilayer and old edge-L1 models are not supported.
+- CPU supports global virial, per-atom energy, symmetric six-component
+  stress and full nine-component per-atom stress. Use the nine-component
+  compute for the heat current as described below.
+- Hybrid/NULL mappings, excluded or scaled neighborhoods, old residual,
+  multilayer and old edge-L1 models are unsupported.
 - Use `newton on` and complete full neighborhoods. Molecular atom styles need
-  unscaled `special_bonds lj 1 1 1` environments. In particular, do not assume
-  `compute stress/atom` is available just because global pressure works.
+  unscaled `special_bonds lj 1 1 1` environments.
 - Restart files do not serialize this pair's model; after `read_restart`,
   reissue `pair_style` and `pair_coeff` with the original model file.
 
 The reader checks layout, finite coefficients, enums and graph bounds. It does
 not independently reconstruct every canonical joint Clebsch-Gordan topology;
 use native-exported models rather than hand-editing model graphs.
+
+## Site virials and heat current on the CPU
+
+Use the **nine-component** pair virial to compute a many-body energy current.
+The pure atomic CPU example [in.heat-current](examples/in.heat-current)
+writes all three parts. The essential LAMMPS commands are
+
+```lammps
+compute sl_ke all ke/atom
+compute sl_pe all pe/atom
+compute sl_W  all centroid/stress/atom NULL virial
+compute sl_J  all heat/flux sl_ke sl_pe sl_W
+```
+
+- `c_sl_J[1..3]` is the total extensive energy current. Components 4–6
+  contain convection, including site potential energy. Subtract the latter
+  vector to obtain the potential (interaction) current. In metal units the
+  output is in eV Å/ps. Divide by the cell volume once for current density.
+  No volume division goes into the extensive current. For diffusive mixtures,
+  a thermal conductivity calculation may also need mass-current corrections.
+- Specify `NULL virial` to exclude the kinetic stress. LAMMPS converts W to
+  negative pressure times volume in its stress computes and reverses that
+  conversion in `heat/flux`. Do not negate the output of `heat/flux`.
+  For manual reconstruction from a stress dump, use W = −S / nktv2p
+  (nktv2p = 1.6021765e6 in the tested metal build). The column order is
+  xx, yy, zz, xy, xz, yz, yx, zx, zy. Multiply W by the velocity as a
+  **column**, e.g. Jpot,x = Wxx vx + Wxy vy + Wxz vz for each atom.
+- `compute sl_sym all stress/atom NULL virial` gives the first six columns
+  of the symmetric part (W + transpose(W))/2 with the same stress conversion.
+  Both computes can run on the same step. A symmetric total virial does
+  not imply a symmetric site virial. Using only six components in
+  `heat/flux` can discard a finite part of the instantaneous energy current.
+- The site tensor here follows the GPUMD energy partition for the site's
+  own energy readout. The LAMMPS centroid API carries its nine components.
+  It does not imply a geometric centroid of a cluster. Other pair styles
+  define their own partition. This feature is specific to the embedded
+  CPU implementation. The native CUDA path explicitly rejects such requests.
+- Per-atom storage and extra work are enabled on demand. Static models tally
+  in the normal force pass. Two-layer models retain three spatial moments of
+  the gate adjoint and run reverse communication for each moment on sampled
+  steps. The optional fused primitive panel has a 64 MiB budget per rank.
+  Unavailable panels use three individual pullbacks. The panel budget excludes
+  other scratch and communication storage. Allocations can be reused later.
+  Dump or sample at an appropriate interval. Thermodynamic output referencing
+  the compute can add sampling steps as well.
+
+### Definition and two-hop propagation
+
+Let dᵢⱼ = xⱼ − xᵢ for the specific image in a directed neighborhood and let
+Uᵢ be the potential energy read out at center i. In the unfolded graph the
+site-energy definition is
+
+```text
+W_q = sum_i (x_i - x_q) ⊗ (∂U_i / ∂x_q)
+Jpot = sum_q W_q v_q
+J    = Jpot + sum_q (U_q + K_q) v_q
+```
+
+This sum includes the images of every energy center that depends on q.
+A direct term goes to the neighbor j with lever −dᵢⱼ. For i → j → k and
+g = (∂hⱼ/∂dⱼₖ)ᵀ (∂Uᵢ/∂hⱼ), the ordinary inner pullback supplies
+−dⱼₖ ⊗ g on k. Add −dᵢⱼ ⊗ g on k and +dᵢⱼ ⊗ g on j. These two corrections
+cancel in the global virial, but the velocities of j and k can differ.
+Form the moments on each image before reducing adjoints to the owner. This
+also handles self images, a second neighbor outside the direct cutoff and
+periodic paths for which a single minimum-image distance is incorrect.
+Center-only terms carry no outer lever. The ZBL energy is counted once.
+
+See the [GPUMD derivation](https://gpumd.org/theory/heat_current.html),
+[Fan et al. (2015)](https://doi.org/10.1103/PhysRevB.92.094301),
+[Gabourie et al. (2021), Eqs. (8)–(10)](https://poplab.stanford.edu/pdfs/Gabourie-SpectralKthMoS2-prb21.pdf#page=2),
+[Tai et al. (2025)](https://doi.org/10.1021/acs.jctc.4c01659) and the
+[LAMMPS heat/flux interface](https://docs.lammps.org/compute_heat_flux.html).
+
+### Run and verify
+
+From the repository root, with LMP and MODEL set to absolute executable
+and single-species Static C potential paths, respectively, run
+
+```bash
+d="$PWD/interfaces/lammps"
+mpirun -n 4 "$LMP" -var model "$MODEL" -var radial table \
+  -var current "$d/examples/in.heat-current" -in "$d/examples/static-carbon/in.heat"
+python "$d/tests/embedded_atomic_virial.py" --lmp "$LMP" --potential "$MODEL" \
+  --types 1 --geometry image --ranks 4 --radial direct
+```
+
+The short example produces a current file and a dump of both stress
+representations. It is a smoke test only. The independent check displaces
+one image in a replicated cell and takes a fourth-order central difference
+of every site energy. It reconstructs the full site virial, forces and
+current, checks the tensor sums and reports the effect of transposition and
+symmetrization. It requires NumPy. Supply `--reference /path/to/old-lmp` for
+an independent binary with a compatible site-energy implementation. For
+multi-species models, use the one-based model indices in `--types`.
+Use `--geometry chain` to probe two-hop paths, `--geometry skew` for boundary
+crossings, and `--radial table` to compare an interpolated candidate to
+direct reference site energies. Synthetic distances can be far from the
+range of a particular model. Check energy scales and vary `--h` in case
+of cancellation. This test targets the interface, not model accuracy.
 
 ## Verification and source provenance
 

@@ -555,7 +555,9 @@ void Kernel::project_mix_tanh(int atom,double* moments){
 // evaluation. Skip very dense searches after 128 candidates per edge.
 void Kernel::pair_local_images(const Edge* edges,std::size_t count){
  dir_partner_.clear();
- if(!pair_cross_ || !mix_cache_stride_)return;
+ // A shared symmetric adjoint has lost which endpoint supplied each
+ // energy seed. Keep both orientations on site-virial steps only.
+ if(tally_ || !pair_cross_ || !mix_cache_stride_)return;
  if(count>std::size_t(std::numeric_limits<int>::max()) || count==0)return;
  try {
   dir_partner_.assign(count,0);
@@ -638,6 +640,7 @@ void Kernel::directional_reverse(const Edge&e,double r,const double* y,const dou
  const sus2_azimuth::Response response{dir_lmax_,gate_rank_,dir_transverse_,dir_azimuth_,dir_cross_,dir_joint_,
         dir_signal_.size(),dir_features_.size(),dir_weights_.data(),nullptr,dir_frame_};
  const auto i=std::size_t(e.i)*dir_width_, j=std::size_t(e.j)*dir_width_;
+ double *source=tally_ ? tally_->clear_source(dir_width_) : dir_z_adj_.data()+j;
  double dr;
  if(channel_response_){
   const auto width=dir_features_.size();
@@ -658,9 +661,10 @@ void Kernel::directional_reverse(const Edge&e,double r,const double* y,const dou
   }
   dr=channel_response_->evaluate<true>(response,dir_z_.data()+i,dir_z_.data()+j,
       dir_self_dr_.data(),y,dir_features_.data(),dir_polar_.data(),dir_polar_.data()+2*dir_lmax_*gate_rank_,
-      dy,dir_z_adj_.data()+i,dir_z_adj_.data()+j,&gradient,first_seed?dir_opposite_.data():nullptr);
+      dy,dir_z_adj_.data()+i,source,&gradient,first_seed?dir_opposite_.data():nullptr);
  } else dr=response.reverse(dir_z_.data()+i,dir_z_.data()+j,dir_self_dr_.data(),
-         y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,dir_z_adj_.data()+j,gradient,dir_polar_.data());
+         y,dy,dir_seed_.data(),dir_features_.data(),dir_z_adj_.data()+i,source,gradient,dir_polar_.data());
+ if(tally_)AtomicVirial::scatter(tally_->direction,e.d,e.j,dir_width_,source,dir_z_adj_.data());
  for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
 }
 
@@ -766,8 +770,9 @@ static inline void contract_output_channels(
  }
 }
 
-template<bool Gate,bool Reverse,bool AdaptiveMix>
+template<bool Gate,bool Reverse,bool AdaptiveMix,bool Moments>
 void Kernel::mix_edges(std::size_t offset,std::size_t count){
+ static_assert(!Moments || (Gate && Reverse && !AdaptiveMix),"Virial rows require the inner pullback");
  const Edge* list=offset?edges_.data()+offset:edges_.data();
  count=std::min(count,edges_.size()-offset);
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
@@ -824,6 +829,18 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
   const auto& e=list[ei];
   const double r=std::sqrt(e.d[0]*e.d[0]+e.d[1]*e.d[1]+e.d[2]*e.d[2]);
   if(r>=m.max_dist)continue;
+  const bool moment=Reverse && !Gate && tally_;
+  double *source_adj=nullptr, *projection_adj=nullptr;
+  if(Reverse && !Gate) {
+   if(!AdaptiveMix || tensor) {
+    source_adj=moment ? tally_->signal.data() : gate_adj_.data()+std::size_t(e.j)*feature_width_;
+    if(moment)std::fill_n(source_adj,feature_width_,0.);
+   }
+   if(AdaptiveMix) {
+    projection_adj=moment ? tally_->projection.data() : adaptive_projected_adj_.data()+std::size_t(e.j)*pw;
+    if(moment)std::fill_n(projection_adj,pw,0.);
+   }
+  }
   const int active=r<m.angular_max_dist?L:1;
   double* small=compact?inner_record(ei):nullptr;
   double *cache=compact ? (mix_inner_stride_>2*std::size_t(L)*gate_rank_?small:nullptr)
@@ -887,6 +904,8 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
   }
   auto* row=array.data()+e.i*M+begin;
   std::array<double,3> gradient{{0,0,0}};
+  AtomicVirial::Gradient correction;
+  if(Moments)correction={};
   for(int shell=0;shell<(active==1?1:2);++shell){
    const int width=mix_->rows(Gate,shell);
    double *values=curves,*slopes=curves?curves+width:nullptr;
@@ -905,6 +924,23 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
     for(int j=0;j<2*l+1;++j)for(int q=0;q<3;++q)
      gradient[q]+=angular_adj[j]*dy[3*(l*l+j)+q];
    };
+   if(Moments) {
+    // Same inner basis and shell order as the energy pullback. Share
+    // Y, dY, R, R' and the edge lookup across the three moments.
+    const auto* seeds=virial_store_->panel.data()+std::size_t(e.i)*rank*H;
+    for(int l=first;l<last;++l)for(int a=0;a<rank;++a) {
+     const int idx=(l-first)*rank+a;
+     const int b=rank*(H-(l+1)*(l+1))+(rank-1-a)*(2*l+1);
+     const double v=values[idx],dr=slopes[idx]/r;
+     for(int j=0;j<2*l+1;++j) {
+      const int sh=l*l+j;
+      const double u=dr*y[sh];
+      AtomicVirial::add_gradient(correction,seeds[b+j],u*e.d[0]+v*dy[3*sh],
+                                 u*e.d[1]+v*dy[3*sh+1],u*e.d[2]+v*dy[3*sh+2]);
+     }
+    }
+    continue;
+   }
    if(Gate && Reverse && mix_reduce_ && rank>=2) {
     for(int l=first;l<last;++l) {
      const int nm=2*l+1;
@@ -932,9 +968,9 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
       contract_output_channels<decltype(channels)::value,Reverse,AdaptiveMix>(
         rank,stride,l,L,H,values+row_offset,Reverse?slopes+row_offset:nullptr,
         !AdaptiveMix && Reverse && dir_lmax_?dir_seed_.data()+l*stride:nullptr,
-        edge_coeff_scratch_.data(),!AdaptiveMix && Reverse?gate_adj_.data()+e.j*F:nullptr,
+        edge_coeff_scratch_.data(),!AdaptiveMix && Reverse?source_adj:nullptr,
         AdaptiveMix?adaptive_projected_.data()+src:nullptr,
-        AdaptiveMix && Reverse?adaptive_projected_adj_.data()+src:nullptr,shared,
+        AdaptiveMix && Reverse?projection_adj+adaptive_->mix_projection_start(l,0):nullptr,shared,
         y+l*l,Reverse?dy+3*l*l:nullptr,e.d.data(),r,row,gradient.data());
      };
      if(rank==8)run(std::integral_constant<int,8>{});
@@ -960,7 +996,7 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
        const int pitch=adaptive_->mix_projection_start(0,1);
        const auto src=std::size_t(e.j)*pw+adaptive_->mix_projection_start(l,start);
        const double* projected=adaptive_projected_.data()+src;
-       double* projected_adj=Reverse?adaptive_projected_adj_.data()+src:nullptr;
+       double* projected_adj=Reverse?projection_adj+adaptive_->mix_projection_start(l,start):nullptr;
        const int base_row=(l-first)*stride*rank+start;
        for(int a=0;a<count;++a){
         val[a]=values[base_row+a];
@@ -988,7 +1024,7 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
         if(Reverse){slope[a]+=signal*slopes[idx+a];adj+=seed[a]*coupling*curve;}
        }
        if(Reverse){
-        gate_adj_[e.j*F+mu]+=adj;
+        source_adj[mu]+=adj;
         if(dir_lmax_)dir_seed_[l*m.kmax+k]+=adj;
        }
       }
@@ -1036,7 +1072,7 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
       v+=signal*values[idx];
       if(Reverse){
        d+=signal*slopes[idx];
-       adaptive_projected_adj_[source]+=angular_seed*values[idx];
+       projection_adj[lane_row]+=angular_seed*values[idx];
        if(dir_lmax_)dir_seed_[lane_row]+=angular_seed*values[idx];
       }
      }
@@ -1050,7 +1086,7 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
        signal=c[0]*c[3];
        if(Reverse){
         const double adj=angular_seed*c[0]*c[2]*values[idx];
-        gate_adj_[e.j*F+mu]+=adj;
+        source_adj[mu]+=adj;
         if(dir_lmax_)dir_seed_[l*m.kmax+k]+=adj;
        }
       }
@@ -1063,9 +1099,13 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
      for(int j=0;j<2*l+1;++j)for(int q=0;q<3;++q)
       gradient[q]+=row[offset+j]*v*dy[3*(l*l+j)+q];
      if(tensor)for(int j=0;j<2*l+1;++j)
-      adaptive_->mix_tensor(l,a,j,gate_.data()+e.j*feature_width_,row[offset+j]*v,gate_adj_.data()+e.j*feature_width_);
+      adaptive_->mix_tensor(l,a,j,gate_.data()+e.j*feature_width_,row[offset+j]*v,source_adj);
     }else for(int j=0;j<2*l+1;++j)row[offset+j]+=v*message[j];
    }
+  }
+  if(moment){
+   if(source_adj)AtomicVirial::scatter(tally_->gate,e.d,e.j,feature_width_,source_adj,gate_adj_.data());
+   if(projection_adj)AtomicVirial::scatter(tally_->projected,e.d,e.j,pw,projection_adj,adaptive_projected_adj_.data());
   }
   if(!Gate && Reverse && dir_lmax_){
    // The first signal has been consumed. Its old storage can now hold
@@ -1073,7 +1113,8 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
    if(partner>0 || (tile && saved))std::copy(dir_seed_.begin(),dir_seed_.end(),saved);
    else directional_reverse(e,r,y,dy,gradient,first_seed);
   }
-  if(Reverse)add_force(partial_,e,gradient);
+  if(Moments)virial_store_->edge_correction(e.i,e.j,correction);
+  else if(Reverse)add_force(partial_,e,gradient);
  }
  if(Reverse && tile)batch_cross_signals<true>(list,cached,tile);
 }
@@ -1258,6 +1299,7 @@ void Kernel::forward_moments(std::vector<double>& moments){
 // Reduce all channels that use the same harmonic before applying its
 // coordinate derivative. Use distinct slots for periodic images, and
 // accumulate endpoint forces in the original neighbor-list order.
+template<bool Moments>
 bool Kernel::pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const{
  const auto& m=model_;
  const int F=m.radial_funcs;
@@ -1284,6 +1326,34 @@ bool Kernel::pull_adaptive_gate(std::size_t first,const double* adj,Result& out)
  fast_ops::blocked_sh_lane8(m.lmax,ux,uy,uz,y);
  fast_ops::transpose_8xN_to_Nx8(curves,8,2*F,v);
  fast_ops::transpose_8xN_to_Nx8(src,8,F,neighbor);
+ if(Moments) {
+  // The three moment pullbacks have common geometry and ordered curves.
+  // Keep their derivatives in neighbor lanes, including dual-cutoff masks.
+  auto& site=*virial_store_;
+  const auto *row=site.panel.data()+std::size_t(center)*site.columns;
+  alignas(64) double angular[3][fast_ops::kMaxFastH][8]={},radial[3][8]={};
+  for(std::size_t b=0;b<basic_mu_.size();++b){
+   const int mu=basic_mu_[b],sh=basic_sh_[b];
+   const double cx=row[b][0]*ci[mu],cy=row[b][1]*ci[mu],cz=row[b][2]*ci[mu];
+   #pragma omp simd
+   for(int p=0;p<8;++p) {
+    const double w=neighbor[mu][p]*(sh?within[p]:1.);
+    const double u=w*y[sh][p]*v[F+mu][p],z=w*v[mu][p];
+    radial[0][p]+=cx*u; radial[1][p]+=cy*u; radial[2][p]+=cz*u;
+    angular[0][sh][p]+=cx*z; angular[1][sh][p]+=cy*z; angular[2][sh][p]+=cz*z;
+   }
+  }
+  for(int a=0;a<3;++a) {
+   fast_ops::blocked_sh_reverse_lane8(m.lmax,ux,uy,uz,ir,radial[a],y,angular[a],gx,gy,gz);
+   double *dst=&site.w[center][3*a];
+   for(int p=0;p<8;++p) {
+    double *srcw=&site.w[edges_[first+p].j][3*a];
+    dst[0]+=gx[p]; dst[1]+=gy[p]; dst[2]+=gz[p];
+    srcw[0]-=gx[p]; srcw[1]-=gy[p]; srcw[2]-=gz[p];
+   }
+  }
+  return true;
+ }
  const double* row=adj+std::size_t(center)*m.moments;
  for(std::size_t b=0;b<basic_mu_.size();++b){
   const int mu=basic_mu_[b],sh=basic_sh_[b];
@@ -1316,7 +1386,11 @@ void Kernel::coordinate_reverse(const std::vector<double>&moment_adj,Result&resu
    if(Gate)adj=moment_adj[e.i*M+b]*x[0]*x[1];
    else {
     const double basis=Stream?(within?rv_scratch_[mu]*y_scratch_[sh]:0.):v[b];
-    if(gated_)gate_adj_[e.j*F+mu]+=moment_adj[e.i*M+b]*x[0]*x[2]*basis;
+    if(gated_){
+     const double seed=moment_adj[e.i*M+b]*x[0]*x[2]*basis;
+     gate_adj_[e.j*F+mu]+=seed;
+     if(tally_)tally_->feature(e.j*F+mu,e.d,seed);
+    }
     adj=moment_adj[e.i*M+b]*x[0]*x[3];
    }
    for(int q=0;q<3;++q){
@@ -1816,9 +1890,15 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
   double* cache=adaptive_cache(id,first);
   const auto* adj=outer_adj_.data()+e.i*M+outer_begin_;
   std::array<double,3>g{{0,0,0}};
+  auto* raw=tally_ ? tally_->signal.data() : gate_adj_.data()+e.j*feature_width_;
+  auto* proj=tally_ ? tally_->projection.data() : projected_adj.data()+e.j*PW;
+  if(tally_){std::fill_n(raw,feature_width_,0.);std::fill_n(proj,PW,0.);}
   adaptive_->edge(radial_,e.d,types_[e.i],types_[e.j],gate_.data()+e.j*feature_width_,
-                  v,d,s,true,adj,gate_adj_.data()+e.j*feature_width_,projected.data()+e.j*PW,
-                  projected_adj.data()+e.j*PW,cache,true,nullptr,adaptive_fast_?&g:nullptr);
+                  v,d,s,true,adj,raw,projected.data()+e.j*PW,proj,cache,true,nullptr,adaptive_fast_?&g:nullptr);
+  if(tally_){
+   AtomicVirial::scatter(tally_->gate,e.d,e.j,feature_width_,raw,gate_adj_.data());
+   AtomicVirial::scatter(tally_->projected,e.d,e.j,PW,proj,projected_adj.data());
+  }
   if(!adaptive_fast_)for(std::size_t b=0;b<v.size();++b)for(int q=0;q<3;++q)g[q]+=adj[b]*d[3*b+q];
   add_force(partial_,e,g);
  };
@@ -1892,18 +1972,38 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  stage(3);
  if(mix_ && adaptive_mode_)mix_edges<false,true,true>();
  else if(mix_)mix_edges<false,true>();
- else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,true>(e,v,d,s);std::array<double,3>g{{0,0,0}};for(std::size_t b=0;b<v.size();++b){double adj=outer_adj_[e.i*M+outer_begin_+b];if(gated_)for(int mu=0;mu<F;++mu)gate_adj_[e.j*F+mu]+=adj*s[b*F+mu];for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];}add_force(partial_,e,g);}
+ else if(mixing_)for(const auto&e:edges_){
+  edge_mixer<Frozen,true>(e,v,d,s);
+  std::array<double,3>g{{0,0,0}};
+  for(std::size_t b=0;b<v.size();++b){
+   const double adj=outer_adj_[e.i*M+outer_begin_+b];
+   if(gated_)for(int mu=0;mu<F;++mu){
+    const double seed=adj*s[b*F+mu];
+    gate_adj_[e.j*F+mu]+=seed;
+    if(tally_)tally_->feature(e.j*F+mu,e.d,seed);
+   }
+   for(int q=0;q<3;++q)g[q]+=adj*d[3*b+q];
+  }
+  add_force(partial_,e,g);
+ }
  if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_reverse(k,0);
  }
- if(transpose){reorder(projected,true);reorder(projected_adj,true);}
+ if(transpose){
+  reorder(projected,true);reorder(projected_adj,true);
+  if(tally_)for(auto& row:tally_->projected)reorder(row,true);
+ }
  // Reduce to the original q-width signal before the existing reverse MPI exchange.
  if(PW && !adaptive_projected_comm_){
   adaptive_->project_cloud(int(types_.size()),active.data(),types_.data(),gate_.data(),
       projected.data(),projected_adj.data(),gate_adj_.data(),projection_batch_);
+  if(tally_)for(int a=0;a<3;++a)
+   adaptive_->project_cloud(int(types_.size()),active.data(),types_.data(),gate_.data(),
+      projected.data(),tally_->projected[a].data(),tally_->gate[a].data(),projection_batch_);
  }
  stage(4);
 }
 void Kernel::add_force(Result&r,const Edge&e,const std::array<double,3>&g)const {for(int a=0;a<3;++a){r.force[e.i][a]+=g[a];r.force[e.j][a]-=g[a];}
+ if(tally_)tally_->endpoint(e.j,e.d[0],e.d[1],e.d[2],g[0],g[1],g[2]);
  r.virial[0]-=e.d[0]*g[0];r.virial[1]-=e.d[1]*g[1];r.virial[2]-=e.d[2]*g[2];r.virial[3]-=e.d[0]*g[1];r.virial[4]-=e.d[0]*g[2];r.virial[5]-=e.d[1]*g[2];}
 // The ZBL correction is additive after the two model passes. Use the
 // original directed edges including image copies, with one half of each
@@ -1938,19 +2038,33 @@ void Kernel::add_zbl(Result& out)const {
  }
 }
 const Result& Kernel::finish(){if(blocked_ && !sparse_table_)return frozen_enabled_?finish_blocked<true>():finish_blocked<false>();return frozen_enabled_?finish_impl<true>():finish_impl<false>();}
-template<bool Frozen>
+template<bool Frozen, bool Moment>
 const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;Result&out=partial_;
  if(adaptive_projected_comm_)
   adaptive_->project_cloud(owned_,nullptr,types_.data(),gate_.data(),adaptive_projected_.data(),
       adaptive_projected_adj_.data(),gate_adj_.data(),projection_batch_);
  const auto&species=species_;const auto&bias=bias_;bool sp=species_readout_;
- for(int i=0;i<owned_;++i){double E=at(species,types_[i])+at(bias,types_[i])+extra_energy_[i];for(int q=0;q<m.scalar_count;++q)E+=(sp?1:at(species,types_[i]))*linear_[(sp?types_[i]*m.scalar_count:0)+q]*outer_moments_[i*M+m.scalar_mapping[q]];out.site_energy[i]=E;out.energy+=E;}
  const auto&gate_readout=gate_readout_;
  const int readout_offset=gate_readout_enabled_ && m.boolean("two_layer_gate_readout_include_constant");
- if(gate_readout_enabled_)for(int i=0;i<owned_;++i){double E=readout_offset?(sp?1:at(species,types_[i]))*gate_readout[0]:0;for(std::size_t q=0;q<gate_nodes_.size();++q)E+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset)*gate_moments_[i*M+gate_nodes_[q]];out.site_energy[i]+=E;out.energy+=E;}
+ if(!Moment){
+  for(int i=0;i<owned_;++i){
+   double E=at(species,types_[i])+at(bias,types_[i])+extra_energy_[i];
+   for(int q=0;q<m.scalar_count;++q)
+    E+=(sp?1:at(species,types_[i]))*linear_[(sp?types_[i]*m.scalar_count:0)+q]*outer_moments_[i*M+m.scalar_mapping[q]];
+   out.site_energy[i]=E;
+   out.energy+=E;
+  }
+  if(gate_readout_enabled_)for(int i=0;i<owned_;++i){
+   double E=readout_offset?(sp?1:at(species,types_[i]))*gate_readout[0]:0;
+   for(std::size_t q=0;q<gate_nodes_.size();++q)
+    E+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset)*gate_moments_[i*M+gate_nodes_[q]];
+   out.site_energy[i]+=E;
+   out.energy+=E;
+  }
+ }
  if(gated_){
   auto& adj=gate_moment_adj_;
-  if(joint_)adj=local_gate_adj_;
+  if(!Moment && joint_)adj=local_gate_adj_;
   else adj.assign(owned_*M,0.);
   const bool projected=batch_gate(true);
   for(int i=0;i<owned_;++i){
@@ -1959,18 +2073,20 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
     for(int q=0;q<feature_width_;++q)a[feature_nodes_[q]]+=gate_adj_[i*feature_width_+q];
    } else if(mix_tanh_)project_mix_tanh<true>(i,a);
    else if(!projected)project_gate(a,gate_adj_.data()+i*F,true);
-   if(gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)
+   if(!Moment && gate_readout_enabled_)for(std::size_t q=0;q<gate_nodes_.size();++q)
     a[gate_nodes_[q]]+=(sp?1:at(species,types_[i]))*gate_readout.at(q+readout_offset);
    graph(a,true,true,gate_moments_.data()+i*M);
    contract(a,true,true);
   }
   if(dir_lmax_)for(int i=0;i<owned_;++i)
    for(int q=0;q<dir_width_;++q)adj[i*M+dir_begin_+q]+=dir_z_adj_[std::size_t(i)*dir_width_+q];
+  if(Moment && virial_store_->columns)return out;
   if(mix_)mix_edges<true,true>();else if(reverse_stream_&&!pure_&&!adaptive_mode_)coordinate_reverse<Frozen,true,true>(adj,out);else coordinate_reverse<Frozen,false,true>(adj,out);}
- if(zbl_)add_zbl(out);
+ if(!Moment && zbl_)add_zbl(out);
  return out;
 }
 #include "sus2_sl_blocked.inc"
+#include "sus2_sl_atomic_virial.inc"
 
 double Kernel::memory_usage() const {
  const std::vector<double>* arrays[]={&dir_forward_,&dir_forward_dr_,&dir_polar_,&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
@@ -2016,6 +2132,7 @@ double Kernel::memory_usage() const {
  // Include the immutable model's principal numeric storage; strings/maps are
  // allocator-dependent and are not part of the MD workspace estimate.
  bytes+=sizeof(double)*model_.radial_coeffs.capacity()+sizeof(Product)*model_.products.capacity()+sizeof(std::array<int,3>)*model_.basic.capacity()+sizeof(int)*model_.scalar_mapping.capacity();
+ if(virial_store_)bytes+=sizeof(AtomicVirial)+virial_store_->bytes();
  return double(bytes);
 }
 } }
