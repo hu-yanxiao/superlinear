@@ -87,6 +87,16 @@ for header in "${headers[@]}"; do
   copy_if_changed "$header" "$lammps_root/src/KOKKOS/$(basename "$header")"
   installed+=("src/KOKKOS/$(basename "$header")")
 done
+# Device-only bridge for directional models. Keep the .cu out of LAMMPS'
+# source glob; only the guarded Kokkos translation unit includes it.
+for file in "$pkg_root"/ML-SUS2/sus2_sl_cuda.cu "$pkg_root"/ML-SUS2/sus2_sl_cuda_*.cuh \
+            "$pkg_root"/ML-SUS2-KK/sus2_sl_kokkos_native.cpp; do
+  name="src/KOKKOS/$(basename "$file")"
+  # CMake auto-registers pair styles in KOKKOS, but helper TUs belong in src.
+  if [[ $name == */sus2_sl_kokkos_native.cpp ]]; then name=src/sus2_sl_kokkos_native.cpp; fi
+  copy_if_changed "$file" "$lammps_root/$name"
+  installed+=("$name")
+done
 manifest="$lammps_root/SUPERLINEAR_KOKKOS_INSTALLED.sha256"
 (
   cd "$lammps_root"

@@ -7,6 +7,7 @@
 #else
 #include "../../../dev_src/sus2_sl_cross.h"
 #endif
+#include "sus2_sl_zbl_metadata.h"
 #include <array>
 #include <map>
 #include <string>
@@ -24,6 +25,9 @@ struct Model {
   std::vector<int> scalar_mapping;
   // Neighbor cutoff includes the optional ZBL contribution.
   double cutoff() const;
+  sus2_zbl_md::Metadata zbl() const;
+  void zbl_cutoffs(const sus2_zbl_md::Metadata&, std::vector<double>& inner,
+                   std::vector<double>& outer) const;
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;

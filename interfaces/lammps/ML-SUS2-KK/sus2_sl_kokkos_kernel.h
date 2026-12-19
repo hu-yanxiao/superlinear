@@ -97,11 +97,12 @@ template<class DeviceType> class KokkosKernel {
     int mode=0,tensor_lmax=0,tensor_components=0,latent=1,P=0,Drows=0,scaling_map=3;
     bool gated=false,mixing=false,species_readout=false,species_amplitude=false;
     bool adaptive_mix=false,shared_o=false,mix_basis=false,mix_tanh=false,shared_n=false,activation_tanh=false,gate_readout=false,gate_constant=false,zbl=false;
-    double cutoff=0,angular_cutoff=0,zbl_inner=.7,zbl_outer=1.4,zbl_factor=0;
+    double cutoff=0,angular_cutoff=0,zbl_inner=.7,zbl_outer=1.4;
     PublicMatrix x,s,sa,f,v;
     I type,off,nbr,error,inner_rank,inner_basic,outer_basic,outer_rank,gate_feature,gate_scalar;
     I outer_scalar,joint_basic_source,joint_basic_l,joint_basic_m,joint_gate_source,joint_outer_source;
     I atomic_number;
+    D zbl_pair_outer;
     D norm,gate_species,outer_species,additive,gate_weights,gate_head,head,species,bias;
     D mixer,scale,base,amplitude,U,tensor,joint_head;
     Matrix edge_harmonics,gv,ga,ov,oa,jv,ja,projection,coeff,coeff_adj,tensor_value,tensor_adj;
@@ -875,7 +876,15 @@ template<class DeviceType> class KokkosKernel {
       std::vector<Product>p;for(const auto&t:m.rows("joint_readout_sh_products",4))p.push_back({static_cast<int>(t[0]),static_cast<int>(t[1]),static_cast<int>(t[2]),t[3]});std::vector<int>mapping;for(int q:m.integers("joint_readout_scalar_mapping"))mapping.push_back(use(joint_,q));graph_plan(joint_,p,0,static_cast<int>(p.size()),"sus2_joint");
       d_.joint_basic_source=parameter("sus2_joint_source",source);d_.joint_basic_l=parameter("sus2_joint_l",lvalues);d_.joint_basic_m=parameter("sus2_joint_m",mvalues);d_.joint_gate_source=parameter("sus2_joint_gate_indices",gate_source);d_.joint_outer_source=parameter("sus2_joint_outer_indices",outer_source);joint_scalar_=parameter("sus2_joint_scalar",mapping);d_.joint_head=parameter("sus2_joint_head",m.numbers("joint_readout_coeffs"));
     }
-    d_.atomic_number=parameter("sus2_ZBL_z",m.integers("zbl_atomic_numbers"));d_.zbl_inner=m.real("zbl_inner",.7);d_.zbl_outer=m.real("zbl_outer",1.4);d_.zbl_factor=m.boolean("zbl_typewise_cutoff_enabled")?m.real("zbl_typewise_cutoff_factor",.7):0.;
+    if(d_.zbl) {
+      const auto md=m.zbl();
+      std::vector<double> inner,outer;
+      m.zbl_cutoffs(md,inner,outer);
+      d_.atomic_number=parameter("sus2_ZBL_z",md.z);
+      d_.zbl_pair_outer=parameter("sus2_ZBL_outer",outer);
+      d_.zbl_inner=md.typewise ? 0. : md.inner;
+      d_.zbl_outer=*std::max_element(outer.begin(),outer.end());
+    }
     error_flag=I("sus2_error",1);d_.error=error_flag;
   }
   int communication_width()const{return d_.W;}
@@ -962,10 +971,13 @@ template<class DeviceType> class KokkosKernel {
       Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team,lo,hi),[&](int e,double& sum){
         const int j=d.nbr(e);
         double delta[3],r;
-        // Every typewise cutoff is bounded by the global ZBL outer cutoff.
-        if(!d.geometry(i,j,delta,r)||r>=d.cutoff||r>=d.zbl_outer)return;
-        const auto pair=sus2_sl_zbl::ComputePairKokkos<double>(d.atomic_number(d.type(i)),
-          d.atomic_number(d.type(j)),r,d.zbl_inner,d.zbl_outer,d.zbl_factor);
+        // The neighbor halo covers both terms. ZBL can extend past the learned cutoff.
+        if(!d.geometry(i,j,delta,r)||r>=d.zbl_outer)return;
+        const int ti=d.type(i),tj=d.type(j);
+        const double outer=d.zbl_pair_outer(ti*d.C+tj);
+        if(r>=outer)return;
+        const auto pair=sus2_sl_zbl::ComputePairKokkos<double>(d.atomic_number(ti),
+          d.atomic_number(tj),r,d.zbl_inner,outer);
         sum+=.5*pair.energy;
         if(pair.dEdr==0.)return;
         double g[3];
