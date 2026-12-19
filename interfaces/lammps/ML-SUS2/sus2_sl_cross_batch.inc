@@ -378,9 +378,14 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
           for(int p=count;p<4;++p)img[t+p]=img[t];
           std::array<double,3> gradient[4]{};
           double dr[4]{};
+          // Keep each lane distinct until its own displacement is applied.
+          if(Reverse && tally_)for(int p=0;p<count;++p)
+            img[t+p].ds=tally_->clear_source(dir_width_,p);
           work->geometry<Reverse>(img+t,count,dir_lmax_,ns,H,x+t*width,gradient,dr);
           if(Reverse)for(int p=0;p<count;++p) {
             const auto& e=edges[index[t+p]];
+            if(tally_)AtomicVirial::scatter(tally_->direction,e.d,e.j,dir_width_,
+                                             img[t+p].ds,dir_z_adj_.data());
             for(int q=0;q<3;++q)gradient[p][q]+=dr[p]*e.d[q]/radius[t+p];
             add_force(partial_,e,gradient[p]);
           }
@@ -632,6 +637,7 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
             dr+=ds*factor[t*F+a];
             const double g=dv*coupling[t*F+a];
             gate_adj_[std::size_t(e.j)*F+k*L+l]+=g;
+            if(tally_)tally_->feature(std::size_t(e.j)*F+k*L+l,e.d,g);
             cache[tail+a]=g;
           }
         };

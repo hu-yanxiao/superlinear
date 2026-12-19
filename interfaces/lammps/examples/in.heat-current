@@ -1,0 +1,18 @@
+# Insert after setting up a periodic atomic model with sus2/embedded on CPU.
+# Example: include /absolute/path/to/in.heat-current
+# Uses metal units. Group all. Use non-conflicting IDs if included in a larger input.
+# No kinetic virial here: the kinetic energy already enters through sl_ke.
+compute sl_ke all ke/atom
+compute sl_pe all pe/atom
+compute sl_W all centroid/stress/atom NULL virial
+compute sl_J all heat/flux sl_ke sl_pe sl_W
+variable sl_Jpx equal c_sl_J[1]-c_sl_J[4]
+variable sl_Jpy equal c_sl_J[2]-c_sl_J[5]
+variable sl_Jpz equal c_sl_J[3]-c_sl_J[6]
+
+# Extensive current in eV Angstrom/ps, no volume division.
+# Change BOTH 10s for a different sampling interval. Each sample is instantaneous.
+fix sl_log all ave/time 10 1 10 c_sl_J[1] c_sl_J[2] c_sl_J[3] c_sl_J[4] c_sl_J[5] c_sl_J[6] &
+  v_sl_Jpx v_sl_Jpy v_sl_Jpz file sl-current.dat format " %.16e" &
+  title1 "# Energy current, eV Angstrom/ps" &
+  title2 "# step Jx Jy Jz Jconv_x Jconv_y Jconv_z Jpot_x Jpot_y Jpot_z"

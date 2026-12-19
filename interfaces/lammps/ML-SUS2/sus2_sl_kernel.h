@@ -1,6 +1,7 @@
 #ifndef LMP_SUS2_SL_KERNEL_H
 #define LMP_SUS2_SL_KERNEL_H
 #include "sus2_sl_model.h"
+#include "sus2_sl_atomic_virial.h"
 #include "sus2_sl_radial.h"
 #include "sus2_sl_mix_radial.h"
 #include "sus2_sl_blocked_mix_radial.h"
@@ -65,6 +66,13 @@ class Kernel {
   void add_reverse(int atom,const double*);
   // The result remains valid until the next begin() or finish().
   const Result& finish();
+  // Optional, after setting the layout and before begin(). LAMMPS invokes
+  // reverse_comm between seed and pull for each requested spatial moment.
+  void request_atom_virial(bool enabled,int nowned,int nall);
+  bool start_atom_virial();
+  void seed_atom_virial(int axis);
+  void pull_atom_virial(int axis);
+  void emit_atom_virial(double** v,double** cv) const;
  private:
   Model model_; Radial radial_; int owned_=0,all_=0;
   std::vector<int> types_; std::vector<Edge> edges_;
@@ -121,7 +129,9 @@ class Kernel {
   std::vector<double> batch_weights_[2],batch_raw_,batch_out_,batch_factor_,batch_coupling_;
   template<bool Gate,bool Reverse> void batch_mix_edges();
 #endif
-  template<bool Gate,bool Reverse,bool AdaptiveMix=false> void mix_edges(std::size_t offset=0,std::size_t count=std::numeric_limits<std::size_t>::max());
+  template<bool Frozen> void pull_primitive_virial();
+  template<bool Gate,bool Reverse,bool AdaptiveMix=false,bool Moments=false>
+  void mix_edges(std::size_t offset=0,std::size_t count=std::numeric_limits<std::size_t>::max());
   template<bool Reverse> void project_mix_tanh(int i,double *moments);
   std::vector<double> gate_readout_;
   bool zbl_=false;
@@ -176,7 +186,7 @@ class Kernel {
   bool adaptive_tiles_allowed_=false;
   std::size_t adaptive_tile_rows_=0;
   bool adaptive_pull_lanes_=false;
-  bool pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const;
+  template<bool Moments=false> bool pull_adaptive_gate(std::size_t first,const double* adj,Result& out)const;
   bool adaptive_asym_=false,adaptive_lanes_=false,adaptive_misses_=false;
   template<bool OuterOnly,bool Scatter=false>
   void prefill_adaptive_gate(std::size_t first,const std::size_t* ids=nullptr,int cnt=8);
@@ -190,7 +200,7 @@ class Kernel {
   void edge_mixer(const Edge&,std::vector<double>&,std::vector<double>&,std::vector<double>&);
   template<bool Frozen> void begin_impl(int,int,const std::vector<int>&,const std::vector<Edge>&);
   template<bool Frozen> void outer_impl();
-  template<bool Frozen> const Result& finish_impl();
+  template<bool Frozen, bool Moment=false> const Result& finish_impl();
   template<bool Gate> void prepare_edge_coefficients(const Edge&);
   template<bool Frozen,bool Gate,bool Stream> void forward_moments(std::vector<double>&);
   template<bool Frozen,bool Stream,bool Gate>
@@ -203,7 +213,7 @@ class Kernel {
   std::unique_ptr<BlockedMixRadial> blocked_mix_;
   void initialize_blocks(const Model&);
   template<bool Frozen> void outer_blocked();
-  template<bool Frozen> const Result& finish_blocked();
+  template<bool Frozen, bool Moment=false> const Result& finish_blocked();
   struct FastProd { std::uint16_t a, b, out; double c; };
   std::vector<FastProd> fast_products_;
   std::vector<double> gate_weights_flat_;
@@ -264,12 +274,12 @@ class Kernel {
   template<bool Frozen, bool Gate> __attribute__((noinline))
   void forward_moments_range(int i_beg, int i_end, double* moments_ptr, unsigned long long* hits_out);
   template<bool Frozen, bool Gate> void coordinate_reverse_fast(const std::vector<double>& moment_adj, Result& result);
-  template<bool Frozen, bool Gate> __attribute__((noinline))
+  template<bool Frozen, bool Gate, bool Tally> __attribute__((noinline))
   void coordinate_reverse_range(int i_beg, int i_end, const double* adj_ptr,
                                 std::array<double, 3>* f_dst, double* ga_dst,
                                 double vir_out[6], unsigned long long* hits_out);
   template<bool Gate, bool Reverse> void mix_edges_fast();
-  template<bool Gate, bool Reverse> __attribute__((noinline))
+  template<bool Gate, bool Reverse, bool Tally> __attribute__((noinline))
   void mix_edges_range(int i_beg, int i_end, double* array_ptr,
                        double* mv8_stk, double* md8_stk,
                        std::array<double, 3>* f_dst, double* ga_dst,
@@ -291,6 +301,8 @@ class Kernel {
   void graph_batch8_gate_rev_proj(int M, int count);
   __attribute__((noinline))
   void graph_batch8_gate_rev_proj_range(int bi_beg, int bi_end, int M, int count);
+  std::unique_ptr<AtomicVirial> virial_store_;
+  AtomicVirial* tally_=nullptr;
   void add_zbl(Result&) const;
   void add_force(Result&,const Edge&,const std::array<double,3>&) const;
 };
