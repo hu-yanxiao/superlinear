@@ -1,10 +1,14 @@
 from pathlib import Path
 
 import numpy as np
-from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes
+from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes, equal
 from ase.data import atomic_numbers
 
 from ._core import SuperlinearModel
+
+_KNOWN_CHANGES = frozenset(("positions", "numbers", "cell", "pbc",
+                            "initial_charges", "initial_magmoms"))
+_FAST_STATE = _KNOWN_CHANGES == frozenset(all_changes)
 
 
 class SuperlinearCalculator(Calculator):
@@ -33,29 +37,64 @@ class SuperlinearCalculator(Calculator):
             raise ValueError(f"unknown chemical symbol: {exc.args[0]}") from exc
         self.model = SuperlinearModel(self.model_path, numbers, backend)
         self.calls = 0
+        self._checked_lattice = None
 
     @property
     def metadata(self):
         return {**dict(self.model.metadata), "species": self.species}
 
-    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-        super().calculate(atoms, properties, system_changes)
-        if self.atoms is None:
+    def check_state(self, atoms, tol=1e-15):
+        # In a typical relaxation/MD step ASE requests E, F and stress in
+        # succession. Avoid multiple allclose calls on exactly equal buffers.
+        # Compare with ASE's private copy, never with an id of mutable Atoms.
+        old = self.atoms
+        if (not _FAST_STATE or old is None or self.ignored_changes or
+                not np.array_equal(old.cell.array, atoms.cell.array) or
+                not np.array_equal(old.pbc, atoms.pbc) or
+                not np.array_equal(old.numbers, atoms.numbers)):
+            return super().check_state(atoms, tol)
+        for key in ("initial_charges", "initial_magmoms"):
+            if key in old.arrays or key in atoms.arrays:
+                if (key not in old.arrays or key not in atoms.arrays or
+                        not np.array_equal(old.arrays[key], atoms.arrays[key])):
+                    return super().check_state(atoms, tol)
+        if np.array_equal(old.positions, atoms.positions) or equal(old.positions, atoms.positions, atol=tol):
+            return []
+        return ["positions"]
+
+    def _geometry(self, atoms):
+        if atoms is None:
             raise ValueError("an ASE Atoms object is required")
-        atoms = self.atoms
-        # Guard periodic cells before native neighbor image generation.
-        active = atoms.cell.array[atoms.pbc]
-        if len(active):
-            if not np.isfinite(active).all():
-                raise ValueError("periodic lattice must be finite")
-            if np.linalg.svd(active, compute_uv=False).min() < 0.5:
-                raise ValueError("periodic lattice is degenerate or thinner than 0.5 A")
-        result = self.model.calculate(
+        # ASE mutates its arrays in place. Cache only the last successful
+        # lattice check by value, also when switching between slabs and bulk.
+        lattice = (atoms.cell.array.tobytes(), atoms.pbc.tobytes())
+        if lattice != self._checked_lattice:
+            active = atoms.cell.array[atoms.pbc]
+            if len(active):
+                if not np.isfinite(active).all():
+                    raise ValueError("periodic lattice must be finite")
+                if np.linalg.svd(active, compute_uv=False).min() < 0.5:
+                    raise ValueError("periodic lattice is degenerate or thinner than 0.5 A")
+            self._checked_lattice = lattice
+        return (
             np.asarray(atoms.numbers, dtype=np.int32),
             np.asarray(atoms.positions, dtype=np.float64),
             np.asarray(atoms.cell.array, dtype=np.float64),
             np.asarray(atoms.pbc, dtype=np.bool_),
         )
+
+    def get_descriptors(self, atoms=None):
+        """Return independent float64 rows as in calc-descriptors, without type IDs.
+
+        Use the last evaluated structure when atoms is omitted. Descriptors
+        are always analytic, even when table interpolation is requested for
+        forces. This method does not change the ASE energy/force cache.
+        """
+        return self.model.descriptors(*self._geometry(self.atoms if atoms is None else atoms))
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        result = self.model.calculate(*self._geometry(self.atoms))
         self.calls += 1
         self.results = {
             "energy": float(result["energy"]),

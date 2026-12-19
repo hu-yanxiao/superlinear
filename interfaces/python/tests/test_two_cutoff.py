@@ -39,3 +39,14 @@ def test_two_cutoff_efs_and_metadata(mode,index):
     np.testing.assert_allclose(atoms.get_stress(voigt=False),-np.asarray(expected['plus_stress'])/atoms.get_volume(),rtol=2e-10,atol=1e-14)
     assert calculator.metadata['radial_cutoff']==6.5
     assert calculator.metadata['angular_cutoff']==5.
+    assert calculator.metadata['backend'] == 'superlinear-embedded-in-process'
+    assert calculator.metadata['family'] == mode.split('_')[0]
+    table = SuperlinearCalculator(root/(mode+'.mtp'), species=['H', 'O'], backend='embedded-table')
+    b = atoms.copy()
+    b.calc = table
+    np.testing.assert_allclose(b.get_forces(), atoms.get_forces(), atol=2e-6, rtol=2e-7)
+    np.testing.assert_allclose(b.get_potential_energy(), atoms.get_potential_energy(), atol=2e-7, rtol=2e-7)
+    np.testing.assert_allclose(b.get_stress(), atoms.get_stress(), atol=2e-7, rtol=2e-7)
+    # Even the table calculator must return analytic descriptors.
+    np.testing.assert_allclose(calculator.get_descriptors(), table.get_descriptors(),
+                               atol=2e-10, rtol=2e-10)

@@ -249,9 +249,127 @@ def test_directional_mix(directional_pair, asymmetric, transverse, azimuth, cros
     check_efs(evaluate(calc, dimer), evaluate(old, dimer))
     atoms = geometry()
     initial = evaluate(calc, atoms)
-    check_efs(initial, evaluate(calculator(model, "native"), atoms))
+    native = calculator(model, "native")
+    check_efs(initial, evaluate(native, atoms))
+    np.testing.assert_allclose(calc.get_descriptors(atoms), native.get_descriptors(atoms),
+                               atol=2e-10, rtol=2e-10)
+    check_efs(evaluate(calc, atoms), initial)
     assert abs(initial["energy"] - evaluate(old, atoms)["energy"]) > 1e-8
     table = evaluate(calculator(model, "embedded-table"), atoms)
     for key in ("energy", "forces", "virial", "stress"):
         np.testing.assert_allclose(initial[key], table[key], atol=2e-6, rtol=1e-7)
     check_derivatives(calc)
+
+
+@pytest.mark.parametrize("limits", [(2, 2, 2), (1, 2, 1), (0, 2, 2), (2, 2, 0)])
+def test_cross_channel_limits(tmp_path, limits):
+    # Version 1.24 sums independent radial channels at the two ends. Only a
+    # same-degree pair reduces the radial pair to its upper triangle.
+    path = Path(__file__).resolve().parents[2] / "lammps/tests/fixtures/effect-mix/linear-lk.sus2"
+    lines = path.read_text().splitlines()
+    f = dict(s.strip().split(" = ", 1) for s in lines if " = " in s)
+    g = int(f["two_layer_gate_k_rank"])
+    jmax, hmax, lam = limits
+    width = min(hmax, lam) * g
+    for j in range(1, min(jmax, hmax) + 1):
+        for h in range(j, max(jmax, hmax) + 1):
+            for _ in range(h-j, min(h+j, lam) + 1, 2):
+                width += g*(g+1)//2 if j == h else g*g
+    count = (int(f["sh_l_max"]) + 1) * int(f["sh_k_max"]) * width
+    weights = np.random.default_rng(487).normal(0, .03, count)
+    lines[1] = "version = 1.24.0"
+    pos = next(i+1 for i, s in enumerate(lines) if s.startswith("two_layer_gate_radial_mixing_coeffs = "))
+    spec = ",".join(map(str, limits))
+    lines[pos:pos] = [
+        f"directional_gate_l_max = {max(jmax, hmax)}",
+        "directional_gate_limits = {" + spec + "}",
+        f"directional_gate_weight_count = {count}",
+        "directional_gate_weights = {" + ", ".join(map(str, weights)) + "}",
+    ]
+    model = tmp_path / "paired.sus2"
+    model.write_text("\n".join(lines) + "\n")
+    calc, native = calculator(model, "auto"), calculator(model, "native")
+    assert calc.metadata["model_version"] == "1.24.0"
+    assert calc.metadata["directional_channels_cross"]
+    assert calc.metadata["directional_gate_limits"] == spec
+    assert calc.metadata["directional_channel_width"] == width
+    assert calc.metadata["directional_gate_weight_count"] == count
+    assert calc.metadata["descriptor_backend"] == "embedded"
+    for atoms in (geometry(), geometry().repeat((2, 1, 2))):
+        ref = evaluate(native, atoms)
+        check_efs(evaluate(calc, atoms), ref)
+        np.testing.assert_allclose(calc.get_descriptors(atoms), native.get_descriptors(atoms),
+                                   atol=2e-10, rtol=2e-10)
+        check_efs(evaluate(calc, atoms), ref)
+    check_derivatives(calc)
+
+
+@pytest.mark.parametrize("budget", ["0", "1", "128"])
+def test_descriptor_cache_and_storage(model, budget, monkeypatch):
+    monkeypatch.setenv("SUS2_SL_STEP_RADIAL_CACHE_MB", budget)
+    calc, native = calculator(model, "auto"), calculator(model, "native")
+    with pytest.raises(ValueError):
+        calc.get_descriptors()
+    a = geometry()
+    a.calc = calc
+    forces = a.get_forces()
+    first = calc.get_descriptors()
+    saved = first.copy()
+    assert first.shape == (len(a), calc.metadata["descriptor_count"])
+    # Cover an empty edge set, short blocks, a full block and a remainder.
+    for n in (1, 2, 7, 8, 9, 33):
+        b = Atoms(["H", "O"]*(n//2) + ["H"]*(n % 2),
+                  positions=[[i*1.4, .1*(i % 2), 0] for i in range(n)],
+                  cell=[n*1.4 + 10, 10, 10], pbc=False)
+        rows = calc.get_descriptors(b)
+        np.testing.assert_allclose(rows, native.get_descriptors(b), rtol=2e-10, atol=2e-10)
+        assert not np.shares_memory(rows, first)
+        check_efs(evaluate(calc, b), evaluate(native, b))
+    np.testing.assert_array_equal(first, saved)
+    first[:] = np.nan
+    np.testing.assert_allclose(calc.get_descriptors(), saved, rtol=2e-10, atol=2e-10)
+    np.testing.assert_array_equal(a.get_forces(), forces)
+    assert calc.calls == 1
+    for bad in (Atoms(), Atoms("He")):
+        with pytest.raises(ValueError):
+            calc.get_descriptors(bad)
+    check_efs(evaluate(calc, a), evaluate(native, a))
+
+
+def test_partial_pbc_and_ase_cache(model):
+    calc, native = calculator(model, "auto"), calculator(model, "native")
+    calc.model.set_profiling(True)
+    atoms = geometry()
+    atoms.calc = calc
+    for pbc in ([0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 1, 1]):
+        atoms.pbc = pbc
+        for i in range(3):
+            atoms.positions[i, 1] += .005
+            check_efs(evaluate(calc, atoms), evaluate(native, atoms))
+    assert calc.model.profile["neighbor_reuses"] == 8
+    assert calc.model.profile["neighbor_rebuilds"] == 4
+    atoms.get_forces()
+    assert calc.check_state(atoms) == []
+    for prop in ("positions", "numbers", "cell", "pbc", "initial_charges", "initial_magmoms"):
+        b = atoms.copy()
+        if prop == "positions":
+            b.positions[0, 1] += 1e-6
+        elif prop == "numbers":
+            b.numbers[0] = 8
+        elif prop == "cell":
+            b.cell[0, 0] += 1e-5
+        elif prop == "pbc":
+            b.pbc[1] = False
+        else:
+            b.set_array(prop, np.zeros(len(b)))
+        assert calc.check_state(b) == [prop]
+
+
+def test_misplaced_angular_cutoff(model, tmp_path):
+    lines = [s for s in model.read_text().splitlines()
+             if not s.strip().startswith("angular_max_dist")]
+    path = tmp_path / "misplaced.sus2"
+    path.write_text("\n".join(lines) + "\nangular_max_dist = 2.8\n")
+    for backend in ("native", "auto", "embedded"):
+        with pytest.raises(ValueError, match="angular_max_dist"):
+            calculator(path, backend)

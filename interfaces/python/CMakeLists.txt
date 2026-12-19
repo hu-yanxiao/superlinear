@@ -42,8 +42,18 @@ pybind11_add_module(_core MODULE NO_EXTRAS
   "${S}/dev_src/mtpr_adaptive_initialization.cpp"
   "${S}/dev_src/sh_model_init.cpp")
 target_include_directories(_core PRIVATE "${S}" "${S}/src" "${S}/src/common" "${S}/dev_src" "${S}/cblas" "${EMBEDDED}")
-target_compile_definitions(_core PRIVATE SUS2_SL_ENABLE_BATCH_BLAS)
+# The original Effect mixer and the gate / symmetric endpoint projections
+# have separate guards. Both use the same LP64 CBLAS implementation.
+target_compile_definitions(_core PRIVATE SUS2_SL_ENABLE_BATCH_BLAS SUS2_SL_CBLAS)
 target_link_libraries(_core PRIVATE ${BLAS_LIBRARIES})
+option(PYSUPERLINEAR_AVX2 "Use an AVX2/FMA CPU target for this installation" OFF)
+if(PYSUPERLINEAR_AVX2)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" OR
+     NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
+    message(FATAL_ERROR "PYSUPERLINEAR_AVX2 requires an x86-64 GNU-compatible toolchain")
+  endif()
+  target_compile_options(_core PRIVATE -mavx2 -mfma -ffp-contract=off -fno-math-errno)
+endif()
 target_compile_definitions(_core PRIVATE MLIP_DEV _MLP_NOLOG
   SUPERLINEAR_SOURCE_REVISION="${SUPERLINEAR_SOURCE_REVISION}")
 if(NOT MSVC)

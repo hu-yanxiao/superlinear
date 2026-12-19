@@ -4,8 +4,8 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pysuperlinear"
-version = "0.1.0"
-description = "In-process superlinear C++ energy, force and stress calculator for ASE"
+version = "0.2.0"
+description = "In-process superlinear C++ energy, force, stress and atomic descriptors for ASE"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["ase>=3.23", "numpy>=1.23"]

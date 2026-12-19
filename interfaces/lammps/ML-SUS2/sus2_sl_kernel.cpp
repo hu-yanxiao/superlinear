@@ -211,7 +211,7 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
  else {scal_=m.numbers("scal_coeffs"); gate_scal_=m.numbers("two_layer_gate_scaling_coeffs");}
  gate_rank_weights_=m.numbers("two_layer_gate_k_rank_weights");outer_rank_weights_=m.numbers("outer_k_rank1_weights");species_=m.numbers("species_coeffs");bias_=m.numbers("shift_coeffs");body_mix_=m.numbers("two_layer_gate_body_mix_weights");
  if(gate_type_.empty()){gate_type_.resize(m.species_count*m.radial_funcs);for(int t=0;t<m.species_count;++t)for(int mu=0;mu<m.radial_funcs;++mu)gate_type_[t*m.radial_funcs+mu]=at(m.radial_coeffs,mu*(m.radial_size+m.species_count)+m.radial_size+t);}
- mix_tanh_=mix_ && m.has("effect_gate_projection");
+ mix_tanh_=m.has("effect_gate_projection");
  dir_lmax_=m.integer("directional_gate_l_max");
  dir_transverse_=m.directional_transverse();
  dir_azimuth_=m.directional_azimuth();
@@ -1798,6 +1798,22 @@ void Kernel::add_reverse(int atom,const double* input) {
  for(std::size_t q=0;q<width;++q)values[atom*width+q]+=input[q];
  if(dir_lmax_)for(int q=0;q<dir_width_;++q)dir_z_adj_[std::size_t(atom)*dir_width_+q]+=input[width+q];
 }
+void Kernel::descriptors(double* dst,std::size_t length) {
+ if(!supports_descriptors() || owned_!=all_ || frozen_enabled_ || !dst ||
+    length!=std::size_t(owned_)*model_.scalar_count)
+  throw std::invalid_argument("SUS2 embedded: invalid analytic descriptor request");
+ if(blocked_)outer_blocked<false>(dst);
+ else outer_impl<false>(dst);
+}
+void Kernel::descriptor_rows(int first,int end,double* dst) {
+ const auto& m=model_;
+ for(int i=first;i<end;++i){
+  auto* row=outer_moments_.data()+std::size_t(i)*m.moments;
+  graph(row,false);
+  for(int q=0;q<m.scalar_count;++q)
+   dst[std::size_t(i)*m.scalar_count+q]=row[m.scalar_mapping[q]];
+ }
+}
 void Kernel::outer_rows(int first,int end) {
  const auto& m=model_;
  const int M=m.moments;
@@ -1817,7 +1833,7 @@ void Kernel::outer_rows(int first,int end) {
 }
 void Kernel::outer(){if(blocked_ && !sparse_table_){if(frozen_enabled_) outer_blocked<true>();else outer_blocked<false>();return;} if(frozen_enabled_)outer_impl<true>();else outer_impl<false>();}
 template<bool Frozen>
-void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
+void Kernel::outer_impl(double* descriptors){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  typedef std::chrono::steady_clock Clock;Clock::time_point stamp;
  if(profile_enabled_){outer_profile_.fill(0);stamp=Clock::now();}
  const auto stage=[&](int index){if(profile_enabled_){const auto now=Clock::now();outer_profile_[index]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}};
@@ -1949,6 +1965,12 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
     else mix_edges<false,false>(first,stop-first);
    }
    stage(1);
+   if(descriptors){
+    descriptor_rows(start_atom,end_atom,descriptors);
+    start_atom=end_atom;
+    first=stop;
+    continue;
+   }
    outer_rows(start_atom,end_atom);
    stage(2);
    if(adaptive_tile_rows_){
@@ -1965,6 +1987,7 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  else if(mixing_)for(const auto&e:edges_){edge_mixer<Frozen,false>(e,v,d,s);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
  if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_forward(k,0);
  stage(1);
+ if(descriptors){descriptor_rows(0,owned_,descriptors);return;}
  outer_rows(0,owned_);
  stage(2);
  // Outer coordinate and gate adjoints; coordinates are accumulated in finish.
@@ -1988,6 +2011,8 @@ void Kernel::outer_impl(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  }
  if(adaptive_ && !mix_)for(std::size_t k=0;k<edges_.size();++k)adaptive_reverse(k,0);
  }
+ // The next begin() rebuilds both the projected signals and adjoints.
+ if(descriptors)return;
  if(transpose){
   reorder(projected,true);reorder(projected_adj,true);
   if(tally_)for(auto& row:tally_->projected)reorder(row,true);

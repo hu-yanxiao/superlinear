@@ -64,10 +64,12 @@ Adaptive::Adaptive(const Model&m):model_(m),q_(m.integer("two_layer_gate_scalar_
  if(cc && std::string(cc)!="0" && std::string(cc)!="1")throw std::runtime_error("SUS2_SL_ADAPTIVE_COEFFICIENT_CACHE must be 0 or 1");
  // Cache exact source coefficients by default for linear full projections.
  // Other projections retain activated source features for the reverse pass.
- coefficient_cache_=!mix_ && (!cc || std::string(cc)=="1") && !shared_n_ && !tanh_ && !tl_;
+ shared_o_=m.text("adaptive_radial_projection","full")=="shared-o";
+ // A shared-o projection is a single row per (l,n). The per-output
+ // amplitudes remain distinct and reverse seeds add into that common row.
+ coefficient_cache_=!mix_ && (!cc || std::string(cc)=="1") && !shared_n_ && !shared_o_ && !tanh_ && !tl_;
  latent_=shared_n_?m.integer("adaptive_radial_shared_n_rank",1):1;
  const std::string sm=m.text("scaling_map","LK");scaling_map_=sm=="pair"?0:sm=="L"?1:sm=="K"?2:3;
- shared_o_=m.text("adaptive_radial_projection","full")=="shared-o";
  mix_lanes_=shared_n_?latent_:m.radial_size;
  projection_rows_=(m.lmax+1)*(shared_o_?1:o_)*mix_lanes_;
  width_+=g_*((tl_+1)*(tl_+1)-1);
@@ -239,7 +241,7 @@ void Adaptive::edge(Radial&radial,const std::array<double,3>&d,int ti,int tj,con
   basis_cache_.resize(std::size_t(pitch)*o_);
  double radial_seed=0.;
  for(int l=0;l<active_L;++l)for(int o=0;o<o_;++o){
-  const int mu=o*L+l,row=(l*o_+o)*R,start=(l*o_+o)*mix_lanes_;
+  const int mu=o*L+l,row=(l*o_+o)*R,start=mix_projection_start(l,o);
   const int shell=by_k?int(split && l>0):l;
   const bool reuse=by_k && l>shell;
   double* cache=cached_radial?cached_radial+std::size_t(2)*R*(shell*o_+o):nullptr;

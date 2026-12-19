@@ -125,14 +125,15 @@ void list_values(const char *&p,std::vector<double> &out,const std::string &key)
     if (*p=='{') list_values(p,out,key);
     else {
       char *end=nullptr; double x=std::strtod(p,&end);
-      require(end!=p && std::isfinite(x),"invalid finite number in "+key);
+      if(end==p || !std::isfinite(x)) require(false,"invalid finite number in "+key);
       out.push_back(x); p=end;
     }
     while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
     if (*p=='}') { ++p; return; }
-    require(*p==',',"missing list separator in "+key); ++p;
+    if(*p!=',') require(false,"missing list separator in "+key);
+    ++p;
     while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
-    require(*p!='}',"trailing list separator in "+key);
+    if(*p=='}') require(false,"trailing list separator in "+key);
   }
 }
 }
@@ -180,9 +181,22 @@ bool Model::boolean(const std::string &key,bool fallback) const {
   return s=="true" || s=="1";
 }
 std::vector<double> Model::numbers(const std::string &key) const {
-  if (!has(key)) return {};
-  const auto s=text(key); const char *p=s.c_str(); std::vector<double> result;
+  const auto it=fields.find(key);
+  if (it==fields.end()) return {};
+  const auto &s=it->second;
+  const auto cache=parsed_.lock();
+  if(cache) {
+    const auto found=cache->lists.find(key);
+    // Some historical species fields are expanded in-place during load.
+    if(found!=cache->lists.end() && found->second.first==s) return found->second.second;
+  }
+  const char *p=s.c_str(); std::vector<double> result;
   list_values(p,result,key); require(trim(p).empty(),"trailing list text in "+key);
+  if(cache && s.size()<=cache->remaining &&
+     result.size()<=(cache->remaining-s.size())/sizeof(double)) {
+    cache->remaining-=s.size()+result.size()*sizeof(double);
+    cache->lists[key]={s,result};
+  }
   return result;
 }
 std::vector<int> Model::integers(const std::string &key) const {
@@ -198,7 +212,12 @@ std::vector<std::vector<double> > Model::rows(const std::string &key,int width) 
   return result;
 }
 void Model::load(const std::string &path) {
+  load_native_checked(path,{});
+}
+void Model::load_native_checked(const std::string &path,const std::shared_ptr<NativeLoad>& cache) {
   *this=Model(); std::ifstream in(path.c_str()); require(bool(in),"cannot open "+path);
+  parsed_=cache;
+  native_checked_=static_cast<bool>(cache);
   sus2_zbl_md::Order zbl_order;
   std::string line,radial_text,previous; bool radial=false,header=false; int depth=0;
   while (std::getline(in,line)) {
@@ -326,7 +345,8 @@ void Model::validate() const {
     const auto weights=text("directional_gate_weights");
     require(weights.find('{',1)==std::string::npos,"directional_gate_weights requires a flat list");
   }
-  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || ver=="1.12.0" || ver=="1.13.0" || directional,"unsupported version "+ver);
+  const bool extended=native_checked_ && (ver=="1.9.0" || ver=="1.10.0" || ver=="1.11.0");
+  require(ver=="1.1.0" || ver=="1.2.0" || ver=="1.3.0" || ver=="1.4.0" || ver=="1.5.0" || ver=="1.6.0" || ver=="1.7.0" || ver=="1.8.0" || extended || ver=="1.12.0" || ver=="1.13.0" || directional,"unsupported version "+ver);
   const std::set<std::string> adaptive_keys={"adaptive_radial_projection","adaptive_radial_amplitude_mode","adaptive_radial_shared_n_rank","adaptive_radial_activation","adaptive_radial_amplitude_count","adaptive_radial_amplitudes","adaptive_radial_weight_count","adaptive_radial_weights","adaptive_radial_amplitude_optimizer_scales","adaptive_radial_weight_optimizer_scales"};
   const std::set<std::string> tensor_keys={"tensor_message_lmax","tensor_message_coeff_count","tensor_message_coeffs","tensor_message_optimizer_scales"};
   const std::set<std::string> joint_keys={"joint_readout_enabled","joint_readout_l_max","joint_readout_body_order","joint_readout_body_l_max","joint_readout_alpha_moments_count","joint_readout_alpha_index_basic_count","joint_readout_alpha_index_basic","joint_readout_sh_product_count","joint_readout_sh_products","joint_readout_scalar_count","joint_readout_scalar_mapping","joint_readout_scalar_info_count","joint_readout_scalar_info","joint_readout_coeff_count","joint_readout_coeffs","joint_readout_optimizer_scales"};
@@ -368,7 +388,18 @@ void Model::validate() const {
   require(adaptive_mix==(ver=="1.13.0" || ver=="1.15.0" || ver=="1.17.0" || ver=="1.19.0" || ver=="1.21.0" || ver=="1.23.0"),"adaptive-mix-basis requires version 1.13.0, 1.15.0, 1.17.0, 1.19.0, 1.21.0 or 1.23.0 and vice versa");
   require((outer=="effect-mix-basis")==(ver=="1.12.0" || ver=="1.14.0" || ver=="1.16.0" || ver=="1.18.0" || ver=="1.20.0" || ver=="1.22.0" || ver=="1.24.0"),"effect-mix-basis requires version 1.12.0, 1.14.0, 1.16.0, 1.18.0, 1.20.0, 1.22.0 or 1.24.0 and vice versa");
   require(mix || outer=="legacy-plus-mixer" || outer=="pure-matrix" || outer=="adaptive-coefficients","unsupported outer_radial_mode");
-  require(!has("effect_gate_projection") || (!adaptive_mix && mix && text("effect_gate_projection")=="tanh-gate"),
+  if(ver=="1.10.0")
+    require(outer=="adaptive-coefficients" && text("adaptive_radial_projection")=="shared-o",
+            "version 1.10 requires Adaptive shared-o");
+  if(ver=="1.11.0") {
+    require(boolean("two_layer_gate_enabled") && text("two_layer_gate_mode")=="mu-scalar-full" &&
+            text("effect_gate_projection")=="tanh-gate" && outer!="adaptive-coefficients",
+            "version 1.11 requires an Effect tanh projection");
+    const int width=integer("two_layer_gate_scalar_count");
+    require(width>0,"empty tanh-gate input");
+    count("two_layer_gate_weights",index_product("Effect tanh projection",{kmax,1LL*width+radial_funcs}));
+  }
+  require(!has("effect_gate_projection") || (!adaptive_mix && (mix || ver=="1.11.0") && text("effect_gate_projection")=="tanh-gate"),
           "unsupported Effect gate projection");
   require(mix || (!has("effect_inner_mix_coeffs") && !has("effect_inner_mix_coeff_count")),
           "unexpected Effect inner mix coefficients");
@@ -429,7 +460,8 @@ void Model::validate() const {
     require(text("two_layer_gate_radial_mixing")=="full","unknown two_layer_gate_radial_mixing");
     require(text("two_layer_gate_radial_mixing_layout")=="direct-k","unsupported two_layer_gate_radial_mixing_layout");
   }
-  const auto channel=text("outer_channel_mode","cross-channel"); require(channel=="cross-channel" || channel=="same-channel" || (mix && channel=="grouped-cross"),"invalid outer_channel_mode");
+  const auto channel=text("outer_channel_mode","cross-channel"); require(channel=="cross-channel" || channel=="same-channel" || ((mix || extended) && channel=="grouped-cross"),"invalid outer_channel_mode");
+  if(ver=="1.9.0") require(channel=="grouped-cross","version 1.9 requires grouped channels");
   if(channel=="grouped-cross"){
     const int group=integer("outer_channel_block_size");
     require(group>0 && integer("outer_k_rank",1)%group==0,"invalid outer channel block size");
@@ -486,7 +518,7 @@ void Model::validate() const {
   if(adaptive_mix || outer=="adaptive-coefficients") {
     require(boolean("two_layer_gate_enabled") && boolean("outer_k_rank1_enabled"),"adaptive model requires gate and outer rank");
     const std::string proj=text("adaptive_radial_projection","full"), amp=text("adaptive_radial_amplitude_mode","shared"), act=text("adaptive_radial_activation","none");
-    require(proj=="full" || proj=="shared-n" || (adaptive_mix && proj=="shared-o"),"invalid adaptive projection"); require(amp=="shared" || amp=="species","invalid adaptive amplitude mode"); require(act=="none" || act=="tanh","invalid adaptive activation");
+    require(proj=="full" || proj=="shared-n" || ((adaptive_mix || ver=="1.10.0") && proj=="shared-o"),"invalid adaptive projection"); require(amp=="shared" || amp=="species","invalid adaptive amplitude mode"); require(act=="none" || act=="tanh","invalid adaptive activation");
     const int rank=integer("adaptive_radial_shared_n_rank",1), ro=integer("outer_k_rank",1);
     require(rank>0 && rank<=radial_size && (proj=="shared-n" || rank==1) && ro>0,"invalid adaptive rank");
     const size_t rows=static_cast<size_t>(lmax+1)*ro*radial_size, latent=proj=="shared-n" ? rank : 1;

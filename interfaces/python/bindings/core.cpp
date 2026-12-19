@@ -6,13 +6,15 @@
 #include <cmath>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <algorithm>
+#include <sstream>
 #include "src/neighborhoods.h"
 #include <stdexcept>
 #include <unordered_map>
-#include "dev_src/mtpr.h"
+#include "descriptor_model.h"
 #include "ase_neighbor_cache.h"
 #include "sus2_sl_kernel.h"
 #include "sus2_sl_zbl_metadata.h"
@@ -39,12 +41,12 @@ class SuperlinearModel {
     std::string path_;
     std::vector<int> species_;
     std::unordered_map<int, int> types_;
-    std::unique_ptr<MLMTPR> model_;
+    std::unique_ptr<DescriptorModel> model_;
     std::unique_ptr<sl::Kernel> kernel_;
     ase_geometry::NeighborCache neighbor_cache_;
     std::vector<sl::Edge> edges_;
     std::vector<int> atom_types_;
-    std::string fallback_reason_;
+    std::string fallback_reason_, version_;
     bool use_table_ = false;
     std::string zbl_table_ = "off";
 
@@ -59,7 +61,7 @@ class SuperlinearModel {
         return std::chrono::duration<double>(Clock::now()-start).count();
     }
 
-    void evaluate_embedded(Configuration& cfg) {
+    void evaluate_embedded(Configuration& cfg, py::array_t<double>* descriptors = nullptr) {
         const auto geometry_start = stamp();
         edges_.clear();
         const bool reused = neighbor_cache_.for_each(cfg, kernel_->cutoff(), [&](int i, int j, const Vector3& d, double) {
@@ -68,12 +70,16 @@ class SuperlinearModel {
         const int count = cfg.size();
         atom_types_.resize(count);
         for (int i = 0; i < count; ++i) atom_types_[i] = cfg.type(i);
-        if (profiling_) {
+        if (profiling_ && !descriptors) {
             neighbor_seconds_ += elapsed(geometry_start);
             if (reused) ++reuses_; else ++rebuilds_;
         }
         const auto kernel_start = stamp();
-        kernel_->begin(count, count, atom_types_, edges_);
+        kernel_->begin_swap(count, count, atom_types_, edges_);
+        if (descriptors) {
+            kernel_->descriptors(descriptors->mutable_data(), descriptors->size());
+            return;
+        }
         kernel_->outer();
         const auto& result = kernel_->finish();
         if (profiling_) kernel_seconds_ += elapsed(kernel_start);
@@ -97,17 +103,40 @@ public:
         // Keep the safety check outside the embedded-to-native fallback.
         // Otherwise a bad marker or a species permutation can go unnoticed.
         sus2_zbl_md::Section zbl;
+        double angular_cutoff = 0;
+        bool has_angular = false;
         {
             std::ifstream input(path);
             if (!input) throw std::invalid_argument("cannot read superlinear potential");
             std::string line;
-            while (std::getline(input, line)) zbl.line(line);
+            while (std::getline(input, line)) {
+                zbl.line(line);
+                const auto start = line.find_first_not_of(" \t\r");
+                if (start == std::string::npos) continue;
+                if (line.compare(start, 7, "version") == 0 && version_.empty()) {
+                    const auto eq = line.find('=', start);
+                    if (eq != std::string::npos) std::istringstream(line.substr(eq + 1)) >> version_;
+                }
+                if (line.compare(start, 16, "angular_max_dist") == 0) {
+                    const auto eq = line.find('=', start);
+                    if (has_angular || eq == std::string::npos ||
+                        !(std::istringstream(line.substr(eq + 1)) >> angular_cutoff))
+                        throw std::invalid_argument("invalid or duplicate angular_max_dist");
+                    has_angular = true;
+                }
+            }
             if (input.bad()) throw std::runtime_error("error reading superlinear potential");
         }
         const auto md = sus2_zbl_md::parse(zbl.fields, static_cast<int>(species.size()));
         if (md.enabled && md.z != species)
             throw std::invalid_argument("species order disagrees with ZBL atomic numbers");
-        model_.reset(new MLMTPR(path));
+        model_ = std::make_unique<DescriptorModel>(path);
+        // Some old test fixtures appended angular_max_dist after moment_coeffs.
+        // The order-sensitive CLI ignores such a field, while the embedded
+        // reader honors it. Never change the physical cutoff by backend.
+        if (has_angular && angular_cutoff != model_->p_RadialBasis->angular_max_dist)
+            throw std::invalid_argument("angular_max_dist disagrees with native radial layout; "
+                                        "place it immediately after max_dist");
         if (model_->HasZBL() != md.enabled || (md.enabled &&
             (model_->ZBL().AtomicNumbers() != md.z ||
              model_->ZBL().TypewiseCutoffEnabled() != md.typewise ||
@@ -122,21 +151,33 @@ public:
             throw std::invalid_argument("species mapping length differs from model species_count");
         if (backend != "auto" && backend != "native" && backend != "embedded" && backend != "embedded-table")
             throw std::invalid_argument("backend must be auto, native, embedded or embedded-table");
-        const bool effect_mix = model_->EffectUsesMixBasis() && !model_->AdaptiveUsesMixBasis();
-        const bool directional = model_->DirectionalGateLMax() > 0;
-        if (backend == "native" || (backend == "auto" && !effect_mix && !directional)) return;
-        if ((backend == "embedded-table") && !effect_mix && !directional)
-            throw std::invalid_argument("embedded-table requires an Effect or directional Adaptive mix-basis model");
+        if (backend == "native") return;
+        if (backend == "auto") {
+            if (!model_->IsSHPotential() || model_->MultiLayerGateEnabled() ||
+                model_->TwoLayerResidualEnabled()) {
+                fallback_reason_ = "native model layout";
+                return;
+            }
+        }
         // The native reader has already validated this model. Keep its evaluator for
         // features that the inference-only kernel cannot parse (e.g. a newer warp).
         try {
             sl::Model model;
-            model.load(path_);
+            auto parse_session = std::make_shared<sl::Model::NativeLoad>();
+            model.load_native_checked(path_, parse_session);
             auto kernel = std::make_unique<sl::Kernel>(model);
             use_table_ = backend == "embedded-table";
+            // For a wide adaptive projection the 8-edge transpose competes
+            // with the outer coefficients in L1. Sharing the scalar radial
+            // warp across both passes is faster. Leave the table layout,
+            // explicit lane overrides and standalone MD policy unchanged.
+            if (!use_table_ && model_->AdaptiveUsesMixBasis() &&
+                static_cast<long long>(model.kmax) * model_->OuterKRank() >= 30 &&
+                !std::getenv("SUS2_SL_MIX_LANES"))
+                kernel->set_mix_lanes_allowed(false);
             kernel->configure_radial(use_table_ ? sl::RadialTableMode::Auto : sl::RadialTableMode::Direct,
                                      0.001, 256u * 1024u * 1024u);
-            if (use_table_) kernel->enable_radial_blocks();
+            if (use_table_ && model_->EffectUsesMixBasis()) kernel->enable_radial_blocks();
             kernel_ = std::move(kernel);
         } catch (const std::runtime_error& e) {
             if (backend != "auto") throw;
@@ -147,9 +188,10 @@ public:
         }
     }
 
-    py::dict calculate(Array<int> numbers, Array<double> positions,
-                       Array<double> cell, Array<bool> pbc) {
-        const auto calculation_start = stamp();
+private:
+    double geometry(const Array<int>& numbers, const Array<double>& positions,
+                    const Array<double>& cell, const Array<bool>& pbc,
+                    Configuration& cfg, bool native_types) const {
         // Validate shapes before unchecked access, including empty inputs.
         if (numbers.ndim()!=1 || positions.ndim()!=2 || positions.shape(1)!=3 ||
             numbers.shape(0)!=positions.shape(0) || numbers.shape(0)==0 || numbers.shape(0)>INT_MAX)
@@ -159,7 +201,6 @@ public:
         auto num=numbers.unchecked<1>(); auto pos=positions.unchecked<2>();
         auto cel=cell.unchecked<2>(); auto periodic=pbc.unchecked<1>();
         const py::ssize_t n=numbers.shape(0);
-        Configuration cfg;
         cfg.resize(static_cast<int>(n));
         Matrix3 original;
         int active_count=0;
@@ -189,9 +230,36 @@ public:
             auto it=types_.find(num(i));
             if(it==types_.end()) throw std::invalid_argument("element is outside the model species mapping");
             cfg.type(i)=it->second;
-            if (!kernel_) { cfg.unique_elems.insert(it->second); cfg.type_num[it->second]++; }
+            if (native_types) { cfg.unique_elems.insert(it->second); cfg.type_num[it->second]++; }
             for(int a=0;a<3;++a) {check_finite(pos(i,a)); cfg.pos(i,a)=pos(i,a);}
         }
+        const double volume=std::abs(original.det());
+        check_finite(volume);
+        return volume;
+    }
+
+public:
+    py::array_t<double> descriptors(Array<int> numbers, Array<double> positions,
+                                    Array<double> cell, Array<bool> pbc) {
+        Configuration cfg;
+        const bool fast = kernel_ && kernel_->supports_descriptors();
+        geometry(numbers, positions, cell, pbc, cfg, !fast);
+        py::array_t<double> result({py::ssize_t(cfg.size()), py::ssize_t(model_->descriptor_width())});
+        if (fast) evaluate_embedded(cfg, &result);
+        else {
+            const Neighborhoods neighbors(cfg, model_->p_RadialBasis->max_dist);
+            model_->descriptors(cfg, neighbors, result.mutable_data(), result.size());
+        }
+        for (py::ssize_t i = 0; i < result.size(); ++i) check_finite(result.data()[i]);
+        return result;
+    }
+
+    py::dict calculate(Array<int> numbers, Array<double> positions,
+                       Array<double> cell, Array<bool> pbc) {
+        const auto calculation_start = stamp();
+        Configuration cfg;
+        const double volume = geometry(numbers, positions, cell, pbc, cfg, !kernel_);
+        const py::ssize_t n = cfg.size();
         // Keep the GIL: the engine has mutable caches and process-global
         // diagnostics. Parallel throughput uses independent CPU processes.
         if (kernel_) evaluate_embedded(cfg);
@@ -215,8 +283,6 @@ public:
         py::array_t<double> virial({py::ssize_t(3),py::ssize_t(3)});
         auto v=virial.mutable_unchecked<2>();
         for(int a=0;a<3;++a) for(int b=0;b<3;++b) {check_finite(cfg.stresses[a][b]); v(a,b)=cfg.stresses[a][b];}
-        double volume=std::abs(original.det());
-        check_finite(volume);
         py::dict out;
         out["energy"]=cfg.energy; out["forces"]=forces; out["virial"]=virial;
         out["volume"]=volume; out["stress"]=py::none();
@@ -254,6 +320,10 @@ public:
     py::dict metadata() const {
         py::dict d;
         d["model_path"]=path_; d["atomic_numbers"]=species_;
+        d["model_version"]=version_;
+        d["descriptor_count"]=model_->descriptor_width();
+        d["descriptor_backend"]=kernel_ && kernel_->supports_descriptors() ? "embedded" : "native";
+        d["outer_descriptor_count"]=model_->alpha_scalar_moments;
         d["source_revision"]=SUPERLINEAR_SOURCE_REVISION;
         d["zbl_radius_table"]=zbl_table_;
         if (model_->HasZBL()) {
@@ -263,7 +333,9 @@ public:
         }
         d["precision"]="float64"; d["backend"]=kernel_ ? "superlinear-embedded-in-process" : "superlinear-cpp-in-process";
         d["blocked_kernel"]=kernel_ && kernel_->uses_blocked_kernel();
+        d["mix_lanes"]=kernel_ && kernel_->uses_mix_lanes();
         d["batch_blas_active"]=kernel_ && kernel_->batch_blas_active();
+        d["cross_batch_active"]=kernel_ && kernel_->cross_batch_active();
         d["radial_evaluation"]=use_table_ ? "table" : "direct";
         if (!fallback_reason_.empty()) d["backend_fallback_reason"]=fallback_reason_;
         d["is_sh_potential"]=model_->IsSHPotential();
@@ -286,13 +358,19 @@ public:
         d["activation"]=model_->AdaptiveRadialActivation();
         d["amplitude_mode"]=model_->AdaptiveRadialAmplitudeMode();
         d["directional_gate_l_max"]=model_->DirectionalGateLMax();
+        d["directional_channels_cross"]=model_->DirectionalChannelsCross();
+        d["directional_gate_limits"]=model_->DirectionalGateLimits();
+        d["directional_channel_width"]=model_->DirectionalChannelWidth();
+        d["effect_gate_projection"]=model_->EffectGateProjection();
         d["directional_gate_transverse"]=model_->DirectionalGateTransverse();
         d["directional_gate_cross"]=model_->DirectionalGateCross();
         d["directional_gate_joint"]=model_->DirectionalGateJoint();
         d["directional_gate_azimuth"]=model_->DirectionalGateAzimuth();
         d["directional_gate_weight_count"]=model_->DirectionalGateWeightCount();
         d["tensor_message_lmax"]=model_->TensorMessageLMax();
-        d["outer_coupling"]=model_->OuterUsesSameChannelGraph() ? "diagonal" : "cross";
+        d["outer_coupling"]=model_->outer_channel_mode()=="grouped-cross" ? "grouped-cross"
+            : (model_->OuterUsesSameChannelGraph() ? "diagonal" : "cross");
+        d["outer_channel_block_size"]=model_->outer_block_size();
         d["coordination_enabled"]=model_->TwoLayerGateEnabled();
         if (use_table_) {
             const auto stats = kernel_->radial_stats();
@@ -306,6 +384,8 @@ public:
             d["radial_table_stats"] = table;
         }
         d["mix_basis"]=model_->EffectUsesMixBasis();
+        d["family"]=model_->OuterUsesAdaptiveRadialCoefficients() ? "adaptive"
+            : (model_->TwoLayerGateEnabled() ? "effect" : "static");
         d["kind"]=model_->OuterUsesAdaptiveRadialCoefficients() ? "coordination-adaptive"
             : (model_->OuterUsesPureRadialMatrix() ? "pure-matrix"
                : (model_->TwoLayerGateEnabled() ? "coordination-effect" : "static-radial"));
@@ -322,6 +402,8 @@ PYBIND11_MODULE(_core, m) {
     py::class_<SuperlinearModel>(m,"SuperlinearModel")
         .def(py::init<const std::string&,const std::vector<int>&,const std::string&>(),py::arg("model"),py::arg("atomic_numbers"),py::arg("backend")="auto")
         .def("calculate",&SuperlinearModel::calculate,py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"))
+        .def("descriptors",&SuperlinearModel::descriptors,py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"),
+             "Per-atom raw descriptor rows, in native calc-descriptors column order.")
         .def("set_profiling",&SuperlinearModel::set_profiling, py::arg("enabled"))
         .def_property_readonly("profile",&SuperlinearModel::profile)
         .def_property_readonly("metadata",&SuperlinearModel::metadata);

@@ -696,7 +696,7 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
  }
 }
 template<bool Frozen>
-void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
+void Kernel::outer_blocked(double* descriptors){const Model&m=model_;int M=m.moments,F=m.radial_funcs;
  typedef std::chrono::steady_clock Clock;Clock::time_point stamp;
  if(profile_enabled_){outer_profile_.fill(0);stamp=Clock::now();}
  const auto stage=[&](int index){if(profile_enabled_){const auto now=Clock::now();outer_profile_[index]=std::chrono::duration<double>(now-stamp).count();stamp=now;}};
@@ -755,7 +755,7 @@ void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_fun
  if(!used_fused_outer && outer_rank_ && !mix_) for(int i=0;i<owned_;++i)contract(outer_moments_.data()+i*M,false);
  stage(0);
  if(step_mix_window_){
-  mix_outer_windowed(primitive_width(m,outer_rank_));
+  mix_outer_windowed(primitive_width(m,outer_rank_),descriptors);
   return;
  }
  if(mix_){if(m.lmax<=4 && edges_atom_grouped_){mix_edges_fast<false,false>();}else mix_edges<false,false>();}
@@ -764,6 +764,12 @@ void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_fun
       std::size_t(&e-edges_.data())<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+std::size_t(&e-edges_.data())*step_adaptive_width_:nullptr,false);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
  stage(1);
  const int outer_nprod = int(fast_products_.size()) - outer_product_;
+ if(descriptors){
+  if(outer_energy_fused_)
+   graph_batch8_outer_fwd_rev_range(0,(owned_+7)/8,primitive_width(m,outer_rank_),owned_,nullptr,descriptors);
+  else descriptor_rows(0,owned_,descriptors);
+  return;
+ }
  if(outer_energy_fused_){
   graph_batch8_outer_fwd_rev(primitive_width(m,outer_rank_), owned_);
  } else {
@@ -1131,7 +1137,7 @@ void Kernel::graph_batch8_rev(double* adj_base, const double* val_base, int M, i
 // Fused outer forward graph + site readout energy + reverse graph in L1/L2 cache.
 // Only the input primitives and their adjoints go through per-atom storage.
 void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count,
-                                              double* workspace) {
+                                              double* workspace,double* descriptors) {
   const int m_min = outer_graph_min_m_;
   const int m_max = outer_graph_max_m_;
   const int m_span = m_max - m_min + 1;
@@ -1184,6 +1190,14 @@ void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int
       for (int p = 0; p < 8; ++p) po[p] += c * pa[p] * pb[p];
     }
 
+    // Keep the compact primitive stride even for descriptor-only evaluation.
+    // Copy live lanes before the next group of centers overwrites the tile.
+    if (descriptors) {
+      for (int p = 0; p < cnt; ++p)
+        for (int q = 0; q < sc; ++q)
+          descriptors[std::size_t(i+p)*sc+q] = vbuf[smap_rel[q]][p];
+      continue;
+    }
     std::memset(abuf, 0, static_cast<std::size_t>(m_span) * 8 * sizeof(double));
     if (!sp) {
       alignas(64) double sp8[8], edot8[8] = {0,0,0,0,0,0,0,0};
@@ -3410,7 +3424,7 @@ void Kernel::mix_edges_fast() {
 
 // The readout and product graph are center-local. Source gate adjoints
 // still accumulate in global edge order before reverse communication.
-void Kernel::mix_outer_windowed(int stride) {
+void Kernel::mix_outer_windowed(int stride,double* descriptors) {
  // Each window covers its entire group. No table fallback or
  // uncached radial evaluation needs temporary rows on this route.
  if(outer_site_dot_.size()<std::size_t(owned_))outer_site_dot_.resize(owned_);
@@ -3435,7 +3449,8 @@ void Kernel::mix_outer_windowed(int stride) {
                                nullptr,nullptr,nullptr,&hits);
   if(hits)blocked_mix_->add_shared_hits(hits);
   stage(1);
-  graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work);
+  graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work,descriptors);
+  if(descriptors)continue;
   stage(2);
   double vir[6]={};
   if(tally_)mix_edges_range<false,true,true>(i,stop,outer_adj_.data(),nullptr,nullptr,partial_.force.data(),

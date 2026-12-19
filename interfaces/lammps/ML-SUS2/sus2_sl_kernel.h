@@ -18,6 +18,10 @@ struct Result { double energy=0; std::vector<double> site_energy;
 class Kernel {
  public:
   explicit Kernel(const Model&);
+  // In-process clients may select the radial work layout before configure_radial().
+  // This switch has no effect on the model's mathematical projection.
+  void set_mix_lanes_allowed(bool enabled) { mix_lanes_allowed_=enabled; }
+  bool uses_mix_lanes() const { return mix_lanes_; }
   void configure_radial(RadialTableMode,double spacing=0.001,
                         std::size_t max_bytes=std::numeric_limits<std::size_t>::max());
   // Opt-in after configure_radial(), before evaluating the first frame.
@@ -46,6 +50,9 @@ class Kernel {
   double cutoff() const { return total_cutoff_; }
   RadialTableStats radial_stats() const { return blocked_mix_ ? blocked_mix_->stats() : (mix_ ? mix_->stats() : radial_.stats()); }
   bool uses_blocked_kernel() const { return blocked_; }
+  bool cross_batch_active() const {
+    return mix_ && mix_->cross_packed() && mix_cache_stride_ && !mix_edge_cache_.empty();
+  }
   bool batch_blas_active() const {
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
     return batch_active_;
@@ -62,6 +69,12 @@ class Kernel {
   void pack_forward(int atom,double*) const;
   void unpack_forward(int atom,const double*);
   void outer();
+  // In-process inference only. After begin(), consume a complete, local
+  // analytic frame and stop at the scalar graph (no finish() call).
+  bool supports_descriptors() const {
+    return radial_mode_ == RadialTableMode::Direct && !joint_ && !gate_readout_enabled_;
+  }
+  void descriptors(double* dst,std::size_t length);
   void pack_reverse(int atom,double*) const;
   void add_reverse(int atom,const double*);
   // The result remains valid until the next begin() or finish().
@@ -123,6 +136,7 @@ class Kernel {
   double* inner_record(std::size_t);
   void prepare_mix_tile(std::size_t,std::size_t);
   void outer_rows(int,int);
+  void descriptor_rows(int first,int end,double* dst);
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
   bool batch_requested_=false,batch_active_=false;
@@ -199,7 +213,7 @@ class Kernel {
   template<bool Frozen,bool Derivatives>
   void edge_mixer(const Edge&,std::vector<double>&,std::vector<double>&,std::vector<double>&);
   template<bool Frozen> void begin_impl(int,int,const std::vector<int>&,const std::vector<Edge>&);
-  template<bool Frozen> void outer_impl();
+  template<bool Frozen> void outer_impl(double* descriptors=nullptr);
   template<bool Frozen, bool Moment=false> const Result& finish_impl();
   template<bool Gate> void prepare_edge_coefficients(const Edge&);
   template<bool Frozen,bool Gate,bool Stream> void forward_moments(std::vector<double>&);
@@ -212,7 +226,7 @@ class Kernel {
   bool sparse_table_=false;
   std::unique_ptr<BlockedMixRadial> blocked_mix_;
   void initialize_blocks(const Model&);
-  template<bool Frozen> void outer_blocked();
+  template<bool Frozen> void outer_blocked(double* descriptors=nullptr);
   template<bool Frozen, bool Moment=false> const Result& finish_blocked();
   struct FastProd { std::uint16_t a, b, out; double c; };
   std::vector<FastProd> fast_products_;
@@ -249,7 +263,7 @@ class Kernel {
   // Direct Effect mix. Persistent outer prefix followed by a recyclable
   // eight-center window. Both are reset before the next force call.
   std::size_t step_mix_window_ = 0, step_mix_prefix_ = 0;
-  void mix_outer_windowed(int stride);
+  void mix_outer_windowed(int stride,double* descriptors=nullptr);
   std::vector<double> step_mix_gate_v_, step_mix_gate_d_;
   std::vector<double> step_mix_outer_v_, step_mix_outer_d_;
   std::vector<unsigned char> step_mix_gate_blk_rdy_, step_mix_outer_blk_rdy_;
@@ -294,7 +308,7 @@ class Kernel {
   void graph_batch8_outer_fwd_rev(int M, int count);
   __attribute__((noinline))
   void graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int count,
-                                        double* workspace=nullptr);
+                                        double* workspace=nullptr,double* descriptors=nullptr);
   void graph_batch8_gate_fwd_proj(int M, int count);
   __attribute__((noinline))
   void graph_batch8_gate_fwd_proj_range(int bi_beg, int bi_end, int M, int count);

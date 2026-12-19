@@ -9,7 +9,9 @@
 #endif
 #include "sus2_sl_zbl_metadata.h"
 #include <array>
+#include <cstddef>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 namespace LAMMPS_NS { namespace SUS2SL {
@@ -29,6 +31,14 @@ struct Model {
   void zbl_cutoffs(const sus2_zbl_md::Metadata&, std::vector<double>& inner,
                    std::vector<double>& outer) const;
   void load(const std::string &path);
+  // A second reader can reuse exact parsed lists while constructing an
+  // inference kernel from a model already checked by the native C++ reader.
+  // Its lifetime ends at construction, including in copies made by kernels.
+  struct NativeLoad {
+    std::map<std::string,std::pair<std::string,std::vector<double>>> lists;
+    std::size_t remaining=64u*1024u*1024u;
+  };
+  void load_native_checked(const std::string &path,const std::shared_ptr<NativeLoad>&);
   void validate() const;
   bool has(const std::string &key) const;
   bool directional_channels_cross() const { return text("version")=="1.24.0"; }
@@ -56,6 +66,9 @@ struct Model {
   std::vector<double> numbers(const std::string &key) const;
   std::vector<int> integers(const std::string &key) const;
   std::vector<std::vector<double> > rows(const std::string &key,int width) const;
+ private:
+  std::weak_ptr<NativeLoad> parsed_;
+  bool native_checked_=false;
 };
 } }
 #endif

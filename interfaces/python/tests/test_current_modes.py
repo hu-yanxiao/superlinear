@@ -38,7 +38,8 @@ def helper():
 
 
 def run(*args):
-    subprocess.run([str(CLI), *map(str, args)], check=True, capture_output=True, text=True, timeout=180)
+    result = subprocess.run([str(CLI), *map(str, args)], capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, (args[0], result.stdout[-1200:], result.stderr[-1200:])
 
 
 def digest(path):
@@ -97,6 +98,14 @@ def test_current_modes_cli_and_all_geometry_derivatives(current_model):
     cfg.write_text(qa.cfg_text([dict(cell=atoms.cell.array, positions=atoms.positions, types=np.array([0, 1, 0]))]))
     before = digest(cfg)
     run("calc-efs", model, cfg, prediction, "--no-loss")
+    raw = folder / "descriptors.txt"
+    run("calc-descriptors", model, cfg, raw)
+    saved = np.loadtxt(raw, ndmin=2)
+    rows = atoms.calc.get_descriptors(atoms)
+    assert rows.shape == (len(atoms), meta["descriptor_count"])
+    assert rows.flags.owndata and rows.flags.c_contiguous and rows.dtype == np.float64
+    np.testing.assert_allclose(rows, saved[:, 1:], atol=2e-10, rtol=2e-10)
+    assert atoms.calc.calls == 0
     assert digest(cfg) == before
     energy, force, virial = read_prediction(prediction)
     calc = atoms.calc
@@ -169,3 +178,68 @@ def test_current_mapping_and_nonperiodic_guards(current_model):
     bad_cell[1] = bad_cell[0]
     with pytest.raises(ValueError):
         calc.model.calculate(atoms.numbers, atoms.positions, bad_cell, atoms.pbc)
+
+
+@pytest.mark.parametrize("head", ["shared", "species"])
+@pytest.mark.parametrize("kind,version,options", [
+    ("effect", "1.9.0", ["--outer-channel-block-size=1"]),
+    ("adaptive", "1.4.0", []),
+    ("adaptive", "1.6.0", []),
+    ("adaptive", "1.9.0", ["--outer-channel-block-size=1"]),
+    ("adaptive", "1.10.0", ["--outer-channel-block-size=1"]),
+    ("effect", "1.11.0", ["--effect-gate-projection=tanh-gate"]),
+    ("effect", "1.11.0", ["--effect-gate-projection=tanh-gate", "--outer-channel-block-size=1"]),
+])
+def test_ordinary_grouped_and_nonlinear(tmp_path, kind, version, options, head):
+    if not CLI:
+        pytest.skip("set PYSUPERLINEAR_TEST_BINARY to the matching native CLI")
+    qa = helper()
+    seed, saved, model = [tmp_path / name for name in ("seed.sus2", "saved.sus2", "input.sus2")]
+    projection = "shared-o" if version == "1.10.0" else "full"
+    tensor = version == "1.4.0"
+    joint = version == "1.6.0"
+    base = qa.topology(kind, head, joint, tensor, projection=projection)
+    if tensor:
+        base = [s.replace("--adaptive-radial-amplitude-mode=species",
+                          "--adaptive-radial-amplitude-mode=shared") for s in base]
+    run("init-sh", seed, *base, "--angular-cutoff=3.6", *options)
+    run("roundtrip-model-dev", seed, saved)
+    text = qa.populated(saved.read_text(), head, joint, tensor)
+    if kind == "effect":
+        n = len(qa.numbers(text, "two_layer_gate_weights"))
+        assert n > 0
+        text = qa.put_numbers(text, "two_layer_gate_weights", .11 + .1*np.cos(np.arange(n)))
+    model.write_text(text)
+    native, direct, table = (SuperlinearCalculator(model, ["H", "O"], backend=name)
+                             for name in ("native", "auto", "embedded-table"))
+    assert direct.metadata["model_version"] == version
+    assert direct.metadata["backend"] == "superlinear-embedded-in-process"
+    raw, cfg, pred = (tmp_path / s for s in ("descriptor.txt", "start.cfg", "predict.cfg"))
+    frame = qa.fixture()[0]
+    cfg.write_text(qa.cfg_text([frame]))
+    run("calc-descriptors", model, cfg, raw)
+    run("calc-efs", model, cfg, pred, "--no-loss")
+    ref_e, ref_f, ref_w = read_prediction(pred)
+    first = Atoms(numbers=np.where(frame["types"] == 0, 1, 8), positions=frame["positions"],
+                  cell=frame["cell"], pbc=True, calculator=direct)
+    np.testing.assert_allclose(direct.get_descriptors(first), np.loadtxt(raw)[:, 1:],
+                               atol=2e-10, rtol=2e-10)
+    np.testing.assert_allclose(first.get_potential_energy(), ref_e, atol=2e-10, rtol=2e-10)
+    np.testing.assert_allclose(first.get_forces(), ref_f, atol=2e-10, rtol=2e-10)
+    np.testing.assert_allclose(first.get_stress(), -ref_w/first.get_volume(),
+                               atol=2e-10, rtol=2e-10)
+    if "--outer-channel-block-size=1" in options:
+        assert direct.metadata["outer_coupling"] == "grouped-cross"
+        assert direct.metadata["outer_channel_block_size"] == 1
+    for cfg in qa.fixture():
+        a = Atoms(numbers=np.where(cfg["types"] == 0, 1, 8), positions=cfg["positions"],
+                  cell=cfg["cell"], pbc=True).repeat((2, 2, 1))
+        x = (a.numbers, a.positions, a.cell.array, a.pbc)
+        expected = native.model.calculate(*x)
+        for calc, tolerance in ((direct, 2e-10), (table, 2e-6)):
+            result = calc.model.calculate(*x)
+            for key in ("energy", "forces", "stress", "virial"):
+                np.testing.assert_allclose(result[key], expected[key], atol=tolerance,
+                                           rtol=tolerance, err_msg=key)
+            np.testing.assert_allclose(calc.get_descriptors(a), native.get_descriptors(a),
+                                       atol=2e-10, rtol=2e-10)

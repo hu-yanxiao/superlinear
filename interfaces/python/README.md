@@ -18,57 +18,84 @@ reports `"shared-o"`. See [the model configuration](../../docs/ADAPTIVE_SHARED_O
 
 ## CPU execution backends
 
-The default `SuperlinearCalculator(model, species)` uses double-precision analytic
-radial functions. For supported Effect mix-basis models, ASE calls the embedded
-inference kernel in process. It groups directed neighbor edges into matrices
-and uses BLAS for the radial projection and its force derivative. The same
-calculator can follow changes of box shape, positions and composition. Unsupported
-model layouts use the native C++ evaluator. Set `backend="native"` to request
-that evaluator explicitly.
+The default `SuperlinearCalculator(model, species)` uses analytic float64
+radial functions. The native reader validates the saved model first. For
+supported spherical-harmonic layouts, `backend="auto"` then uses the embedded
+CPU kernel in the current process. This covers Static, Effect and Adaptive,
+including grouped channels, regular and mix-basis variants, species readouts,
+Adaptive full/shared-o/shared-n and Effect tanh-gate. For native layouts
+outside the embedded subset (including older residual and multi-layer gates)
+the native evaluator remains available. Check `calc.metadata["backend"]` and
+`calc.metadata.get("backend_fallback_reason")`. Use `backend="embedded"` to
+require the optimized path or `backend="native"` to compare against native
+inference. All paths require a supported exported model and its complete
+type mapping. Training checkpoints must be exported before inference.
 
-Directional Effect and Adaptive mix-basis files (1.14.0 through 1.23.0)
-and cross-channel Effect (1.24.0) select
-the directional kernel automatically. Check `calc.metadata["directional_gate_l_max"]`
-for the saved order and `calc.metadata["directional_gate_transverse"]` for
-the additional two-endpoint response from version 1.16.0 onward.
-Versions from 1.18.0 also set `calc.metadata["directional_gate_azimuth"]`
-for separate |m| sectors. Versions from 1.20.0 set
-`calc.metadata["directional_gate_cross"]` for cross-degree sectors, and
-1.22.0 and 1.23.0 also set `calc.metadata["directional_gate_joint"]` for
-symmetric products of the two axial responses. The `joint` metadata key
-still reports the independent joint readout. Keep `dev_src/sus2_sl_azimuth.h` in the C++ source
-snapshot used by CMake.
-The total matrix size is `calc.metadata["directional_gate_weight_count"]`.
-Both families use the scalar CPU edge loop with analytic derivatives,
-including the source-moment, direction and reverse-pair contributions. The
-Effect batch BLAS path is disabled for these models. Directional files using
-`RBChebyshev_sss_asym` support both one and two cutoffs in direct and table
-mode. Supported asymmetric Effect mix-basis files can use the embedded
-kernel as well. Inspect `calc.metadata["blocked_kernel"]` to check which
-CPU implementation is active. Set `backend="embedded"`
-to require the embedded kernel without native fallback.
+The same calculator can follow changes of box shape, positions, periodicity
+and composition. A 0.5 Å neighbor skin allows reuse for small displacements
+even in a fixed slab or molecule. A change of periodicity invalidates the
+neighbor list. Full-cell deformation uses the conservative contraction bound.
+Keep `angular_max_dist` beside `max_dist` in the radial block. A misplaced
+field that contradicts the native cutoff is rejected.
 
-For long trajectories, `backend="embedded-table"` opts into cubic Hermite
-interpolation for Effect mix-basis and directional Adaptive mix-basis. Each calculator builds blocks of 32
-intervals, at 0.001 Å spacing, for the actual species pairs and distances
-visited. The node budget is 256 MiB. Intervals outside the radial domain,
-blocks that fail their interpolation check, and requests over budget use
-the analytic functions. Benchmark the cold first call separately from
-steady-state MD when comparing these modes.
+### Directional models
 
-After evaluating a geometry, `calc.metadata` reports the backend, radial mode
-and whether the last step used batched BLAS. In table mode,
-`calc.metadata["radial_table_stats"]` includes knot storage, hits and analytic
-fallbacks. For optional timings, call `calc.model.set_profiling(True)`, evaluate
-the trajectory, and read `calc.model.profile`. Times are cumulative seconds.
-For the embedded backend the neighbor timer includes preparing edges and
-atom types. For the native backend the kernel timer includes its internal
-neighbor search. Calling `set_profiling` resets all counters.
+Versions 1.14.0 through 1.23.0 include directional Effect and Adaptive
+mix-basis models. Versions 1.16, 1.18, 1.20 and 1.22 add transverse,
+azimuth-resolved, cross-degree and joint directional terms, respectively.
+The `joint` metadata key refers to a separate joint readout.
+Version 1.24.0 supports independent endpoint channels and unequal angular
+limits. Check `directional_channels_cross`, `directional_gate_limits`,
+`directional_channel_width` and `directional_gate_weight_count`.
+`cross_batch_active` reports the packed projection workspace for the current
+frame. `batch_blas_active` reports the separate non-directional Effect mixer.
+`blocked_kernel` and `mix_lanes` identify other CPU execution choices.
+These choices preserve both ordered radial terms and periodic images.
+
+### Atomic descriptors
+
+```python
+from pysuperlinear import SuperlinearCalculator
+
+calc = SuperlinearCalculator("model.mtp", species=["H", "O"])
+D = calc.get_descriptors(atoms)
+assert D.shape == (len(atoms), calc.metadata["descriptor_count"])
+print(calc.metadata["model_version"], calc.metadata["family"])
+```
+
+Each row is a copy of the raw, unweighted scalar features for one atom,
+in the same order as `mlp-sus2 calc-descriptors` with the leading type ID
+removed. Width follows the saved graph, including any appended joint or
+inner readout features. It cannot be inferred from the outer rank alone.
+For a per-element readout the same columns are used for every element.
+ZBL and constant energy offsets are outside these features. For raw NumPy
+inputs use `calc.model.descriptors(numbers, positions, cell, pbc)`.
+
+Pass `atoms` explicitly to evaluate its current geometry. With no argument
+`get_descriptors()` uses the last structure evaluated for energy or forces.
+It leaves ASE's E/F/stress results untouched. `descriptor_backend` reports
+the direct graph traversal or native fallback. Even a table calculator
+evaluates these descriptors analytically.
+
+### Tables and timings
+
+For long trajectories, `backend="embedded-table"` explicitly selects cubic
+Hermite interpolation with 0.001 Å spacing and a 256 MiB radial-table budget.
+Mix-basis models populate small blocks on demand. Unsupported intervals
+and blocks over budget use analytic evaluation. Measure startup and steady
+state separately, since table construction can outweigh the savings.
+`calc.metadata["radial_table_stats"]` reports storage, hits and fallbacks.
+
+Call `calc.model.set_profiling(True)`, evaluate the trajectory and read
+`calc.model.profile`. Times are cumulative seconds for E/F/stress calls.
+The embedded neighbor timer includes edge preparation and atom types.
+The native kernel timer includes its internal neighbor search. Calling
+`set_profiling` resets all counters.
 
 ## Install
 
-**Python ≥3.9; Python 3.12 recommended.** Requires a C++17 compiler, BLAS and
-Python development headers. From the repository root:
+**Python ≥3.9**. Build with a C++17 compiler, LP64 BLAS with CBLAS and
+Python development headers. Run these commands from the repository root.
 
 ```bash
 python3.12 -m venv .venv
@@ -82,16 +109,18 @@ Use `./interfaces/python` without `[phonon]` for ASE only.
 The phonon extra requires phonopy 2.x (≥2.45) and phono3py 3.x (≥3.21);
 the workflow was checked with phonopy 2.45.1 and phono3py 3.21.0.
 
-Build from this source checkout. A separate interface copy needs
+For a dedicated x86-64 installation on AVX2/FMA hosts, add
+`-Ccmake.define.PYSUPERLINEAR_AVX2=ON` to the install command. Leave it
+off for a portable build. Both builds use float64 and the same model format.
+A separate interface copy needs
 `-Ccmake.define.SUPERLINEAR_SOURCE_DIR=/absolute/path/to/superlinear`.
 The package is independent of `pysus2sh`.
 
 ## ASE and relaxation
 
-The example below uses **carbon diamond**, not silicon. Replace `["C"]` with
+The example uses **carbon diamond**. Replace `["C"]` with
 your model's **full ordered species list**, even if the structure contains only
-a subset. Use a chemically suitable model; element names are not inferred
-from its filename.
+a subset. Supply the explicit type order saved with your training setup.
 
 ```python
 import numpy as np
@@ -209,7 +238,10 @@ python -m pip install './interfaces/python[test,phonon]'
 python -m pytest interfaces/python/tests/test_phonons.py
 ```
 
-These are lightweight workflow tests with mocked forces/transport, not model
-qualification. [Current-mode tests](tests/test_current_modes.py) compare native
-E/F/virial and finite differences against an explicitly selected matching CLI.
-Real model/phonon qualification belongs on the intended CPU allocation.
+For regression checks in a compute allocation, point
+`PYSUPERLINEAR_TEST_BINARY` to the matching CLI and run
+`python -m pytest interfaces/python/tests`. [Current-mode tests](tests/test_current_modes.py)
+compare E/F/virial, descriptors and geometry derivatives. The [embedded tests](tests/test_embedded_mix.py)
+exercise periodic images, directional limits, scalar output ownership and cache
+invalidation. Additional model and phonon checks require the fixtures named
+in their test modules.
