@@ -3304,13 +3304,19 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	}
 
 	bool zbl_training_residualized = false;
+	// Both training and guard caches use the model cutoff. A longer fixed
+	// ZBL range needs its own neighborhoods for subtraction and restoration.
+	const bool zbl_cache_covers_pairs = mtpr.HasZBL()
+		&& mtpr.CutOff() + 1.0e-12 >= mtpr.ZBL().MaxOuterCutoff();
+	const auto* zbl_training_neighborhoods = zbl_cache_covers_pairs
+		? linear_training_neighborhoods_ptr : nullptr;
 	if (maxits > 0 && mtpr.HasZBL() && mtpr.ZBLEvaluationEnabled()) {
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] Precomputing training-set ZBL residuals"
-			          << " mode=" << (linear_training_neighborhoods_ptr == nullptr ? "zbl-neighborhoods" : "cached-main-neighborhoods")
+			          << " mode=" << (zbl_training_neighborhoods == nullptr ? "zbl-neighborhoods" : "cached-main-neighborhoods")
 			          << std::endl;
 		ApplyZBLResidualToDataset(training_set, mtpr.ZBL(), true,
-		                          linear_training_neighborhoods_ptr);
+		                          zbl_training_neighborhoods);
 		mtpr.SetZBLEvaluationEnabled(false);
 		zbl_training_residualized = true;
 		if (prank == 0)
@@ -3325,7 +3331,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		ApplyZBLResidualToGuardSamples(
 			guard_compression.samples,
 			mtpr.ZBL(),
-			guard_compression.neighborhoods.empty()
+			!zbl_cache_covers_pairs || guard_compression.neighborhoods.empty()
 				? nullptr
 				: &guard_compression.neighborhoods);
 	}
@@ -3898,7 +3904,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			std::cout << "[" << CurrentTimestamp() << "] Restoring training-set ZBL references"
 			          << std::endl;
 		ApplyZBLResidualToDataset(training_set, mtpr.ZBL(), false,
-		                          linear_training_neighborhoods_ptr);
+		                          zbl_training_neighborhoods);
 		mtpr.SetZBLEvaluationEnabled(true);
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] Training references restored; "

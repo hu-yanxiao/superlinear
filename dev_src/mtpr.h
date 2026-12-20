@@ -882,6 +882,7 @@ public:
 		const Configuration& cfg,
 		const Neighborhoods& neighborhoods,
 		std::vector<double>& out);
+		void CalcE(Configuration& cfg) override;
 		void CalcEFS(Configuration& cfg) override;
 		void CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods) override;
 		void CalcEnergyAndSiteEnergies(Configuration& cfg) override;

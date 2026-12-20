@@ -1,6 +1,7 @@
 """Check fresh, saved and legacy ZBL behavior with the native trainer on a CPU node."""
 from pathlib import Path
 import math
+import os
 import re
 import subprocess
 import sys
@@ -8,9 +9,12 @@ from tempfile import TemporaryDirectory
 
 
 def check(binary, work):
-    def command(*args, fail=False):
+    def command(*args, fail=False, cache=None):
+        env = os.environ.copy()
+        if cache is not None:
+            env['MLIP_CACHE_NEIGHBORHOODS'] = str(cache)
         result = subprocess.run([binary, *args], cwd=work, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=180)
+                                stderr=subprocess.STDOUT, timeout=180, env=env)
         if fail:
             assert result.returncode != 0 and 'zbl' in result.stdout.lower(), (args, result.stdout[-800:])
         else:
@@ -66,6 +70,16 @@ def check(binary, work):
         command('train', trained, 't.cfg', '--init-params=same', '--max-iter=0',
                 mapping, '--trained-pot-name=restated.sus2')
         validate(work / 'restated.sus2', kind, factor)
+
+    # A 4.4 A model cache cannot cover a fixed 5 A ZBL interaction.
+    command('init-sh', 'wide.sus2', *shapes, mapping, '--zbl-inner=0.7', '--zbl-outer=5')
+    for cache in (0, 1):
+        log = command('train', 'wide.sus2', *train,
+                      '--trained-pot-name=wide.trained.sus2', cache=cache)
+        assert 'mode=zbl-neighborhoods' in log and 'Training references restored' in log
+        command('calc-efs', 'wide.trained.sus2', 't.cfg', f'wide-{cache}.cfg', '--no-loss')
+    assert (work / 'wide-0.cfg').read_text() == (work / 'wide-1.cfg').read_text()
+
     command('train', 'legacy.trained.sus2', 't.cfg', '--init-params=same', '--max-iter=0',
             mapping, '--zbl-radius-table=sl-zbl-radii-v1', fail=True)
     command('init-sh', 'bad.sus2', *shapes, mapping, '--zbl-radius-table=unknown', fail=True)

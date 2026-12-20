@@ -37,6 +37,7 @@ link_probe "$candidate" "$new_obj" two_cutoff_seed_model "$scratch/seed"
 link_probe "$candidate" "$new_obj" directional_pair_training "$scratch/pairs"
 link_probe "$candidate" "$new_obj" directional_regularized_fit "$scratch/reg"
 link_probe "$candidate" "$new_obj" directional_linear_components "$scratch/linear"
+link_probe "$candidate" "$new_obj" zbl_evaluation_check "$scratch/zbl-eval"
 link_probe "$candidate" "$new_obj" two_cutoff_predict "$scratch/predict"
 cli="$candidate/bin/mlp-sus2"
 ```
@@ -45,6 +46,10 @@ cli="$candidate/bin/mlp-sus2"
 
 ```bash
 python native_tests/superlinear_layout_cases.py "$cli" "$scratch/seed" "$scratch/models"
+python native_tests/zbl_radius_table.py "$cli"
+"$scratch/zbl-eval" native_tests/pure_w_regularization.cfg \
+  "$scratch/models/ad-full.sus2" "$scratch/models/ad-shared.sus2" \
+  "$scratch/models/asym-mix-zbl.sus2"
 cfg="$scratch/models/layout.cfg"
 args=()
 for f in "$scratch"/models/*.sus2

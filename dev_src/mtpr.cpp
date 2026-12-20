@@ -9373,6 +9373,20 @@ void MLMTPR::AccumulateSecondLayerGateForceChain(
 	}
 }
 
+void MLMTPR::CalcE(Configuration& cfg)
+{
+	if (!TwoLayerGateEnabled() && !OuterUsesAdaptiveRadialCoefficients()) {
+		AnyLocalMLIP::CalcE(cfg);
+		return;
+	}
+	// Gated site energies require the other centers' environments. Preserve
+	// any force, stress and site labels on the caller's configuration.
+	Configuration prediction(cfg);
+	CalcEnergyAndSiteEnergies(prediction);
+	cfg.energy = prediction.energy;
+	cfg.has_energy(true);
+}
+
 void MLMTPR::CalcEFS(Configuration& cfg)
 {
 	Neighborhoods neighborhoods(cfg, CutOff());
@@ -9390,12 +9404,6 @@ void MLMTPR::CalcEFS(Configuration& cfg, const Neighborhoods& neighborhoods)
 	}
 	if (OuterUsesAdaptiveRadialCoefficients()) {
 		CalcAdaptiveRadialEFS(cfg, neighborhoods, true);
-		if (HasZBL() && ZBLEvaluationEnabled()) {
-			if (neighborhoods.cutoff + 1.0e-12 >= ZBL().MaxOuterCutoff())
-				ZBL().AddTo(cfg, neighborhoods);
-			else
-				ZBL().AddTo(cfg);
-		}
 		return;
 	}
 			if (!RequiresTwoLayerGateEvaluation()) {
@@ -9719,12 +9727,6 @@ void MLMTPR::CalcEnergyAndSiteEnergiesImpl(
 		if (out_energy_by_body_order != nullptr)
 			ERROR("SUS2-SH adaptive radial coefficients do not yet support body-order energy decomposition");
 		CalcAdaptiveRadialEFS(cfg, neighborhoods, false);
-		if (HasZBL() && ZBLEvaluationEnabled()) {
-			if (neighborhoods.cutoff + 1.0e-12 >= ZBL().MaxOuterCutoff())
-				cfg.energy += ZBL().ComputeEnergy(cfg, neighborhoods);
-			else
-				cfg.energy += ZBL().ComputeEnergy(cfg);
-		}
 		return;
 	}
 	cfg.energy = 0.0;
