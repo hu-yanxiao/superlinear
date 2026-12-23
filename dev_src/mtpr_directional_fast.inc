@@ -8,6 +8,7 @@ namespace directional_gate {
 // shared pair of scaling coefficients.
 struct RadialMap {
     bool active=false;
+    bool batched_asym=false;
     std::vector<double> argument,eta;
     std::vector<sus2_sl_warp::Warp> values;
     RadialMap(AnyRadialBasis* rb,const std::vector<int>& channels) {
@@ -22,6 +23,10 @@ struct RadialMap {
                 if(k<0 || k>=basis->ChannelCount())return;
                 eta.push_back(sus2_sl_warp::channel_eta(k,basis->ChannelCount()));
             }
+#if defined(__INTEL_COMPILER) && defined(__AVX2__)
+            const char* flag_v=std::getenv("SUS2_SL_SO2_WARP4");
+            batched_asym=(!flag_v || std::strcmp(flag_v,"0")) && eta.size()>=4;
+#endif
         } else if(name!="RBChebyshev_sss")return;
         active=true;
         argument.resize(channels.size());
@@ -35,7 +40,36 @@ struct RadialMap {
             argument[t]=.5*pair[s]*(r-pair[s+span]);
         }
         if(!eta.empty()) {
-            for(int t=0;t<rows;++t)
+            int t=0;
+#if defined(__INTEL_COMPILER) && defined(__AVX2__)
+            if(batched_asym) for(;t+4<=rows;t+=4) {
+                // One independent coordinate per lane. With a=|z| and b=1-exp(-2a),
+                // log(cosh z) = a + log1p(-b/2), tanh(z) = sign(z)*b/(2-b).
+                // expm1 keeps the second expression accurate close to the origin.
+                const __m256d z=_mm256_loadu_pd(argument.data()+t);
+                const __m256d eta4=_mm256_loadu_pd(eta.data()+t);
+                const __m256d sign=_mm256_set1_pd(-0.);
+                const __m256d a=_mm256_andnot_pd(sign,z);
+                const __m256d one=_mm256_set1_pd(1.);
+                const __m256d em=_mm256_expm1_pd(_mm256_mul_pd(_mm256_set1_pd(-2.),a));
+                const __m256d lc=_mm256_add_pd(a,_mm256_log1p_pd(_mm256_mul_pd(_mm256_set1_pd(.5),em)));
+                const __m256d tv=_mm256_div_pd(_mm256_or_pd(_mm256_and_pd(sign,z),_mm256_andnot_pd(sign,em)),
+                                                _mm256_add_pd(_mm256_set1_pd(2.),em));
+                const __m256d x=_mm256_tanh_pd(_mm256_add_pd(z,_mm256_mul_pd(eta4,lc)));
+                const __m256d du=_mm256_add_pd(one,_mm256_mul_pd(eta4,tv));
+                const __m256d g=_mm256_sub_pd(one,_mm256_mul_pd(x,x));
+                const __m256d dx=_mm256_mul_pd(g,du);
+                __m256d dd=_mm256_setzero_pd();
+                if(Order==2) {
+                    const __m256d ddu=_mm256_mul_pd(eta4,_mm256_sub_pd(one,_mm256_mul_pd(tv,tv)));
+                    dd=_mm256_mul_pd(g,_mm256_sub_pd(ddu,_mm256_mul_pd(_mm256_add_pd(x,x),_mm256_mul_pd(du,du))));
+                }
+                double a0[4],a1[4],a2[4];
+                _mm256_storeu_pd(a0,x);_mm256_storeu_pd(a1,dx);_mm256_storeu_pd(a2,dd);
+                for(int p=0;p<4;++p)values[t+p]={a0[p],a1[p],a2[p]};
+            }
+#endif
+            for(;t<rows;++t)
                 values[t]=sus2_sl_warp::evaluate<Order>(argument[t],eta[t]);
         } else {
             for(int t=0;t<rows;++t)argument[t]=std::tanh(argument[t]);
