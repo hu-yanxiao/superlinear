@@ -826,6 +826,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             att.reverse(i,nb,nullptr);
             for(int e=0;e<nb.count;++e) {
                 std::array<double,3> zero={};
+                if (att.angular) zero=att.axis.angle_grad[e];
                 scatter(i,nb,e,att.dr[e],zero);
             }
         }

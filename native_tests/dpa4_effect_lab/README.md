@@ -73,3 +73,30 @@ the main translation unit. Run on a nonzero model and `check.cfg`. It
 compares all parameter derivatives and E/F/W to the separate scalar tape,
 checks rotation and reflection, stresses, force balance, file round-trip
 and fourth-order numerical derivatives including the force loss.
+
+## Angular logits
+
+For a score conditioned on the direction of the bond, use the zero-frequency
+projection in the frame of that bond. For directed edge \(e\) from a center
+to one neighbor, let \(x_e=r_e/R\) and \(f_e=(1-2.25 x_e^2)_+^3\). Append
+the following rotational scalars to the input of the logit
+
+\[
+ 2f_e\sum_{t\ne e} f_t T_q(\tanh[5(x_t-1/3)])
+                         P_J(\hat n_e\cdot\hat n_t)
+\]
+
+for \(q=0,1,2\). Only the auxiliary score has a shorter range. The
+addition theorem permits one sum of harmonics per center, followed by
+per-edge dot products and subtraction of the edge itself. A separate
+pairwise implementation in the scalar tape computes the Legendre
+polynomials directly, without this factorization.
+
+* `axis` uses only these inputs up to the existing angular order.
+* `lift` uses the same inputs up to twice that order, capped at 6.
+* `axisfull` and `joint` combine the respective variants with `full`.
+* `liftwide` combines `lift` with `wide`.
+
+The higher auxiliary orders in the last three lifted modes must be
+reported when comparing cost or angular capacity. They do not change
+the order of the main outer tensor or the original product graph.

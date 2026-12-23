@@ -671,6 +671,14 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 Dual* row=edge.data()+stride*e;
                 att.radius[e]=row[0]=geometry(i,nb,e,row+1,false);
             }
+            if (att.angular) {
+                att.axis.tangent.resize(nb.count);
+                for(int e=0;e<nb.count;++e) for(int a=0;a<3;++a) {
+                    double v=(fw && !fw->empty()) ? (*fw)[i][a]-(*fw)[nb.inds[e]][a] : 0.;
+                    if(sw) for(int b=0;b<3;++b) v+=(*sw)[a][b]*nb.vecs[e][b];
+                    att.axis.tangent[e][a]=v;
+                }
+            }
             att.compute(i,nb);
         }
         const bool batched=panel.start(nb.count,O,base[i+1]-base[i]==size_t(nb.count));

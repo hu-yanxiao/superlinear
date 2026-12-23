@@ -13,12 +13,14 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
-    d=0 if mode=='rb' else (l*g if mode=='power' else g)
-    h=o*l if mode=='wide' else o
-    radial=0 if mode in ('qk','out') else 6
+    d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
+    h=o*l if mode in ('wide','liftwide') else o
+    radial=0 if mode in ('qk','out','axis','lift') else 6
+    if mode in ('axis','axisfull'):radial+=3*(l-1)
+    if mode in ('lift','joint','liftwide'):radial+=3*min(6,2*(l-1))
     q=0 if mode=='out' else d
     receiver=0 if mode=='qk' else d
     n=h*(radial+q*(q+1)+receiver)

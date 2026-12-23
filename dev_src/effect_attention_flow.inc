@@ -27,6 +27,8 @@ inline Dual positive(Dual x) { const double y=std::exp(x.value);return {y,y*x.do
 inline double parameter(double x) {return x;}
 inline double parameter(Dual x) {return x.dot;}
 
+#include "effect_attention_axis.inc"
+
 // The same analytic Jacobian runs on real scalars for E/F/W and on
 // (value, directional derivative) pairs for joint E/F/W parameter fitting.
 template<class T> class Flow : public Layout {
@@ -60,11 +62,12 @@ template<class T> class Flow : public Layout {
         for(int u=0;u<features;++u) v[u]=s*v[u];
     }
 public:
+    Axis<T> axis;
     std::vector<T> radius,scale,dscale,dr;
     Flow(Layout layout,int atoms,int g,double cutoff,const double* weights,
          const std::vector<T>& state,size_t stride,const std::vector<int>& indices)
         :Layout(layout),G(g),invR(1./cutoff),invD(features ? 1./std::sqrt(double(features)) : 0.),
-         theta(weights),z(state.data()),width(stride),map(indices.data()) {
+         theta(weights),z(state.data()),width(stride),map(indices.data()),axis(angular) {
         if (!heads) return;
         if(features) {
             node.resize(size_t(atoms)*features); dnode.resize(node.size());
@@ -89,16 +92,17 @@ public:
         for (size_t e=0;e<n;++e) {
             const T x=invR*radius[e],t=primal(x)<1. ? T(1.)-x : T(0.);
             f[e]=t*t; df[e]=(-2.*invR)*t; norm+=f[e];
-            if (radial) {
+            if (bias) {
                 const T a=squash(4.*(x-T(.36))), da=(4.*invR)*(T(1.)-a*a);
                 T y=1.,dy=0.,b=a,db=da;
-                for(int j=0;j<radial;++j) {
+                for(int j=0;j<bias;++j) {
                     basis[e*radial+j]=b;dbasis[e*radial+j]=db;
                     const T next=2.*a*b-y,dnext=2.*(da*b+a*db)-dy;
                     y=b;b=next;dy=db;db=dnext;
                 }
             }
         }
+        if (angular) axis.forward(nb,invR,radius,basis,dbasis,radial,bias);
         for(int h=0;h<heads;++h) {
             const double* p=theta+h*head_size;
             T v=0.;
@@ -151,7 +155,10 @@ public:
                 const double* p=theta+h*head_size;
                 for(int j=0;j<radial;++j) {
                     if (grad) grad[h*head_size+j]+=parameter(a*basis[e*radial+j]);
-                    grad_r+=p[j]*a*dbasis[e*radial+j];
+                    if (!grad) {
+                        grad_r+=p[j]*a*dbasis[e*radial+j];
+                        if(j>=bias) axis.dscore[e*(3*angular)+j-bias]+=p[j]*a;
+                    }
                 }
                 for(int j=0;j<query;++j) {
                     dq[h*query+j]+=a*src[j];
@@ -160,6 +167,7 @@ public:
             }
             dr[e]=grad_r+grad_f*df[e];
         }
+        if (angular && !grad) axis.reverse(dr);
         for(int h=0;h<heads;++h) {
             const int k=h*head_size;
             const double* p=theta+k;

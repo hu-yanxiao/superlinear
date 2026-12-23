@@ -55,10 +55,37 @@
             int f=p.nodes[x].x.value<1. ? p.add(one,p.scale(x,-1.)) : 0;
             f=p.product(f,f);
             norm=p.add(norm,f);
-            if(layout.radial) {
+            if(layout.bias) {
                 b[0]=p.activate(p.add(p.scale(x,4.),p.leaf(-1.44)));
-                for(int n=1;n<layout.radial;++n)
+                for(int n=1;n<layout.bias;++n)
                     b[n]=p.add(p.product(b[0],b[n-1],2.),p.scale(n==1 ? one : b[n-2],-1.));
+            }
+            if (layout.angular) {
+                // Slow independent oracle. The fast path never constructs triplets.
+                const int J=layout.angular;
+                std::fill(b.begin()+layout.bias,b.end(),0);
+                auto env=[&](int id) {
+                    const int t=p.add(one,p.product(id,id,-2.25));
+                    return p.product(t,p.product(t,t));
+                };
+                if (p.nodes[x].x.value<2./3.) for(int t=0;t<nb.count;++t) {
+                    if (t==e || nb.dists[t]>=2.*CutOff()/3.) continue;
+                    const int y=p.scale(ar[t],1./CutOff());
+                    int cs=0;
+                    for(int a=0;a<3;++a) accumulate(cs,coords[e][a],coords[t][a],1.);
+                    cs=p.product(cs,power(p.product(ar[t],ar[e]),-1.));
+                    const int u=p.activate(p.scale(p.add(y,p.leaf(-1./3.)),5.));
+                    const int f[3]={one,u,p.add(p.product(u,u,2.),p.leaf(-1.))};
+                    const int w=p.product(env(x),env(y),2.);
+                    int prev=one,cur=cs;
+                    for(int l=1;l<=J;++l) {
+                        const int prod=p.product(w,cur);
+                        for(int q=0;q<3;++q)
+                            accumulate(b[layout.bias+q*J+l-1],f[q],prod,1.);
+                        const int next=p.add(p.product(cs,cur,(2.*l+1)/(l+1)),p.scale(prev,-double(l)/(l+1)));
+                        prev=cur;cur=next;
+                    }
+                }
             }
             for(int h=0;h<heads;++h) {
                 const int start=h*layout.head_size;
