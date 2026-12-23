@@ -593,6 +593,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         const double* local=state.data()+size_t(i)*width;
         double* local_adj=derive ? adj.data()+size_t(i)*width : nullptr;
         scratch.resize(stride*(derive ? nb.count : 1));
+        if(lab.min_frequency)transverse.begin(derive ? nb.count : 0);
         if (attention) {
             att.begin(nb.count);
             for(int e=0;e<nb.count;++e) att.radius[e]=nb.dists[e];
@@ -717,7 +718,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 value[u]=total;
                 if (derive) dvalue[u]=dr;
             }
-            if(lab.sides)transverse.edge<false>(i,nb.inds[e],edge,value,x.data(),nullptr,nullptr,nullptr);
+            if(lab.sides)transverse.edge<false>(i,nb.inds[e],edge,value,x.data(),nullptr,nullptr,nullptr,e);
             if (lab.focus) focus.forward(value);
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
@@ -816,7 +817,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             double dr=0;
             std::fill(seed.begin(),seed.end(),0.);
             if(lab.sides) {
-                transverse.edge<true>(i,nb.inds[e],edge,value,nullptr,dx.data(),td.data(),nullptr);
+                transverse.edge<true>(i,nb.inds[e],edge,value,nullptr,dx.data(),td.data(),nullptr,e);
                 for(int h=1;h<H;++h) for(int a=0;a<3;++a)grad[a]+=td[h]*angular[3*h+a];
             }
             if(lab.focus) focus.forward(value);

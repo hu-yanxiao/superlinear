@@ -677,6 +677,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         Dual* d=adj.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),Dual{});
         edge.resize(stride*nb.count);
+        if(lab.min_frequency)transverse.begin(nb.count);
         if (attention) {
             att.begin(nb.count);
             for (int e=0;e<nb.count;++e) {
@@ -760,7 +761,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 const double* src=panel.output(l,e);
                 for(int o=0;o<O;++o)raw[l*O+o]=Dual(src[o],src[O+o]);
             }
-            transverse.edge<false>(i,nb.inds[e],yy,raw,x.data(),nullptr,nullptr,nullptr);
+            transverse.edge<false>(i,nb.inds[e],yy,raw,x.data(),nullptr,nullptr,nullptr,e);
         }
         if (lab.coupling) cg.forward(local,x.data());
         if (lab.wbn) bilinear.forward(x.data());
@@ -774,7 +775,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         if(lab.sides)for(int e=0;e<nb.count;++e) {
             Dual* yy=edge.data()+stride*e+1;
             Dual* raw=yy+H+P;
-            transverse.edge<true>(i,nb.inds[e],yy,raw,nullptr,dx.data(),nullptr,grad+AttentionWeightOffset());
+            transverse.edge<true>(i,nb.inds[e],yy,raw,nullptr,dx.data(),nullptr,grad+AttentionWeightOffset(),e);
             // Raw edge is dead after this point. Retain its adjoint in place.
             std::copy_n(transverse.dv.data(),L*O,raw);
         }

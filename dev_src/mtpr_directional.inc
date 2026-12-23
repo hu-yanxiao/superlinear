@@ -6,6 +6,7 @@
 
 
 namespace directional_gate {
+inline size_t cache_bytes(const char* name,size_t mb);
 struct Dual {
     double value, dot;
     Dual(double v=0, double t=0): value(v), dot(t) {}

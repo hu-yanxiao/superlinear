@@ -30,6 +30,7 @@ template<class T> class Transport {
     const bool source;
     const Transverse* basis;
     std::unique_ptr<SpectralTransport<T>> spectral;
+    std::unique_ptr<LocalSpectralTransport<T>> local;
     const int *in,*out;
     const double *theta;
     const double scale;
@@ -52,8 +53,16 @@ public:
         source(cfg.source),basis(B ? Transverse::get(L) : nullptr),
         in(inner.data()),out(outer.data()),theta(weights),scale(R ? .5/std::sqrt(double(R)) : 0.) {
         if(!B) return;
-        if(cfg.min_frequency)
-            spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
+        if(cfg.min_frequency) {
+            const char* flag=std::getenv("SUS2_SL_SO2");
+            const std::string path=flag && *flag ? flag : "frame";
+            if(path=="reference")spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
+            else if(path=="cache" || path=="stream" || path=="frame") {
+                const size_t bytes=path=="stream" ? 0 :
+                    directional_gate::cache_bytes("SUS2_SL_SO2_MB",2);
+                local.reset(new LocalSpectralTransport<T>(cfg,L,G,out,theta,bytes,path=="frame"));
+            } else throw std::invalid_argument("SUS2_SL_SO2 must be frame, cache, stream or reference");
+        }
         z.resize(size_t(atoms)*F*G); dz.resize(z.size()); rms.resize(size_t(atoms)*L);
         phase.resize(B*L);
         for(int side=0;side<B;++side)for(int h=1;h<L;++h)
@@ -76,10 +85,13 @@ public:
         rot.resize(F);drot.resize(F);p.resize(R);dp.resize(R);
         dv.resize(L*O);
     }
-    // No stored neighbor-pair tensors. Workspace grows with atoms plus
-    // one edge and is shared by the two orientations of the same update.
+    void begin(int count) { if(local)local->begin(count); }
     template<bool back> void edge(int i,int j,const T* y,const T* amp,T* x,
-                                  const T* dx,T* dy,double* grad) {
+                                  const T* dx,T* dy,double* grad,int slot) {
+        if(local) {
+            local->template edge<back>(i,j,slot,y,amp,x,dx,dy,grad,z.data(),dz.data(),dv.data());
+            return;
+        }
         if(spectral) {
             spectral->template edge<back>(i,j,y,amp,x,dx,dy,grad,z.data(),dz.data(),dv.data());
             return;
