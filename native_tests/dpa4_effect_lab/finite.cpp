@@ -62,6 +62,28 @@ int main(int argc,char**argv) {
     MLMTPR copy(std::string(argv[1])+".saved.sus2");
     if(copy.CoeffCount()!=m.CoeffCount()) return 24;
     auto cloned=c; copy.CalcEFS(cloned);match(cloned);
+    const auto layout=copy.AttentionLayout();
+    if(layout.hidden) {
+        const int regular=copy.DirectionalGateWeightOffset();
+        const int extras=copy.AttentionWeightOffset();
+        const int maps=extras+layout.node_offset();
+        const int span=layout.wbn_size/3;
+        std::fill(copy.Coeff()+regular,copy.Coeff()+maps,0.);
+        std::fill(copy.Coeff()+maps+2*span,copy.Coeff()+maps+3*span,0.);
+        if(copy.NeedsDirectionalLinearComponents())return 51;
+        Configuration b=c;copy.CalcEFS(b);
+        for(int k:{regular,extras,maps+2*span,maps+3*span-1}) {
+            if(k>=maps && k<maps+2*span)continue;
+            copy.Coeff()[k]=1.e-60;
+            if(!copy.NeedsDirectionalLinearComponents())return 52;
+            copy.Coeff()[k]=0.;
+        }
+        std::fill(copy.Coeff()+maps,copy.Coeff()+maps+2*span,0.);
+        Configuration d=c;copy.CalcEFS(d);
+        oracle.add(b.energy,d.energy);
+        for(int i=0;i<c.size();++i)for(int j=0;j<3;++j)oracle.add(b.force(i,j),d.force(i,j));
+        for(int a=0;a<3;++a)for(int k=0;k<3;++k)oracle.add(b.stresses[a][k],d.stresses[a][k]);
+    }
     const double eps=2.e-5;
     auto fd=[&](const std::function<double(double)>& fn) {
         return (8.*(fn(eps)-fn(-eps))-(fn(2*eps)-fn(-2*eps)))/(12*eps);

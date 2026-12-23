@@ -377,7 +377,15 @@ bool MLMTPR::NeedsDirectionalLinearComponents() const
     const int offset = DirectionalGateWeightOffset(), count = DirectionalStorageCount();
     if (offset < 0 || count <= 0 || size_t(offset) + size_t(count) > regression_coeffs.size())
         ERROR("Invalid directional gate parameter layout for linear components");
+    // In a Wigner product the hidden maps can be nonzero at initialization.
+    // Its contribution and coordinate derivatives vanish identically if C is
+    // exactly zero. A and B never feed any other branch. This shortcut only
+    // applies to the fixed readout solve, never to nonlinear gradients.
+    const auto lab=AttentionLayout();
+    const int skip=lab.hidden ? 2*(lab.wbn_size/3) : 0;
+    const int start=lab.hidden ? count-lab.wbn_size : count;
     for (int i = 0; i < count; ++i) {
+        if (i>=start && i<start+skip)continue;
         // Ignore only the sign bit of IEEE zero, even with denormals-are-zero.
         std::uint64_t bits;
         static_assert(sizeof(bits) == sizeof(double), "Expected binary64 coefficients");
