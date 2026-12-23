@@ -216,3 +216,46 @@
             }
         }
     };
+
+    auto transport_center = [&](int i,int e,const Neighborhood& nb,const int* y) {
+        // Direct products in the independent scalar tape. Order values as
+        // [endpoint, J, g, lane] and contract with a new CG column for output.
+        const auto* table=effect_attention::Transverse::get(L);
+        const int n=(L-1)*G*layout.sides;
+        std::vector<int> d(3*H),q(3*n),result(O*H);
+        for(const auto& a:table->map)
+            d[a.h*3+a.lane]=p.add(d[a.h*3+a.lane],p.scale(y[a.k],a.c));
+        for(int side=0;side<layout.sides;++side) {
+            const bool source=layout.source && side==0;
+            auto* row=state.data()+size_t(source ? nb.inds[e] : i)*width;
+            for(int h=1;h<L;++h) {
+                int mag=p.leaf(.1);
+                std::vector<int> t((2*h+1)*G);
+                for(int g=0;g<G;++g)for(int m=0;m<=2*h;++m) {
+                    const int s=p.bind(row[g*H+h*h+m]);
+                    t[g*(2*h+1)+m]=s;
+                    accumulate(mag,s,s,1./(G*(2*h+1)));
+                }
+                const Dual x=p.nodes[mag].x;
+                const double val=(source && h%2 ? -1. : 1.)/(std::sqrt(x.value)*RDM0Angular::PoleValue(h));
+                const double a=-.5*val/x.value;
+                const int f=p.leaf({val,a*x.dot});
+                p.link(f,mag,a,-1.5*a*x.dot/x.value);
+                for(int g=0;g<G;++g)for(int m=0;m<=2*h;++m) {
+                    const int normalized=p.product(t[g*(2*h+1)+m],f);
+                    const int k=(side*(L-1)+h-1)*G+g;
+                    for(int c=0;c<3;++c)accumulate(q[k*3+c],d[(h*h+m)*3+c],normalized,1.);
+                }
+            }
+        }
+        const double scale=.5/std::sqrt(double(n));
+        for(int l=1;l<L;++l)for(int o=0;o<O;++o) {
+            const int start=AttentionWeightOffset()+((l-1)*O+o)*n;
+            for(int c=0;c<3;++c) {
+                int t=0;
+                for(int k=0;k<n;++k)accumulate(t,q[k*3+c],param(start+k),scale);
+                for(int m=0;m<=2*l;++m)accumulate(result[o*H+l*l+m],t,d[(l*l+m)*3+c],1.);
+            }
+        }
+        return result;
+    };

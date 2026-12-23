@@ -12,6 +12,8 @@ struct Layout {
     int heads=0, channels=0, features=0, radial=0, receiver=0, query=0, head_size=0;
     int angular=0,bias=0;
     double envelope=0.;
+    int sides=0,turn_size=0;
+    bool source=false;
     bool resolved=false, powers=false, coupling=false, self=false;
     int degree_count=0, rank=0, paths=0;
     bool focus=false,stack=false;
@@ -27,7 +29,8 @@ struct Layout {
                s=="axis" || s=="lift" || s=="joint" || s=="axisfull" || s=="liftwide" ||
                s=="cg" || s=="cgself" || s=="cgq" || s=="cgatt" ||
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
-               s=="s5" || s=="near" || s=="s5q" || s=="nearq";
+               s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
+               s=="turn" || s=="tilt" || s=="twoway";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -35,6 +38,15 @@ struct Layout {
             throw std::invalid_argument("Unsupported experimental Effect attention layout");
         resolved=name=="wide" || name=="liftwide";
         powers=name=="power";
+        if (name=="turn" || name=="tilt" || name=="twoway") {
+            if (L<2 || L>7) throw std::invalid_argument("Transverse requires degree 1 to 6");
+            source=name!="tilt";
+            sides=name=="twoway" ? 2 : 1;
+            const long long n=1LL*O*(L-1)*(L-1)*sides;
+            if(n>std::numeric_limits<int>::max()/G)
+                throw std::overflow_error("Transverse block size overflow");
+            turn_size=int(n*G);return;
+        }
         stack=name=="stack" || name=="route";
         focus=stack || name=="focus" || name=="allfocus";
         if (focus) {
@@ -77,7 +89,7 @@ struct Layout {
         head_size=int(stride);
     }
     int node_offset() const {return heads*head_size;}
-    int count() const { return node_offset()+rank*paths*channels+focus_size; }
+    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }

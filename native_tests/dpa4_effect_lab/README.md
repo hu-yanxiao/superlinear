@@ -163,3 +163,36 @@ neighbors still contribute at the model's original cutoff. The cutoff
 in v and the relative normalization are unchanged. The new weight is
 last in each head. The variants `s5q` and `nearq` include the source
 and receiver-source terms from `qk`.
+
+## Transverse transport
+
+[DPA-4, Eq. (15)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
+mixes degrees in each common bond-frame frequency. The baseline
+amplitude times the zonal harmonic has only m=0 along a single
+bond. Here we add |m|=1 without constructing or differentiating
+a local frame. In the real degree-one basis define
+
+\[
+ (D_l)_{ma}(n) = \sqrt{2}\sum_k C^{lm}_{lk,1a}Y_{lk}(n),\quad
+ D_l^TD_l=Y_{l0}(\hat z)^2(I-nn^T),\qquad D_l^T Y_l=0.
+\]
+
+The antisymmetric generators are proportional to the infinitesimal
+rotations of the harmonics. For l>0 the angular factor of an edge
+from neighbor j to center i, with n pointing from i to j, becomes
+
+\[
+ Y_l(n)+\frac{D_l(n)}{2\sqrt{R}}\sum_{s,J>0,g}
+ W_{lo sJg}\,\frac{\sigma_s^J}{Y_{J0}(\hat z)}\,
+ D_J(n)^T u_{s,gJ}.
+\]
+
+Use the same normalized inner tensor u as for node coupling.
+Index s denotes the source (sign −1, `turn`), receiving atom
+(sign +1, `tilt`), or both in that order (`twoway`). R counts
+all (s,J,g) combinations. Serialized weight order is l,o,s,J,g.
+No scalar gate or bond is removed. The extra branch is perpendicular
+to the original single-edge harmonic. This enlarges the edge map
+without proving a universal accuracy advantage for total energies.
+A direct Cartesian derivative check in `transport_math.py` verifies
+the generator map, orthogonality and projected metric up to degree 6.

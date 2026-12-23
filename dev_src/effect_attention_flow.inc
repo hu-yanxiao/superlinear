@@ -30,6 +30,7 @@ inline double parameter(double x) {return x;}
 inline double parameter(Dual x) {return x.dot;}
 
 #include "effect_attention_axis.inc"
+#include "effect_attention_turn.inc"
 #include "effect_attention_focus.inc"
 #include "effect_attention_cg.inc"
 

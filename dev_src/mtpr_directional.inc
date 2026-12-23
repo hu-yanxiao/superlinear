@@ -828,6 +828,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             ar[e]=radius;
             std::copy_n(y.data(),H,angles_saved.data()+size_t(e)*H);
         }
+        const auto turn=layout.sides && !request.penalty ? transport_center(i,e,nb,y.data()) : std::vector<int>();
         basis(first,second,false,r,radius);
         for (int l=0;l<L;++l) {
             const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset());
@@ -853,7 +854,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                 if (attend || layout.focus) { values[(e*L+l)*O+o]=total;continue; }
                 for (int m=-l;m<=l;++m) {
                     const int h=l*l+l+m;
-                    int angular=y[h];
+                    int angular=turn.empty() ? y[h] : p.add(y[h],turn[o*H+h]);
                     if (l>0 && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
                         accumulate(angular,param(TensorMessageCoeffIndex(l,o,g)),p.bind(source[g*H+h]),1);
                     accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],total,angular,1);

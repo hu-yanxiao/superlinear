@@ -656,6 +656,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const size_t stride=1+H+P+L*O+2*A;
     const auto lab=AttentionLayout();
     const bool attention=lab.heads!=0;
+    effect_attention::Transport<Dual> transverse(lab,atoms,L,G,inner,outer,state.data(),width,
+        lab.sides ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Focus<Dual> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Coupling<Dual> cg(lab,inner,outer,
         lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
@@ -745,9 +747,25 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 }
             }
         }
+        if(lab.sides) for(int e=0;e<nb.count;++e) {
+            Dual* yy=edge.data()+stride*e+1;
+            Dual* raw=yy+H+P;
+            if(batched)for(int l=0;l<L;++l) {
+                const double* src=panel.output(l,e);
+                for(int o=0;o<O;++o)raw[l*O+o]=Dual(src[o],src[O+o]);
+            }
+            transverse.edge<false>(i,nb.inds[e],yy,raw,x.data(),nullptr,nullptr,nullptr);
+        }
         if (lab.coupling) cg.forward(local,x.data());
         readout(i,a);
         if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
+        if(lab.sides)for(int e=0;e<nb.count;++e) {
+            Dual* yy=edge.data()+stride*e+1;
+            Dual* raw=yy+H+P;
+            transverse.edge<true>(i,nb.inds[e],yy,raw,nullptr,dx.data(),nullptr,grad+AttentionWeightOffset());
+            // Raw edge is dead after this point. Retain its adjoint in place.
+            std::copy_n(transverse.dv.data(),L*O,raw);
+        }
         if (batched) {
             if (lab.focus) for (int e=0;e<nb.count;++e) {
                 const Dual* angle=edge.data()+stride*e+1;
@@ -778,6 +796,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                         att.dscale[h]+=sum*Dual(v[o],v[O+o]);
                         sum=sum*att.scale[h];
                     }
+                    if(lab.sides)sum+=edge[stride*e+1+H+P+l*O+o];
                     v[o]=sum.dot;
                     v[O+o]=sum.value;
                 }
@@ -803,7 +822,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                     att.dscale[h]+=sum*val[u];
                     sum=sum*att.scale[h];
                 }
-                douter[u]=sum;
+                douter[u]=lab.sides ? sum+val[u] : sum;
             }
             if(!batched && lab.focus) {
                 focus.forward(val);
@@ -839,6 +858,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         if (attention) att.reverse(i,nb,grad+AttentionWeightOffset());
     }
     if (attention) att.finish(adj);
+    if (lab.sides) transverse.finish(atoms,adj.data(),width);
     if (bilateral.count) {
         for (int k=0;k<bonds.count;++k) {
             const Dual* p=pair_data(k+1);
