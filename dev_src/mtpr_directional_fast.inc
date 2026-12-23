@@ -241,8 +241,10 @@ struct PackedEffect {
 
 } // namespace directional_gate
 
+template<bool Component>
 void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
-                                   bool forces,bool stress,DirectionalGateX* gate_x)
+                                   bool forces,bool stress,DirectionalGateX* gate_x,
+                                   int column,bool fixed_center)
 {
     using namespace directional_gate;
     const bool derive=forces || stress;
@@ -734,7 +736,17 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         if (derive) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
         double head=0;
-        for (int q=0;q<alpha_scalar_moments;++q) {
+        if (Component) {
+            // The linear solve works on unscaled features. Its fixed-center
+            // option includes the center factor only for the shared readout.
+            const int q=column-species_count-(species ? a*alpha_scalar_moments : 0);
+            if (q>=0 && q<alpha_scalar_moments) {
+                const int id=alpha_moment_mapping[q];
+                const double scale=fixed_center ? factor : 1.;
+                head=scale*x[id];
+                if (derive) dx[id]=scale;
+            }
+        } else for (int q=0;q<alpha_scalar_moments;++q) {
             const int id=alpha_moment_mapping[q];
             const double w=coeff[linear+species_count+(species ? a*alpha_scalar_moments : 0)+q];
             max_linear[q]=std::max(max_linear[q],std::abs(w*x[id]));
@@ -779,7 +791,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
         }
         cfg.cal_se0[i]=head;
-        cfg.cal_se[i]=center+coeff[a]+head;
+        cfg.cal_se[i]=Component ? head : center+coeff[a]+head;
         cfg.energy+=cfg.cal_se[i];
         if (!derive) continue;
 

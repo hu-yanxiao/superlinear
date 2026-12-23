@@ -440,6 +440,36 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         std::fill(energy_cmpnts,energy_cmpnts+cols,0.0);
         if (forces) { forces_cmpnts.resize(atoms,cols,3); forces_cmpnts.set(0); }
         if (stress) std::memset(stress_cmpnts,0,cols*sizeof(stress_cmpnts[0]));
+        // A checkpoint with nonzero directions also needs the readout metric
+        // when resuming with efs-head. Use the same analytic coordinate
+        // adjoints as prediction. Retain the separate scalar-tape oracle.
+        // Energy-only construction already visits all columns together.
+        const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
+        if (atoms>0 && derive && AttentionLayout().count()>0 && J>0
+            && DirectionalChannelsCross() && !adaptive && !tensor_message_lmax_
+            && !TwoLayerGateReadoutEnabled() && !JointReadoutEnabled()
+            && !request.penalty && !site_features && !descriptors
+            && cols==species_count+(species ? species_count : 1)*alpha_scalar_moments
+            && (!reference || std::strcmp(reference,"1"))) {
+            for (int i=0;i<atoms;++i) {
+                const int t=neighborhoods[i].my_type;
+                if (t<0 || t>=species_count) ERROR("Invalid readout atom type");
+                energy_cmpnts[t]+=1.;
+            }
+            Configuration out=cfg;
+            out.cal_se.resize(atoms);
+            out.cal_se0.resize(atoms);
+            for (int col=species_count;col<cols;++col) {
+                ResetEFS(out);
+                PredictDirectionalGate<true>(out,neighborhoods,forces,stress,nullptr,col,fixed_center);
+                energy_cmpnts[col]=out.energy;
+                if (forces) for (int i=0;i<atoms;++i) for (int a=0;a<3;++a)
+                    forces_cmpnts(i,col,a)=out.force(i,a);
+                if (stress) for (int a=0;a<3;++a) for(int b=0;b<3;++b)
+                    stress_cmpnts[col][a][b]=out.stresses[a][b];
+            }
+            return;
+        }
     } else if (!site_features && !descriptors && !request.penalty) {
         ResetEFS(cfg);
         cfg.has_energy(true); cfg.has_forces(forces); cfg.has_stresses(stress);

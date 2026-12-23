@@ -96,8 +96,10 @@ protected:
 	                                    int rank = 0, int ranks = 1);
 	void AccumulateDirectionalCrossGrad(const Neighborhoods& neighbors,
 	                                    const DirectionalRequest& request);
+	template<bool Component = false>
 	void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
-	                            bool forces, bool stress, DirectionalGateX* gate_x);
+	                            bool forces, bool stress, DirectionalGateX* gate_x,
+	                            int column = -1, bool fixed_center = false);
 	void EvaluateDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
 	                             const DirectionalRequest& request);
 	void MemAlloc();
