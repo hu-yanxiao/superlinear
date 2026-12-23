@@ -327,6 +327,42 @@
         }
         for(int j=0;j<L;++j)for(int h=0;h<=j;++h)for(int d=j-h;d<=j+h&&d<L;d+=2)
             npaths[d]+=layout.diagonal ? O : h==j ? O*(O+1)/2 : O*O;
+        if(layout.hidden) {
+            // Independent oracle. Explicitly build left and right Wigner
+            // coefficients. Ordered channel sums, no folded weight table.
+            const int chi=layout.hidden, span=H*chi*O;
+            for(int c=0;c<chi;++c) {
+                std::vector<int> left(H*H),right(H*H),z(H*H);
+                for(int j=0;j<L;++j)for(int m=0;m<=2*j;++m)for(int k=0;k<=2*j;++k) {
+                    const int i=(j*j+m)*H+j*j+k;
+                    for(int a=0;a<O;++a) {
+                        const int q=base+((j*j+k)*chi+c)*O+a;
+                        accumulate(left[i],param(q),u[a*H+j*j+m],1.);
+                        accumulate(right[i],param(q+span),u[a*H+j*j+m],1.);
+                    }
+                }
+                auto couple=[&](const effect_attention::NodeCG::Block& row) {
+                    const int j=row.J,h=row.H,d=row.D;
+                    for(const auto& t:row.terms)for(const auto& e:row.terms) {
+                        const int a=(j*j+t.j)*H+j*j+e.j;
+                        const int b=(h*h+t.h)*H+h*h+e.h;
+                        int& dst=z[(d*d+t.d)*H+d*d+e.d];
+                        accumulate(dst,left[a],right[b],t.c*e.c);
+                        if(j!=h)accumulate(dst,left[b],right[a],t.c*e.c);
+                    }
+                };
+                couple({0,0,0,{{0,0,0,1.}}});
+                for(const auto& row:effect_attention::NodeCG::get(L)->blocks)
+                    if(row.J>=row.H)couple(row);
+                for(int d=0;d<L;++d)for(int m=0;m<=2*d;++m)for(int k=0;k<=2*d;++k)
+                    for(int o=0;o<O;++o) {
+                        const int q=base+2*span+((d*d+k)*chi+c)*O+o;
+                        accumulate(moment[OuterKRank1OuterBasicIndex(o,d,m-d)],
+                            z[(d*d+m)*H+d*d+k],param(q),O/std::sqrt(2.*chi*(2*d+1)*npaths[d]));
+                    }
+            }
+            return;
+        }
         auto append_product=[&](int a,int b,int j,int h,int d,const std::vector<effect_attention::NodeCG::Term>& terms) {
             std::vector<int> z(2*d+1);
             for(const auto& t:terms)

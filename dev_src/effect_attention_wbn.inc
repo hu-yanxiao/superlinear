@@ -34,14 +34,57 @@ template<class T> class Bilinear {
     const int* output;
     const double* w;
     PairCG plan;
+    // SO(3) multiplication has one CG contraction on the spatial
+    // indices and another on the frame indices. Fold the latter into
+    // the channel coefficients, independent of position and atom.
+    const int chi,span;
+    const double* raw;
+    std::vector<double> effective,deffective;
+    template<bool backward> void fold(double* grad) {
+        for(const auto& p:plan.indices) {
+            const auto& row=plan.rows[p.row];
+            const int j=row.J,h=row.H,d=row.D;
+            const int a=(p.start1-j*j*O)/(2*j+1), b=(p.start2-h*h*O)/(2*h+1);
+            const bool both=j!=h || a!=b;
+            const double scale=O/std::sqrt(2.*chi*(2*d+1));
+            for(const auto& t:row.terms)for(int c=0;c<chi;++c) {
+                const int x=((j*j+t.j)*chi+c)*O+a;
+                const int y=((h*h+t.h)*chi+c)*O+b;
+                const int z=2*span+((d*d+t.d)*chi+c)*O;
+                const double weight=scale*t.c;
+                const double v=(raw[x]*raw[span+y]+(both?raw[y]*raw[span+x]:0.))*weight;
+                if(backward) {
+                    double dv=0.;
+                    for(int o=0;o<O;++o) {
+                        grad[z+o]+=v*deffective[p.offset+o];
+                        dv+=deffective[p.offset+o]*raw[z+o];
+                    }
+                    dv*=weight;
+                    grad[x]+=dv*raw[span+y];
+                    grad[span+y]+=dv*raw[x];
+                    if(both) {
+                        grad[y]+=dv*raw[span+x];
+                        grad[span+x]+=dv*raw[y];
+                    }
+                } else {
+                    for(int o=0;o<O;++o)effective[p.offset+o]+=v*raw[z+o];
+                }
+            }
+        }
+    }
     std::vector<T> u,du,inv,g,dg,inc,dinc;
     double invO;
     static int id(int d,int o,int O){return d*d*O+(2*d+1)*o;}
 public:
     Bilinear(const Layout& cfg,int degrees,const std::vector<int>& out,const double* weights):
         L(degrees),O(cfg.channels),gate(cfg.safety),output(out.data()),w(weights),
-        plan(cfg,L,O),invO(O?1./std::sqrt(double(O)):0.) {
+        plan(cfg,L,O),chi(cfg.hidden),span(chi?cfg.wbn_size/3:0),raw(weights),invO(O?1./std::sqrt(double(O)):0.) {
         if(!cfg.wbn)return;
+        if(chi) {
+            effective.resize(plan.block);
+            fold<false>(nullptr);
+            w=effective.data();
+        }
         u.resize(size_t(L)*L*O);du.resize(u.size());inv.resize(L);
         g.resize(O,T(1.));dg.resize(O);
         inc.resize(u.size());dinc.resize(u.size());
@@ -78,7 +121,14 @@ public:
         for(int d=0;d<L;++d)for(int o=0;o<O;++o)for(int m=0;m<=2*d;++m)
             x[output[d*O+o]+m]+=g[o]*inc[id(d,o,O)+m];
     }
+    void finish(double* grad) {
+        if(chi && !deffective.empty())fold<true>(grad);
+    }
     void reverse(T* dx,double* grad) {
+        if(chi && grad) {
+            if(deffective.empty())deffective.resize(plan.block);
+            grad=deffective.data();
+        }
         std::fill(du.begin(),du.end(),T(0.));
         std::fill(dg.begin(),dg.end(),T(0.));
         for(int d=0;d<L;++d)for(int o=0;o<O;++o)for(int m=0;m<=2*d;++m) {

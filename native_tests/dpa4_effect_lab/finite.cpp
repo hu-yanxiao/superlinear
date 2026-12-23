@@ -38,6 +38,18 @@ int main(int argc,char**argv) {
     auto efs=[&](Configuration p) { Neighborhoods nb(p,m.CutOff()); m.CalcEFS(p,nb); return p; };
     auto p=efs(c);
     Check force,stress,cov,params,oracle;
+    auto ec=c;
+    m.CalcE(ec);
+    oracle.add(ec.energy,p.energy);
+    auto es=c;
+    m.CalcEnergyAndSiteEnergies(es);
+    oracle.add(es.energy,p.energy);
+    double local_sum=0.;
+    for(int i=0;i<c.size();++i) {
+        local_sum+=es.cal_se[i];
+        oracle.add(es.cal_se[i],p.cal_se[i]);
+    }
+    oracle.add(local_sum,p.energy);
     auto match=[&](const Configuration& b){
         oracle.add(b.energy,p.energy);
         for(int i=0;i<c.size();++i)for(int j=0;j<3;++j)oracle.add(p.force(i,j),b.force(i,j));

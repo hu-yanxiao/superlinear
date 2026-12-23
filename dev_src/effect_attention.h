@@ -17,7 +17,7 @@ struct Layout {
     int sides=0,turn_size=0,min_frequency=0;
     bool source=false;
     bool wbn=false, diagonal=false, safety=false;
-    int pair_size=0,wbn_size=0;
+    int pair_size=0,wbn_size=0,hidden=0;
     int gram_width=0,gram_heads=0;
     bool gram_diag=false,gram_shared=false,gram_local=false;
     bool resolved=false, powers=false, coupling=false, self=false;
@@ -37,6 +37,7 @@ struct Layout {
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
                s=="turn" || s=="tilt" || s=="twoway" ||
+               s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
                s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
                s=="soi" || s=="soj" || s=="sopair" || s=="m2i";
@@ -59,7 +60,9 @@ struct Layout {
             gram_width=int(width);
             if(name!="gramfull")return;
         }
-        wbn=name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        if(name=="wm1" || name=="wm1full")hidden=1;
+        if(name=="wm4" || name=="wm4full")hidden=4;
+        wbn=hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
             diagonal=name=="wbns";
@@ -72,7 +75,12 @@ struct Layout {
                 throw std::overflow_error("Local pair weights too large");
             pair_size=int(n*O);
             wbn_size=pair_size+(safety?O*O:0);
-            if(name!="wbnfull")return;
+            if(hidden) {
+                if(3LL*L*L*O*hidden>std::numeric_limits<int>::max())
+                    throw std::overflow_error("Wigner channel count overflow");
+                wbn_size=3*L*L*O*hidden;
+            }
+            if(name!="wbnfull" && name!="wm1full" && name!="wm4full")return;
         }
         if(name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
             min_frequency=name=="m2i"?2:1;

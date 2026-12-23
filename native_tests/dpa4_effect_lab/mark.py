@@ -13,7 +13,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbng','wbns','wbnfull','diag','norm','gram','gramo','gramfull','soi','soj','sopair','m2i'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbng','wbns','wbnfull','diag','norm','gram','gramo','gramfull','wm1','wm4','wm1full','wm4full','soi','soj','sopair','m2i'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
     d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
@@ -51,9 +51,21 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         first=2 if mode=='m2i' else 1
         if not first<l<=5:raise ValueError("Bond SO(2) requires appropriate degree up to 4")
         n=o*g*(1+(mode=='sopair'))*sum((l-m)**2 for m in range(first,l))
+    span=0
+    if mode.startswith('wm'):
+        if not 2<=l<=7:raise ValueError("Wigner block requires degree 1 to 6")
+        span=l*l*o*int(mode[2])
+        n=(n if mode.endswith('full') else 0)+3*span
     where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
     rng=random.Random(seed)
     w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))
+    if span:
+        # Initialize both hidden maps while keeping a zero output branch.
+        init=random.Random(seed+17)
+        weights=[0.0]*n
+        for k in range(n-3*span,n-span):weights[k]=init.gauss(0,o**-.5)
+        rng=random.Random(seed)
+        w=', '.join(format(v+(rng.gauss(0,sigma) if sigma else 0.),'.17g') for v in weights)
     lines.insert(where+1,'sl_attention_weights = {'+w+'}')
     lines[1]='version = D4A1.'+mode
     return '\n'.join(lines)+'\n'

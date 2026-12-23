@@ -1,8 +1,9 @@
-# Effect scalar attention experiment
+# Effect experiments with local equivariant products and attention
 
 This isolated C++ branch tests the destination-normalized attention of
 [DPA4, Eqs. (20)–(24)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
-in an existing Effect mix-basis potential. Only the weights of messages change.
+in an existing Effect mix-basis potential. For the first family only the weights of messages change.
+Subsequent families test angular transport and site-local tensor products.
 The radial basis and warp, two layers, directional coupling, outer spherical
 harmonics, scalar contraction graph and loss definitions are preserved. This
 is an adaptation. DPA4's full stack and pretrained weights are not used.
@@ -61,7 +62,7 @@ new model with a production program.
 Per head the coefficient order is radial, source, query-key with source
 index fastest, output gate. Absent terms consume no coefficients. Train
 and evaluate with the normal native commands in this branch, with the
-same cutoffs and trainable shifts as the comparator. `--sigma` is only
+same cutoffs and radial shift settings as the comparator. `--sigma` is only
 for testing a nonzero block. The scanner `measure.cpp` uses unrounded
 native outputs. `score.py` reports energy in meV/atom, force in meV/Å
 and stress in GPa. Atom counts weight per-atom energy errors, every
@@ -279,3 +280,53 @@ independent reference differentiates the choice of tangent frame and
 the ladder recursion. The first sector alone agrees with the Cartesian
 generator construction. E/F/W support uses the same analytic energy.
 No higher-order force constants are implemented by this experiment.
+
+### Wigner product with a hidden frame axis
+
+These modes test [DPA-4, Eqs. (28)–(30)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
+with the same on-site normalization, residual and output bounds as the other
+bilinear modes. They retain the natural-parity part, preserving reflections.
+The model uses its original invariant readout following the residual.
+
+Use one hidden channel in wm1 or four in wm4. Appending full applies full
+attention before the Wigner update. For hidden width \(\chi\), form
+
+\[
+ F^{A}_{c}(g)=\sum_{j,m,k,a} A_{jkca}U_{ajm}D^j_{mk}(g)
+\]
+
+and similarly for \(B\). Each frame index \(k\) runs from \(-j\) to \(j\).
+With normalized Haar measure and the corresponding even-parity restriction,
+
+\[
+ Z'_{odm}=Z_{odm}+
+ \frac{O}{\sqrt{2\chi(2d+1)N_d}}\sum_{p,c} C_{dpco}(2d+1)
+ \int D^d_{mp}(g)\,F^A_c(g) F^B_c(g)\,dg .
+\]
+
+Only products with j+h+d even contribute. This differs from an unrestricted
+weight for each channel triple. Both Wigner axes pass through the same real
+CG table. The fast path contracts the frame CG with the three weight maps
+once per configuration. It adds the exchanged term once for distinct
+(degree,channel) inputs, then uses the normal unordered bilinear kernel.
+The gradient is accumulated on that shared table and mapped back to A, B,
+C once. An independent scalar tape explicitly builds all ordered frame
+coefficients and products. Neither path evaluates a rotational grid.
+
+The extra array contains optional full-attention weights, then A, B, C,
+each with (lmax+1)^2 × chi × O entries ordered by degree, frame index,
+hidden index, and channel. A and B use fixed Gaussian initialization with
+variance 1/O when converting with mark.py. C starts at zero, as do all
+attention weights. Initial predictions match the parent and the new output
+weights can learn on the first step.
+
+The standalone wigner_check.py takes the checkout root as its argument.
+It tests the native coefficient convention against direct quadrature in
+Euler angles, including all parity-allowed degree blocks up to six. For
+physics.cpp supply a model and a periodic CFG of at least 164 frames. This
+probe uses three fixed configurations to check atom reordering with types,
+translation and lattice images, rotation and reflection, cell repetition,
+net force and numerical derivatives. pair_probe.cpp accepts a dataset, frame
+count, repeat count and one or more models of equal cutoff. With zero
+repeats it prints all energy, force and virial values. Otherwise it reports
+timings for cached neighbor lists, after warmup and with cyclic order.

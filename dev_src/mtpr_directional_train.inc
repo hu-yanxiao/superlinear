@@ -865,6 +865,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         }
         if (attention) att.reverse(i,nb,grad+AttentionWeightOffset());
     }
+    if (lab.hidden) bilinear.finish(grad+AttentionWeightOffset()+lab.node_offset());
     if (attention) att.finish(adj);
     if (lab.sides) transverse.finish(atoms,adj.data(),width);
     if (bilateral.count) {
