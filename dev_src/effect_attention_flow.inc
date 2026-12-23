@@ -28,6 +28,7 @@ inline double parameter(double x) {return x;}
 inline double parameter(Dual x) {return x.dot;}
 
 #include "effect_attention_axis.inc"
+#include "effect_attention_focus.inc"
 #include "effect_attention_cg.inc"
 
 // The same analytic Jacobian runs on real scalars for E/F/W and on

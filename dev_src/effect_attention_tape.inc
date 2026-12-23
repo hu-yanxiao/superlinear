@@ -148,3 +148,50 @@
                 accumulate(moment[OuterKRank1OuterBasicIndex(o,block.D,m)],sums[m+block.D],w,.5/std::sqrt(double(r)));
         }
     };
+    auto focus_center = [&](const Neighborhood& nb) {
+        const int D=layout.competition,begin=AttentionWeightOffset();
+        std::vector<int> feat(L*O),mult(O),score(O);
+        const int one=p.leaf(1.);
+        for(int e=0;e<nb.count;++e) {
+            auto inv_pow=[&](int t,double a) {
+                const Dual x=p.nodes[t].x;
+                const double r=std::pow(x.value,a),d=a*r/x.value;
+                const int f=p.leaf({r,d*x.dot});
+                p.link(f,t,d,(a-1.)*d*x.dot/x.value);
+                return f;
+            };
+            const int* raw=values.data()+size_t(e)*L*O;
+            for(int l=0;l<L;++l) {
+                int rms=p.leaf(.01);
+                for(int o=0;o<O;++o) accumulate(rms,raw[l*O+o],raw[l*O+o],1./O);
+                const int f=inv_pow(rms,-.5);
+                for(int o=0;o<O;++o)feat[l*O+o]=p.product(raw[l*O+o],f);
+            }
+            if(D) {
+                int sum=0;
+                for(int o=0;o<O;++o) {
+                    int s=0;
+                    for(int k=0;k<D;++k)accumulate(s,feat[k],param(begin+o*D+k),.25/std::sqrt(double(D)));
+                    const int a=p.scale(p.activate(s),4.);
+                    const Dual v=p.nodes[a].x;
+                    const double y=std::exp(v.value);
+                    score[o]=p.leaf({y,y*v.dot});
+                    p.link(score[o],a,y,y*v.dot);
+                    sum=p.add(sum,score[o]);
+                }
+                const int inv=inv_pow(sum,-1.);
+                for(int o=0;o<O;++o)mult[o]=p.add(p.leaf(.05),p.product(inv,score[o],.95*O));
+            }
+            for(int l=0;l<L;++l) for(int o=0;o<O;++o) {
+                const int k=l*O+o;
+                int v=D ? p.product(raw[k],mult[o]) : raw[k];
+                if(layout.stack) {
+                    int s=0;
+                    for(int q=0;q<L;++q)accumulate(s,feat[q*O+o],param(begin+O*D+k*L+q),1./std::sqrt(double(L)));
+                    v=p.product(v,p.add(one,p.activate(s)));
+                }
+                for(int m=-l;m<=l;++m)
+                    accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],v,angles_saved[e*H+l*l+l+m],1.);
+            }
+        }
+    };

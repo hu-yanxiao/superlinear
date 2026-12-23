@@ -570,6 +570,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     }
     const auto lab=AttentionLayout();
     const bool attention=lab.heads!=0;
+    effect_attention::Focus<double> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Coupling<double> cg(lab,inner,outer,
         lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Flow<double> att(lab,atoms,G,CutOff(),
@@ -705,9 +706,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 value[u]=total;
                 if (derive) dvalue[u]=dr;
             }
+            if (lab.focus) focus.forward(value);
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
-                const double total=attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
+                const double total=lab.focus ? focus.v[u] : attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
                 for (int m=0;m<=2*l;++m) {
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
@@ -785,12 +787,13 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             std::array<double,3> grad={};
             double dr=0;
             std::fill(seed.begin(),seed.end(),0.);
+            if(lab.focus) focus.forward(value);
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 double weight=0;
                 const double factor=attention ? att.scale[att.index(e,l,o)] : 1.;
                 for (int m=0;m<=2*l;++m) {
-                    const double d=dx[outer[u]+m], angle_adj=d*value[u]*factor;
+                    const double d=dx[outer[u]+m], angle_adj=d*(lab.focus ? focus.v[u] : value[u]*factor);
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g) {
                         const int id=inner[l*G+g]+m;
@@ -804,8 +807,16 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                     att.dscale[att.index(e,l,o)]+=weight*value[u];
                     weight*=factor;
                 }
+                if(lab.focus) {focus.dv[u]=weight;continue;}
                 dr+=weight*dvalue[u];
                 for (int c=0;c<C;++c) seed[first[u]+c]+=weight*jac[u*C+c];
+            }
+            if(lab.focus) {
+                focus.reverse(value,nullptr);
+                for(int u=0;u<L*O;++u) {
+                    dr+=focus.dv[u]*dvalue[u];
+                    for(int c=0;c<C;++c) seed[first[u]+c]+=focus.dv[u]*jac[u*C+c];
+                }
             }
             for (int row=0;row<P;++row) src_adj[signal_begin+slot[row]]+=seed[row];
             if (cross_channels) {

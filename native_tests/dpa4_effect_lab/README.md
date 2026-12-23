@@ -125,3 +125,27 @@ follow the attention block in J,H,D,o,g order. All added coefficients
 start at zero. This is a single on-site bilinear contraction with
 no new edge pass. The reverse pass includes the response of the RMS
 denominator, both tensor operands and the original identity derivative.
+
+## Edge competition
+
+Here the focus axis of [DPA-4, Eqs. (17)–(18)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
+is represented by the outer channel. For one directed edge define
+\(u_{\ell o}=v_{\ell o}/\sqrt{0.01+\sum_b v_{\ell b}^2/O}\).
+These are the invariant radial amplitudes before multiplying by a
+spherical harmonic. Let \(D=O\) use the scalar degree, or
+\(D=(L+1)O\) use every degree in degree-major order.
+The output is
+
+\[
+ b_o=4\tanh\left(W_o u_{[:D]}/(4\sqrt D)\right),\qquad
+ a_o=0.05+0.95O\,\mathrm{softmax}_o(b),
+\quad
+ v'_{\ell o}=a_o v_{\ell o}\left[1+\tanh\left(
+ \sum_{q=0}^L B_{\ell o q}u_{qo}/\sqrt{L+1}\right)\right].
+\]
+
+`focus` and `allfocus` use the two choices of D and no B.
+`stack` uses B alone (all a are one). `route` uses all degrees and
+both matrices. Each matrix is stored in row-major order, W followed
+by B if both exist. The channel shares its weight across all m. All
+gains are bounded. Zero parameters produce the original amplitude.

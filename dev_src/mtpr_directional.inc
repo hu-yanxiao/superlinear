@@ -824,7 +824,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             }
             return;
         }
-        if (attend) {
+        if (attend || layout.focus) {
             ar[e]=radius;
             std::copy_n(y.data(),H,angles_saved.data()+size_t(e)*H);
         }
@@ -850,7 +850,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                         accumulate(neighbor,param(TwoLayerGateAdditiveCoeffIndex(second,mu)),signal[l*K+k],1);
                     accumulate(total,row,p.product(param(OuterTypeCoeffIndex(first,mu)),neighbor),1);
                 }
-                if (attend) { values[(e*L+l)*O+o]=total;continue; }
+                if (attend || layout.focus) { values[(e*L+l)*O+o]=total;continue; }
                 for (int m=-l;m<=l;++m) {
                     const int h=l*l+l+m;
                     int angular=y[h];
@@ -948,12 +948,13 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             const auto& nb=neighborhoods[i];
             coords.resize(nb.count);
             std::fill(moment.begin(),moment.end(),0);
-            if (attend) {
+            if (attend || layout.focus) {
                 ar.resize(nb.count); values.resize(size_t(nb.count)*L*O);
                 angles_saved.resize(size_t(nb.count)*H);
             }
             for (int e=0;e<nb.count;++e) outer_edge(i,nb,e);
             if (attend) attend_center(i,nb);
+            if (layout.focus && !request.penalty) focus_center(nb);
             if (layout.coupling && !request.penalty) couple_center(i);
             if (!request.penalty) {
                 products(sh_products_,OuterKRank1ProductStart(),int(sh_products_.size()));

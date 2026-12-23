@@ -656,6 +656,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const size_t stride=1+H+P+L*O+2*A;
     const auto lab=AttentionLayout();
     const bool attention=lab.heads!=0;
+    effect_attention::Focus<Dual> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Coupling<Dual> cg(lab,inner,outer,
         lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Flow<Dual> att(lab,atoms,G,CutOff(),
@@ -713,15 +714,27 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             panel_edge=e;
             radial(a,b,false,0,L,radius,signal,nullptr,val,nullptr,bank_for(i,e));
             if (batched) continue;
+            if(lab.focus) focus.forward(val);
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
-                const Dual total=attention ? val[u]*att.scale[att.index(e,l,o)] : val[u];
+                const Dual total=lab.focus ? focus.v[u] : attention ? val[u]*att.scale[att.index(e,l,o)] : val[u];
                 for (int m=0;m<=2*l;++m) x[outer[u]+m]+=total*angle[l*l+m];
             }
         }
         if (batched) {
             panel.forward(coeff+out_mix);
-            for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
+            if (lab.focus) for (int e=0;e<nb.count;++e) {
+                Dual* angle=edge.data()+stride*e+1;
+                Dual* val=angle+H+P;
+                for(int l=0;l<L;++l) {
+                    const double* src=panel.output(l,e);
+                    for(int o=0;o<O;++o) val[l*O+o]=Dual(src[o],src[O+o]);
+                }
+                focus.forward(val);
+                for(int l=0;l<L;++l) for(int o=0;o<O;++o)
+                    for(int m=0;m<=2*l;++m)
+                        x[outer[l*O+o]+m]+=focus.v[l*O+o]*angle[l*l+m];
+            } else for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
                 const Dual* angle=edge.data()+stride*e+1+l*l;
                 const double* v=panel.output(l,e);
                 for (int o=0;o<O;++o) {
@@ -736,7 +749,24 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         readout(i,a);
         if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if (batched) {
-            for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
+            if (lab.focus) for (int e=0;e<nb.count;++e) {
+                const Dual* angle=edge.data()+stride*e+1;
+                const Dual* val=angle+H+P;
+                focus.forward(val);
+                for(int l=0;l<L;++l) for(int o=0;o<O;++o) {
+                    Dual sum;
+                    for(int m=0;m<=2*l;++m)sum+=dx[outer[l*O+o]+m]*angle[l*l+m];
+                    focus.dv[l*O+o]=sum;
+                }
+                focus.reverse(val,grad+AttentionWeightOffset());
+                for(int l=0;l<L;++l) {
+                    double* v=panel.output(l,e);
+                    for(int o=0;o<O;++o) {
+                        const Dual d=focus.dv[l*O+o];
+                        v[o]=d.dot;v[O+o]=d.value;
+                    }
+                }
+            } else for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
                 const Dual* angle=edge.data()+stride*e+1+l*l;
                 double* v=panel.output(l,e);
                 for (int o=0;o<O;++o) {
@@ -774,6 +804,12 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                     sum=sum*att.scale[h];
                 }
                 douter[u]=sum;
+            }
+            if(!batched && lab.focus) {
+                focus.forward(val);
+                std::copy_n(douter.data(),L*O,focus.dv.data());
+                focus.reverse(val,grad+AttentionWeightOffset());
+                std::copy_n(focus.dv.data(),L*O,douter.data());
             }
             radial(a,b,false,0,L,row[0],signal,seed.data(),nullptr,douter.data(),bank_for(i,e));
             // Gate-X regularizes the primal x=a*s only. The reverse is

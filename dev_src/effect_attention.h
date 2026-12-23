@@ -13,6 +13,8 @@ struct Layout {
     int angular=0,bias=0;
     bool resolved=false, powers=false, coupling=false, self=false;
     int degree_count=0, rank=0, paths=0;
+    bool focus=false,stack=false;
+    int competition=0,focus_size=0;
     static int path_count(int L) {
         int n=0;
         for (int j=1;j<L;++j) for(int h=0;h<L;++h)
@@ -22,7 +24,8 @@ struct Layout {
     static bool valid(const std::string& s) {
         return s=="rb" || s=="qk" || s=="full" || s=="wide" || s=="power" || s=="out" ||
                s=="axis" || s=="lift" || s=="joint" || s=="axisfull" || s=="liftwide" ||
-               s=="cg" || s=="cgself" || s=="cgq" || s=="cgatt";
+               s=="cg" || s=="cgself" || s=="cgq" || s=="cgatt" ||
+               s=="focus" || s=="allfocus" || s=="stack" || s=="route";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -30,6 +33,16 @@ struct Layout {
             throw std::invalid_argument("Unsupported experimental Effect attention layout");
         resolved=name=="wide" || name=="liftwide";
         powers=name=="power";
+        stack=name=="stack" || name=="route";
+        focus=stack || name=="focus" || name=="allfocus";
+        if (focus) {
+            if (1LL*O*L>std::numeric_limits<int>::max()) throw std::overflow_error("Focus width overflow");
+            competition=name=="stack" ? 0 : name=="focus" ? O : L*O;
+            if (competition && O<2) throw std::invalid_argument("Competition requires multiple channels");
+            const long long count=1LL*O*competition+(stack ? 1LL*O*L*L : 0);
+            if(count>std::numeric_limits<int>::max()) throw std::overflow_error("Focus weight count overflow");
+            focus_size=int(count);return;
+        }
         coupling=name=="cg" || name=="cgself" || name=="cgq" || name=="cgatt";
         self=name=="cgself";
         if (coupling) {
@@ -60,7 +73,7 @@ struct Layout {
         head_size=int(stride);
     }
     int node_offset() const {return heads*head_size;}
-    int count() const { return node_offset()+rank*paths*channels; }
+    int count() const { return node_offset()+rank*paths*channels+focus_size; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }
