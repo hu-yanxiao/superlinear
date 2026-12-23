@@ -254,7 +254,6 @@ template<class T> class LocalSpectralTransport {
             }
         }
     }
-    #include "effect_attention_frame_fast.inc"
     void frame(const T* y,double* f) {
         double yy[25];
         for(int a=0;a<H;++a)yy[a]=primal(y[a]);
@@ -269,7 +268,10 @@ template<class T> class LocalSpectralTransport {
                 f[7]+=gain*f[d]*rate(y[order[d]]);
             }
         }
-        if(fast_frame) { generate_rows(yy,r,f); return; }
+        if(fast_frame) {
+            for(int j=first;j<L;++j)r.packed_degree(j,yy,1./RDM0Angular::PoleValue(j),f+base[j]);
+            return;
+        }
         for(int j=first;j<L;++j) {
             r.degree(j,yy,1./RDM0Angular::PoleValue(j));
             const int n=2*j+1;

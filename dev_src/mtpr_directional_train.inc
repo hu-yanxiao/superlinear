@@ -107,7 +107,8 @@ struct TangentResponse : CoupledChannels<Dual> {
             wy+=frame.ex[a]*d;
         }
         for (int l=1;l<=order;++l) {
-            frame.degree(l,y,norm[l]);
+            if(ordered)frame.ordered_degree(l,y,norm[l]);
+            else frame.degree(l,y,norm[l]);
             const int k=l*(l+1);
             for (int g=0;g<G;++g) {
                 const int off=offsets[l*G+g],u=(l-1)*G+g;

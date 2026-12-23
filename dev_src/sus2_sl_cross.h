@@ -135,6 +135,11 @@ inline double project_row(const double* w,const double* x,int count) {
 // and tangent training. Axial and transverse terms use the same block.
 template<class Scalar>
 struct CoupledChannels {
+    static bool ordered_rows() {
+        const char* p=std::getenv("SUS2_SL_BOND_ROWS");
+        return !p || *p!='0';
+    }
+    const bool ordered=ordered_rows();
     CrossPlan plan;
     using Row=std::array<Scalar,25>;
     std::vector<Row> i,j,di,dj;
@@ -205,7 +210,10 @@ struct ChannelResponse : CoupledChannels<double> {
         double* send=polar;
         double* recv=polar+N;
         sus2_azimuth::BondFrame frame(y);
-        for (int l=1;l<=s;++l) frame.degree(l,y,view.factor(l));
+        for (int l=1;l<=s;++l) {
+            if(ordered)frame.ordered_degree(l,y,view.factor(l));
+            else frame.degree(l,y,view.factor(l));
+        }
         for (int g=0;g<G;++g) {
             auto a=i[g].data(), b=j[g].data();
             const int p=view.offset(1,g);

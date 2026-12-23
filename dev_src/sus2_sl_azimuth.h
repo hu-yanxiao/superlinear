@@ -281,6 +281,7 @@ struct BondFrame {
         ey[1]=z*ex[0]-x*ex[2];
         ey[2]=x*ex[1]-b*ex[0];
     }
+    #include "sus2_sl_ordered_rows.inc"
     // Generate cosine and sine columns from the m=0 column using
     // the infinitesimal y rotation in the common frame. The first sine
     // column comes from -Gx. All remaining columns use the two-term
