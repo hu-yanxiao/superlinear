@@ -37,7 +37,7 @@ struct Layout {
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
                s=="turn" || s=="tilt" || s=="twoway" ||
-               s=="twowbn" || s=="twowbng" || s=="sowbng" || s=="wbngfull" ||
+               s=="twowbn" || s=="twowbng" || s=="sowbn" || s=="sowbng" || s=="wbngfull" ||
                s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
                s=="rms" || s=="wbnrms" || s=="wbngrms" || s=="wbnrmsfull" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
@@ -70,7 +70,7 @@ struct Layout {
         }
         if(name=="wm1" || name=="wm1full")hidden=1;
         if(name=="wm4" || name=="wm4full")hidden=4;
-        const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbng";
+        const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbn" || name=="sowbng";
         wbn=rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
@@ -92,12 +92,12 @@ struct Layout {
             if(!bond_local && name!="wbnrmsfull" && name!="wbngfull" && name!="wbnfull" && name!="wm1full" && name!="wm4full")
                 return;
         }
-        if(name=="sowbng" || name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
+        if(name=="sowbn" || name=="sowbng" || name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
             min_frequency=name=="m2i"?2:1;
             if(L<=min_frequency || L>5)
                 throw std::invalid_argument("Requested frequency unavailable in degree 1..4 frame table");
-            source=name=="soj" || name=="sopair" || name=="sowbng";
-            sides=name=="sopair" || name=="sowbng" ? 2 : 1;
+            source=name=="soj" || name=="sopair" || name=="sowbn" || name=="sowbng";
+            sides=name=="sopair" || name=="sowbn" || name=="sowbng" ? 2 : 1;
             long long n=0;
             for(int m=min_frequency;m<L;++m)n+=1LL*O*sides*(L-m)*(L-m);
             if(n>(std::numeric_limits<int>::max()-wbn_size)/G)
