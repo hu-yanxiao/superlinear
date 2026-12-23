@@ -29,6 +29,7 @@ template<class T> class Transport {
     const int L,F,G,O,B,R;
     const bool source;
     const Transverse* basis;
+    std::unique_ptr<SpectralTransport<T>> spectral;
     const int *in,*out;
     const double *theta;
     const double scale;
@@ -51,6 +52,8 @@ public:
         source(cfg.source),basis(B ? Transverse::get(L) : nullptr),
         in(inner.data()),out(outer.data()),theta(weights),scale(R ? .5/std::sqrt(double(R)) : 0.) {
         if(!B) return;
+        if(cfg.min_frequency)
+            spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
         z.resize(size_t(atoms)*F*G); dz.resize(z.size()); rms.resize(size_t(atoms)*L);
         phase.resize(B*L);
         for(int side=0;side<B;++side)for(int h=1;h<L;++h)
@@ -77,6 +80,10 @@ public:
     // one edge and is shared by the two orientations of the same update.
     template<bool back> void edge(int i,int j,const T* y,const T* amp,T* x,
                                   const T* dx,T* dy,double* grad) {
+        if(spectral) {
+            spectral->template edge<back>(i,j,y,amp,x,dx,dy,grad,z.data(),dz.data(),dv.data());
+            return;
+        }
         std::fill(rot.begin(),rot.end(),zero);
         for(const auto& e:basis->map) rot[e.h][e.lane]+=e.c*y[e.k];
         int k=0;

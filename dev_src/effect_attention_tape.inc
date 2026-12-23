@@ -217,7 +217,9 @@
         }
     };
 
+#include "effect_attention_frame_tape.inc"
     auto transport_center = [&](int i,int e,const Neighborhood& nb,const int* y) {
+        if(layout.min_frequency)return spectral_center(i,e,nb,y);
         // Direct products in the independent scalar tape. Order values as
         // [endpoint, J, g, lane] and contract with a new CG column for output.
         const auto* table=effect_attention::Transverse::get(L);

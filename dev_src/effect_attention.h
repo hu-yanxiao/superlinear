@@ -2,6 +2,8 @@
 #ifndef SUS2_EFFECT_ATTENTION_H
 #define SUS2_EFFECT_ATTENTION_H
 #include <string>
+#include <memory>
+#include <type_traits>
 #include <limits>
 #include <algorithm>
 #include <stdexcept>
@@ -12,7 +14,7 @@ struct Layout {
     int heads=0, channels=0, features=0, radial=0, receiver=0, query=0, head_size=0;
     int angular=0,bias=0;
     double envelope=0.;
-    int sides=0,turn_size=0;
+    int sides=0,turn_size=0,min_frequency=0;
     bool source=false;
     bool wbn=false, diagonal=false, safety=false;
     int pair_size=0,wbn_size=0;
@@ -36,7 +38,8 @@ struct Layout {
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
                s=="turn" || s=="tilt" || s=="twoway" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
-               s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull";
+               s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
+               s=="soi" || s=="soj" || s=="sopair" || s=="m2i";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -70,6 +73,18 @@ struct Layout {
             pair_size=int(n*O);
             wbn_size=pair_size+(safety?O*O:0);
             if(name!="wbnfull")return;
+        }
+        if(name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
+            min_frequency=name=="m2i"?2:1;
+            if(L<=min_frequency || L>5)
+                throw std::invalid_argument("Requested frequency unavailable in degree 1..4 frame table");
+            source=name=="soj" || name=="sopair";
+            sides=name=="sopair"?2:1;
+            long long n=0;
+            for(int m=min_frequency;m<L;++m)n+=1LL*O*sides*(L-m)*(L-m);
+            if(n>std::numeric_limits<int>::max()/G)
+                throw std::overflow_error("Bond transport weight count overflow");
+            turn_size=int(n*G);return;
         }
         if (name=="turn" || name=="tilt" || name=="twoway") {
             if (L<2 || L>7) throw std::invalid_argument("Transverse requires degree 1 to 6");

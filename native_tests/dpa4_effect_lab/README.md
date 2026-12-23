@@ -251,3 +251,31 @@ only the term (l,o,o) to its own head. `diag` uses all a=b.
 `gramfull` prepends the original `full` aggregation to `gramo`.
 The backward pass includes the tanh response, both
 terms of each Gram product and the two normalization derivatives.
+
+### All nonzero bond-frame frequencies
+
+In this one-pass modification of the angular factor, the lower limit M
+is 1 for `soi` (receiver), `soj` (source) and `sopair` (source first,
+receiver second), and 2 for the receiver-only `m2i` ablation. The
+existing 1.24.0 native axis convention is used for degrees 1 through 4.
+M must not exceed the angular cutoff. The unmodified angular factor
+already contains the axial channel. Denote by \(R_{J,m}\) the two
+orthonormal rows for ±m of the common bond rotation. The additional
+angular factor at output (ℓ,o) is
+
+\[
+ {Y_{\ell 0}(\hat z)\over 2}\sum_{m=M}^{\ell}
+ R_{\ell,m}^{T}
+ \frac{\sum_{s,J\ge m,g} W_{m\ell o sJg}
+         \sigma_s^J R_{J,m}\,u_{s,gJ}}
+ {\sqrt{(L_{\max}+1-m)\,G\,N_s}}.
+\]
+
+Use the same normalized u and signs as for `tilt` and `turn`.
+The same coefficient multiplies both real components, with g fastest.
+On the optimized path the two generators perpendicular to the axis
+give the derivative. Common roll cancels within each sector. The
+independent reference differentiates the choice of tangent frame and
+the ladder recursion. The first sector alone agrees with the Cartesian
+generator construction. E/F/W support uses the same analytic energy.
+No higher-order force constants are implemented by this experiment.
