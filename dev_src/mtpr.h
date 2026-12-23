@@ -16,6 +16,7 @@
 #include "pure_w_execution.h"
 #include "adaptive_radial_execution.h"
 #include "sh_model_init.h"
+#include "effect_attention.h"
 
 struct BasicIndices {
         std::vector<int> comp0, comp1, comp2, comp3;
@@ -54,6 +55,7 @@ class MLMTPR : public AnyLocalMLIP
 {
 protected:
 	int directional_gate_l_max_ = 0;
+	std::string dpa_lab_;
 	std::string directional_gate_limits_; // 1.24 only, canonical J,H,lambda
 	int directional_channel_width_ = 0;
 	bool directional_gate_transverse_ = false;
@@ -1134,6 +1136,17 @@ public:
 	bool DirectionalGateAzimuth() const { return directional_gate_azimuth_; }
 	bool DirectionalGateTransverse() const { return directional_gate_transverse_; }
 	int DirectionalGateWeightCount() const;
+    effect_attention::Layout AttentionLayout() const {
+        return effect_attention::Layout(dpa_lab_,sh_l_max_+1,two_layer_gate_k_rank_,outer_k_rank_);
+    }
+    int AttentionWeightOffset() const { return DirectionalGateWeightOffset()+DirectionalGateWeightCount(); }
+    int DirectionalStorageCount() const {
+        const int n=DirectionalGateWeightCount();
+        if (dpa_lab_.empty()) return n;
+        const int extra=AttentionLayout().count();
+        if (extra>std::numeric_limits<int>::max()-n) throw std::overflow_error("Effect parameter overflow");
+        return n+extra;
+    }
 	bool NeedsDirectionalLinearComponents() const;
 	int DirectionalGateWeightOffset() const {
 		return TwoLayerGateRadialMixingCoeffOffset() + TwoLayerGateRadialMixingCoeffCount();
@@ -1541,7 +1554,7 @@ public:
 							const int new_gate_body_mix_offset = new_gate_offset + gate_weight_count;
 							const int new_gate_edge_l1_offset =
 									new_gate_body_mix_offset + gate_body_mix_weight_count
-									+ gate_radial_mixing_count + DirectionalGateWeightCount();
+									+ gate_radial_mixing_count + DirectionalStorageCount();
 								const int new_second_gate_radial_offset =
 									new_gate_edge_l1_offset + adaptive_radial_row_count
 										+ adaptive_radial_weight_count
@@ -1904,7 +1917,7 @@ public:
 								+ gate_scaling_count + gate_additive_count
 								+ gate_type_count + gate_weight_count
 								+ gate_body_mix_weight_count
-								+ gate_radial_mixing_count + DirectionalGateWeightCount()
+								+ gate_radial_mixing_count + DirectionalStorageCount()
 									+ adaptive_radial_row_count
 									+ adaptive_radial_weight_count
 									+ tensor_message_count
@@ -1964,7 +1977,7 @@ public:
 						}
 					if (DirectionalGateLMax()) {
 						const int first = DirectionalGateWeightOffset();
-						const int count = DirectionalGateWeightCount();
+						const int count = DirectionalStorageCount();
 						if (static_cast<int>(old_coeffs.size()) == expected_new_size)
 							directional_gate_weights_.assign(old_coeffs.begin()+first, old_coeffs.begin()+first+count);
 						if (static_cast<int>(directional_gate_weights_.size()) != count)

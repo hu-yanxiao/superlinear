@@ -1917,7 +1917,7 @@ int MLMTPR::DirectionalGateWeightCount() const
 
 int MLMTPR::TwoLayerGateEdgeL1WeightOffset() const
 {
-	return DirectionalGateWeightOffset() + DirectionalGateWeightCount()
+	return DirectionalGateWeightOffset() + DirectionalStorageCount()
 		+ AdaptiveRadialAmplitudeCount()
 		+ AdaptiveRadialWeightCount()
 		+ TensorMessageCoeffCount();
@@ -2115,7 +2115,7 @@ void MLMTPR::AccumulateTensorMessageIrrepSquares(std::vector<double>& sums) cons
 
 int MLMTPR::AdaptiveRadialAmplitudeOffset() const
 {
-	return DirectionalGateWeightOffset() + DirectionalGateWeightCount();
+	return DirectionalGateWeightOffset() + DirectionalStorageCount();
 }
 
 int MLMTPR::AdaptiveRadialWeightOffset() const
@@ -4158,7 +4158,7 @@ void MLMTPR::BuildActiveCoeffIndices(std::vector<int>& active_coeff_indices,
 				count = AdaptiveRadialAmplitudeCount();
 			} else if (group == "adaptive_weight") {
 				if (DirectionalGateLMax()) selected_ranges.emplace_back(DirectionalGateWeightOffset(),
-				    DirectionalGateWeightOffset()+DirectionalGateWeightCount());
+				    DirectionalGateWeightOffset()+DirectionalStorageCount());
 				begin = AdaptiveRadialWeightOffset();
 				count = AdaptiveRadialWeightCount();
 			} else {
@@ -4828,7 +4828,14 @@ void MLMTPR::Load(const string& filename)
 	}
 	if (((string)tmpline).compare(0, 10, "version = ") != 0)
 		ERROR("MTP file must contain a version header");
-	const std::string model_file_version = ReadAssignmentTail(tmpline);
+	std::string model_file_version = ReadAssignmentTail(tmpline);
+    dpa_lab_.clear();
+    if (model_file_version.compare(0,5,"D4A1.")==0) {
+        dpa_lab_=model_file_version.substr(5);
+        if (!effect_attention::Layout::valid(dpa_lab_)) ERROR("Unknown D4A1 mode");
+        model_file_version="1.24.0";
+    }
+    int attention_seen=0;
 	const bool effect_v111 = model_file_version == "1.11.0";
 	directional_gate_l_max_ = 0;
 	directional_gate_weights_.clear();
@@ -4888,7 +4895,9 @@ void MLMTPR::Load(const string& filename)
 	const int directional_expected = channel_cross ? 4 : 3;
 	int directional_species_fields = 0, directional_moment_fields = 0;
 	while (std::getline(ifs, metadata_line)) {
-		const auto directional_key = metadata_line.find("directional_gate_");
+		if (TrimCopy(metadata_line).find("sl_attention_")==0 &&
+            (dpa_lab_.empty() || ++attention_seen>1)) ERROR("Unexpected Effect attention field");
+        const auto directional_key = metadata_line.find("directional_gate_");
 		if (directional_key != std::string::npos &&
 		    (TrimCopy(metadata_line.substr(0,directional_key)).empty() ||
 		     metadata_line.find('}') < directional_key)) {
@@ -6450,6 +6459,19 @@ void MLMTPR::Load(const string& filename)
 							directional_gate_weights_.push_back(value);
 						}
 						if (stream >> token) ERROR("Trailing data in directional gate weights");
+                        if (!dpa_lab_.empty()) {
+                            const int extra=AttentionLayout().count();
+                            std::istringstream extension(read_line("sl_attention_weights"));
+                            if (!(extension >> token) || token!='{') ERROR("Malformed attention weights");
+                            for (int k=0;k<extra;++k) {
+                                double value;
+                                if (!(extension >> value >> token) || !std::isfinite(value)
+                                    || token!=(k==extra-1 ? '}' : ','))
+                                    ERROR("Wrong count or invalid value in attention weights");
+                                directional_gate_weights_.push_back(value);
+                            }
+                            if (extension >> token) ERROR("Trailing data in attention weights");
+                        }
 					}
 					if (!(ifs >> tmpstr))
 						tmpstr = "";
@@ -7501,8 +7523,9 @@ void MLMTPR::Save(const string& filename)
 		is_sh_potential_
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
-	ofs << "version = "
-	    << (DirectionalChannelsCross() ? "1.24.0" : DirectionalGateJoint() ? (AdaptiveUsesMixBasis() ? "1.23.0" : "1.22.0") :
+	if (!dpa_lab_.empty()) ofs << "version = D4A1." << dpa_lab_ << '\n';
+    else ofs << "version = "
+        << (DirectionalChannelsCross() ? "1.24.0" : DirectionalGateJoint() ? (AdaptiveUsesMixBasis() ? "1.23.0" : "1.22.0") :
 	        DirectionalGateCross() ? (AdaptiveUsesMixBasis() ? "1.21.0" : "1.20.0") :
 	        DirectionalGateAzimuth() ? (AdaptiveUsesMixBasis() ? "1.19.0" : "1.18.0") : DirectionalGateTransverse() ? (AdaptiveUsesMixBasis() ? "1.17.0" : "1.16.0") : DirectionalGateLMax() ? (AdaptiveUsesMixBasis() ? "1.15.0" : "1.14.0") : AdaptiveUsesMixBasis() ? "1.13.0" : EffectUsesMixBasis() ? "1.12.0" : EffectGateTanhProjection() ? "1.11.0" : AdaptiveRadialSharedO() ? "1.10.0" : outer_channel_mode_ == "grouped-cross" ? "1.9.0" : ((!OuterUsesAdaptiveRadialCoefficients() && !OuterUsesPureRadialMatrix()
 	         && (UsesSpeciesReadout() || outer_channel_mode_=="grouped-cross" || OuterUsesSameChannelGraph() || (TwoLayerGateKRankEnabled() && two_layer_gate_factor_pruning_ == "same-k"))) ? "1.8.0" :
@@ -7921,7 +7944,14 @@ void MLMTPR::Save(const string& filename)
 					    << "directional_gate_weights = {";
 					for (int i=0; i<DirectionalGateWeightCount(); ++i)
 						ofs << (i ? ", " : "") << regression_coeffs[DirectionalGateWeightOffset()+i];
-					ofs << "}\n";
+                    ofs << "}\n";
+                    if (!dpa_lab_.empty()) {
+                        const int extra=AttentionLayout().count();
+                        ofs << "sl_attention_weights = {";
+                        for (int i=0;i<extra;++i)
+                            ofs << (i ? ", " : "") << regression_coeffs[AttentionWeightOffset()+i];
+                        ofs << "}\n";
+                    }
 				}
 				if (OuterUsesAdaptiveRadialCoefficients()) {
 					const int row_count = AdaptiveRadialAmplitudeCount();

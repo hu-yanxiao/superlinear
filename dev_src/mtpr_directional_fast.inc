@@ -568,6 +568,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         pair_pass(false);
         bilateral.forward();
     }
+    const bool attention=!dpa_lab_.empty();
+    effect_attention::Flow<double> att(AttentionLayout(),atoms,G,CutOff(),
+        attention ? coeff+AttentionWeightOffset() : nullptr,state,width,inner);
     std::vector<double> joint(joint_readout_graph_.moments_count),djoint(joint.size());
     for (int i=0;i<atoms;++i) {
         const auto& nb=neighborhoods[i];
@@ -575,6 +578,11 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         const double* local=state.data()+size_t(i)*width;
         double* local_adj=derive ? adj.data()+size_t(i)*width : nullptr;
         scratch.resize(stride*(derive ? nb.count : 1));
+        if (attention) {
+            att.begin(nb.count);
+            for(int e=0;e<nb.count;++e) att.radius[e]=nb.dists[e];
+            att.compute(i,nb);
+        }
         std::fill(x.begin(),x.end(),0.);
         for (int e=0;e<nb.count;++e) {
             const double* src=state.data()+size_t(nb.inds[e])*width;
@@ -696,7 +704,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
-                const double total=value[u];
+                const double total=attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
                 for (int m=0;m<=2*l;++m) {
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
@@ -775,8 +783,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 double weight=0;
+                const double factor=attention ? att.scale[att.index(e,l,o)] : 1.;
                 for (int m=0;m<=2*l;++m) {
-                    const double d=dx[outer[u]+m], angle_adj=d*value[u];
+                    const double d=dx[outer[u]+m], angle_adj=d*value[u]*factor;
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g) {
                         const int id=inner[l*G+g]+m;
@@ -785,6 +794,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                     }
                     weight+=d*angle;
                     for (int p=0;p<3;++p) grad[p]+=angle_adj*angular[3*(l*l+m)+p];
+                }
+                if (attention) {
+                    att.dscale[att.index(e,l,o)]+=weight*value[u];
+                    weight*=factor;
                 }
                 dr+=weight*dvalue[u];
                 for (int c=0;c<C;++c) seed[first[u]+c]+=weight*jac[u*C+c];
@@ -809,8 +822,16 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                                  features.data(),local_adj+dir_begin,src_adj+dir_begin,grad,edge+stride-polar_width);
             scatter(i,nb,e,dr,grad);
         }
+        if (attention) {
+            att.reverse(i,nb,nullptr);
+            for(int e=0;e<nb.count;++e) {
+                std::array<double,3> zero={};
+                scatter(i,nb,e,att.dr[e],zero);
+            }
+        }
     }
     if (!derive) return;
+    if (attention) att.finish(adj);
 
     if (bilateral.count) {
         for (int k=0;k<bonds.count;++k) {

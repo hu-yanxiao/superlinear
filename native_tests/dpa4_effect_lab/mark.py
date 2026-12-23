@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Create a new research potential. Never overwrite the reference file."""
+import argparse
+import random
+from pathlib import Path
+
+def add_attention(src, mode, sigma=0.0, seed=271):
+    lines=src.splitlines()
+    def field(key):
+        values=[s.partition('=')[2].strip() for s in lines if s.partition('=')[0].strip()==key]
+        if len(values)!=1:
+            raise ValueError('missing or repeated '+key)
+        return values[0]
+    if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
+        raise ValueError('requires Effect mix-basis 1.24.0')
+    if mode not in ('rb','qk','full','wide','power','out'):
+        raise ValueError('unknown ablation')
+    l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
+    d=0 if mode=='rb' else (l*g if mode=='power' else g)
+    h=o*l if mode=='wide' else o
+    radial=0 if mode in ('qk','out') else 6
+    q=0 if mode=='out' else d
+    receiver=0 if mode=='qk' else d
+    n=h*(radial+q*(q+1)+receiver)
+    where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
+    rng=random.Random(seed)
+    w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))
+    lines.insert(where+1,'sl_attention_weights = {'+w+'}')
+    lines[1]='version = D4A1.'+mode
+    return '\n'.join(lines)+'\n'
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    for k in ('input','output','mode'):p.add_argument(k)
+    p.add_argument('--sigma',type=float,default=0.)
+    args=p.parse_args()
+    result=add_attention(Path(args.input).read_text(),args.mode,args.sigma)
+    with open(args.output,'x') as out:out.write(result)

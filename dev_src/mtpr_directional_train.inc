@@ -5,14 +5,6 @@
 // dual multiplication, and a parameter with no tangent reads the dot slot.
 // No tape node, coordinate Hessian or parameter-by-coordinate array.
 namespace directional_gate {
-inline Dual operator+(Dual a,Dual b) { return {a.value+b.value,a.dot+b.dot}; }
-inline Dual operator-(Dual a,Dual b) { return {a.value-b.value,a.dot-b.dot}; }
-inline Dual operator*(Dual a,Dual b) {
-    return {a.value*b.value,a.value*b.dot+a.dot*b.value};
-}
-inline Dual operator*(double w,Dual a) { return {w*a.value,w*a.dot}; }
-inline Dual& operator+=(Dual& a,Dual b) { return a=a+b; }
-
 inline Dual weighted_sum(const double* w,const Dual* x,int n) {
     Dual sum;
     for (int k=0;k<n;++k) sum+=w[k]*x[k];
@@ -662,6 +654,9 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     // Only the current center stores edge primals. Retain the two
     // exclusions locally for unmatched images, including periodic i==j.
     const size_t stride=1+H+P+L*O+2*A;
+    const bool attention=!dpa_lab_.empty();
+    effect_attention::Flow<Dual> att(AttentionLayout(),atoms,G,CutOff(),
+        attention ? coeff+AttentionWeightOffset() : nullptr,state,width,inner);
     std::vector<Dual> edge,seed(P),douter(L*O),drc(A),drs(A);
     for (int i=0;i<atoms;++i) {
         const auto& nb=neighborhoods[i];
@@ -670,6 +665,14 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         Dual* d=adj.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),Dual{});
         edge.resize(stride*nb.count);
+        if (attention) {
+            att.begin(nb.count);
+            for (int e=0;e<nb.count;++e) {
+                Dual* row=edge.data()+stride*e;
+                att.radius[e]=row[0]=geometry(i,nb,e,row+1,false);
+            }
+            att.compute(i,nb);
+        }
         const bool batched=panel.start(nb.count,O,base[i+1]-base[i]==size_t(nb.count));
         for (int e=0;e<nb.count;++e) {
             const int b=nb.types[e],key=bonds.key(i,e);
@@ -679,7 +682,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             Dual* angle=row+1;
             Dual* signal=angle+H;
             Dual* val=signal+P;
-            const Dual radius=row[0]=geometry(i,nb,e,angle,false);
+            const Dual radius=attention ? row[0] : (row[0]=geometry(i,nb,e,angle,false));
             if (!J) std::fill_n(signal,P,Dual{});
             else if (key && bilateral.count) {
                 const double* shared=bilateral.output(2*(std::abs(key)-1));
@@ -701,7 +704,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             if (batched) continue;
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
-                for (int m=0;m<=2*l;++m) x[outer[u]+m]+=val[u]*angle[l*l+m];
+                const Dual total=attention ? val[u]*att.scale[att.index(e,l,o)] : val[u];
+                for (int m=0;m<=2*l;++m) x[outer[u]+m]+=total*angle[l*l+m];
             }
         }
         if (batched) {
@@ -710,7 +714,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 const Dual* angle=edge.data()+stride*e+1+l*l;
                 const double* v=panel.output(l,e);
                 for (int o=0;o<O;++o) {
-                    const Dual value{v[o],v[O+o]};
+                    Dual value{v[o],v[O+o]};
+                    if (attention) value=value*att.scale[att.index(e,l,o)];
                     const int id=outer[l*O+o];
                     for (int m=0;m<=2*l;++m) x[id+m]+=value*angle[m];
                 }
@@ -725,6 +730,11 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                     const int id=outer[l*O+o];
                     Dual sum;
                     for (int m=0;m<=2*l;++m) sum+=dx[id+m]*angle[m];
+                    if (attention) {
+                        const size_t h=att.index(e,l,o);
+                        att.dscale[h]+=sum*Dual(v[o],v[O+o]);
+                        sum=sum*att.scale[h];
+                    }
                     v[o]=sum.dot;
                     v[O+o]=sum.value;
                 }
@@ -745,6 +755,11 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 const int u=l*O+o;
                 Dual sum;
                 for (int m=0;m<=2*l;++m) sum+=dx[outer[u]+m]*angle[l*l+m];
+                if (attention) {
+                    const size_t h=att.index(e,l,o);
+                    att.dscale[h]+=sum*val[u];
+                    sum=sum*att.scale[h];
+                }
                 douter[u]=sum;
             }
             radial(a,b,false,0,L,row[0],signal,seed.data(),nullptr,douter.data(),bank_for(i,e));
@@ -772,7 +787,9 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 radial(b,a,true,1,J+1,row[0],nullptr,nullptr,nullptr,drs.data(),nullptr);
             }
         }
+        if (attention) att.reverse(i,nb,grad+AttentionWeightOffset());
     }
+    if (attention) att.finish(adj);
     if (bilateral.count) {
         for (int k=0;k<bonds.count;++k) {
             const Dual* p=pair_data(k+1);

@@ -3,13 +3,17 @@
 // single neighborhood. Effect 1.24 may cache a bounded set of paired values
 // and adjoints across centers. No local derivative tape survives a center.
 #include "rd_m0_angular.h"
-#include "mtpr_directional_fast.inc"
+
 
 namespace directional_gate {
 struct Dual {
     double value, dot;
     Dual(double v=0, double t=0): value(v), dot(t) {}
 };
+} // namespace directional_gate
+#include "effect_attention_flow.inc"
+#include "mtpr_directional_fast.inc"
+namespace directional_gate {
 struct State {
     Dual x, adj;
 };
@@ -370,7 +374,7 @@ bool MLMTPR::NeedsDirectionalLinearComponents() const
 
     // The optimizer can mutate regression_coeffs in place between calls.
     // Check the live block, including inactive rows, without a tolerance.
-    const int offset = DirectionalGateWeightOffset(), count = DirectionalGateWeightCount();
+    const int offset = DirectionalGateWeightOffset(), count = DirectionalStorageCount();
     if (offset < 0 || count <= 0 || size_t(offset) + size_t(count) > regression_coeffs.size())
         ERROR("Invalid directional gate parameter layout for linear components");
     for (int i = 0; i < count; ++i) {
@@ -652,6 +656,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             publish(G*H+P+q,moment[TwoLayerGateScalarMomentIndexUnchecked(q)]);
         if (replay) reverse(i,column);
     };
+#include "effect_attention_tape.inc"
     auto outer_edge = [&](int i,const Neighborhood& nb,int e) {
         State* source=state.data()+size_t(nb.inds[e])*width;
         const int first=nb.my_type, second=nb.types[e];
@@ -819,6 +824,10 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             }
             return;
         }
+        if (attend) {
+            ar[e]=radius;
+            std::copy_n(y.data(),H,angles_saved.data()+size_t(e)*H);
+        }
         basis(first,second,false,r,radius);
         for (int l=0;l<L;++l) {
             const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset());
@@ -841,6 +850,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                         accumulate(neighbor,param(TwoLayerGateAdditiveCoeffIndex(second,mu)),signal[l*K+k],1);
                     accumulate(total,row,p.product(param(OuterTypeCoeffIndex(first,mu)),neighbor),1);
                 }
+                if (attend) { values[(e*L+l)*O+o]=total;continue; }
                 for (int m=-l;m<=l;++m) {
                     const int h=l*l+l+m;
                     int angular=y[h];
@@ -938,7 +948,12 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             const auto& nb=neighborhoods[i];
             coords.resize(nb.count);
             std::fill(moment.begin(),moment.end(),0);
+            if (attend) {
+                ar.resize(nb.count); values.resize(size_t(nb.count)*L*O);
+                angles_saved.resize(size_t(nb.count)*H);
+            }
             for (int e=0;e<nb.count;++e) outer_edge(i,nb,e);
+            if (attend) attend_center(i,nb);
             if (!request.penalty) {
                 products(sh_products_,OuterKRank1ProductStart(),int(sh_products_.size()));
                 readout(i,col);

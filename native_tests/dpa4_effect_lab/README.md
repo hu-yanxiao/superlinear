@@ -1,0 +1,75 @@
+# Effect scalar attention experiment
+
+This isolated C++ branch tests the destination-normalized attention of
+[DPA4, Eqs. (20)–(24)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
+in an existing Effect mix-basis potential. Only the weights of messages change.
+The radial basis and warp, two layers, directional coupling, outer spherical
+harmonics, scalar contraction graph and loss definitions are preserved. This
+is an adaptation. DPA4's full stack and pretrained weights are not used.
+
+## Equations
+
+Let \(v_{ij,o\ell}\) be the usual radial output after mixing, including the
+original directional Effect response. Each head \(a=o\) is shared over degrees
+unless explicitly resolved. Write \(x_i\) for the inner scalar channels divided
+by \(\sqrt{0.01+\operatorname{mean}(z^2)}\). For the power variant include
+\(\sqrt{0.01+\sum_m z_{\ell m}^2/(2\ell+1)}-0.1\) for each positive degree
+before this normalization. For dimension \(d=\dim x\),
+
+\[
+ b_{ija}=\sum_{k=1}^6 b_{ak}T_k(\tanh[4(r_{ij}/R-0.36)])+
+ \frac{u_a^T x_j}{\sqrt{d}}+\frac{x_i^T M_a x_j}{d},\qquad
+ p_{ija}=\exp[4\tanh(b_{ija}/4)] .
+\]
+
+Here \(M_a\) folds a scalar query/key product into one unconstrained matrix.
+It has a nonzero training Jacobian even at the all-zero initialization.
+The distance term has its own weights. With \(c_{ij}=(1-r_{ij}/R)_+^2\)
+and a unit null mass, the new moment is
+
+\[
+ Z_{io\ell m}=\left[1+\tanh(t_a^Tx_i/\sqrt{d})\right]
+ \frac{1+\sum_j c_{ij}}{1+\sum_j c_{ij}p_{ija}}
+ \sum_j p_{ija}v_{ij,o\ell}Y_{\ell m}(\hat r_{ij}).
+\]
+
+The existing radial value already contains a smooth cutoff. The numerator
+preserves the coordination scale. At zero new weights this exactly embeds
+the original model. Every factor multiplying a full irrep is invariant.
+Each periodic image contributes to both the sum and its normalization.
+Reverse differentiation includes the two normalizers, the cutoff, query,
+key and output gate. E/F/virial and their parameter derivatives come from
+one scalar energy. Gate-X keeps its original definition before the mixer.
+
+## Running the pilot
+
+Start from a native, 1.24.0, Effect mix-basis cross-channel potential.
+Use a new filename, e.g. `python3 mark.py old.sus2 trial.sus2 full`.
+The isolated formats are named `D4A1.<mode>`. No production executable
+or previous potential is changed. Never strip the version to run the
+new model with a production program.
+
+|mode|nonzero-capable paths|
+|---|---|
+|rb|radial attention only|
+|qk|source and receiver×source scores|
+|out|output gate only|
+|full|rb + qk + out|
+|wide|full with a separate head per (degree, outer channel)|
+|power|full with invariant norms of higher-degree channels|
+
+Per head the coefficient order is radial, source, query-key with source
+index fastest, output gate. Absent terms consume no coefficients. Train
+and evaluate with the normal native commands in this branch, with the
+same cutoffs and trainable shifts as the comparator. `--sigma` is only
+for testing a nonzero block. The scanner `measure.cpp` uses unrounded
+native outputs. `score.py` reports energy in meV/atom, force in meV/Å
+and stress in GPa. Atom counts weight per-atom energy errors, every
+Cartesian force component has equal weight, and the six independent
+stress components of each frame have equal weight.
+
+Link `finite.cpp` with the same objects as the native executable, omitting
+the main translation unit. Run on a nonzero model and `check.cfg`. It
+compares all parameter derivatives and E/F/W to the separate scalar tape,
+checks rotation and reflection, stresses, force balance, file round-trip
+and fourth-order numerical derivatives including the force loss.
