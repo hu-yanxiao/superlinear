@@ -580,7 +580,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     effect_attention::Bilinear<double> bilinear(lab,L,outer,
         lab.wbn ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Transport<double> transverse(lab,atoms,L,G,inner,outer,state.data(),width,
-        lab.sides ? coeff+AttentionWeightOffset() : nullptr);
+        lab.sides ? coeff+AttentionWeightOffset() : nullptr,!tensor_message_lmax_);
     effect_attention::Focus<double> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Coupling<double> cg(lab,inner,outer,
         lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
@@ -720,7 +720,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
             if(lab.sides)transverse.edge<false>(i,nb.inds[e],edge,value,x.data(),nullptr,nullptr,nullptr,e);
             if (lab.focus) focus.forward(value);
-            for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
+            for (int l=0;l<transverse.ordinary;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 const double total=lab.focus ? focus.v[u] : attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
                 for (int m=0;m<=2*l;++m) {
@@ -818,14 +818,14 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             std::fill(seed.begin(),seed.end(),0.);
             if(lab.sides) {
                 transverse.edge<true>(i,nb.inds[e],edge,value,nullptr,dx.data(),td.data(),nullptr,e);
-                for(int h=1;h<H;++h) for(int a=0;a<3;++a)grad[a]+=td[h]*angular[3*h+a];
+                for(int h=1;h<(lab.min_frequency ? 4 : H);++h) for(int a=0;a<3;++a)grad[a]+=td[h]*angular[3*h+a];
             }
             if(lab.focus) focus.forward(value);
             for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 double weight=0;
                 const double factor=attention ? att.scale[att.index(e,l,o)] : 1.;
-                for (int m=0;m<=2*l;++m) {
+                if(l<transverse.ordinary)for (int m=0;m<=2*l;++m) {
                     const double d=dx[outer[u]+m], angle_adj=d*(lab.focus ? focus.v[u] : value[u]*factor);
                     double angle=edge[l*l+m];
                     if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g) {

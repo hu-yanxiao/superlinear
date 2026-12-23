@@ -7,7 +7,7 @@ template<class T> class LocalSpectralTransport {
     const bool source;
     const int* out;
     const size_t budget;
-    const bool fast_frame,packed;
+    const bool fast_frame,packed,fold;
     struct Span { int m,offset,nin,nout,src,dst; };
     std::vector<int> from, to; // Map -m directly. The +m component is 2*m slots later.
     std::vector<Span> spans;
@@ -281,8 +281,8 @@ template<class T> class LocalSpectralTransport {
     }
 public:
     LocalSpectralTransport(const Layout& cfg,int degrees,int rank,const int* output,
-        const double* w,size_t bytes,bool rows,bool pack):L(degrees),H(L*L),G(rank),O(cfg.channels),
-        B(cfg.sides),first(cfg.min_frequency),source(cfg.source),out(output),budget(bytes),fast_frame(rows),packed(pack) {
+        const double* w,size_t bytes,bool rows,bool pack,bool join):L(degrees),H(L*L),G(rank),O(cfg.channels),
+        B(cfg.sides),first(cfg.min_frequency),source(cfg.source),out(output),budget(bytes),fast_frame(rows),packed(pack),fold(join) {
         if(L>5 || !first || first>=L)throw std::invalid_argument("Invalid lab SO2 angular dimension");
         nq=size_t(B)*G*H; nval=nq+size_t(O)*H;
         dq.resize(nq);dv.resize(nval-nq);
@@ -316,7 +316,16 @@ public:
         retain=count>0 && size_t(count)<=budget/stride;
         const size_t slots=retain ? size_t(count) : 1;
         if(slots*nrot>axes.size())std::vector<double>(slots*nrot).swap(axes);
-        if(slots*nval>state.size())std::vector<T>(slots*nval).swap(state);
+        if(slots*nval>state.size()) {
+            std::vector<T>(slots*nval).swap(state);
+            // R^T e0 P_l = Y_l. Keep the axially symmetric component in
+            // this same local vector, including its contribution to dR.
+            // All active transverse slots have nonzero m, so the constants
+            // survive all subsequent writes and do not enter dW.
+            if(fold)for(size_t k=0;k<slots;++k)
+                for(int j=first;j<L;++j)for(int o=0;o<O;++o)
+                    state[k*nval+nq+o*H+j*(j+1)]=T(RDM0Angular::PoleValue(j));
+        }
     }
     template<bool back> void edge(int i,int j,int e,const T* y,const T* amp,T* x,
       const T* dx,T* dy,double* grad,const T* z,T* dz,T* damp) {

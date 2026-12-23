@@ -725,7 +725,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             radial(a,b,false,0,L,radius,signal,nullptr,val,nullptr,bank_for(i,e));
             if (batched) continue;
             if(lab.focus) focus.forward(val);
-            for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
+            for (int l=0;l<transverse.ordinary;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 const Dual total=lab.focus ? focus.v[u] : attention ? val[u]*att.scale[att.index(e,l,o)] : val[u];
                 for (int m=0;m<=2*l;++m) x[outer[u]+m]+=total*angle[l*l+m];
@@ -744,7 +744,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 for(int l=0;l<L;++l) for(int o=0;o<O;++o)
                     for(int m=0;m<=2*l;++m)
                         x[outer[l*O+o]+m]+=focus.v[l*O+o]*angle[l*l+m];
-            } else for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
+            } else for (int l=0;l<transverse.ordinary;++l) for (int e=0;e<nb.count;++e) {
                 const Dual* angle=edge.data()+stride*e+1+l*l;
                 const double* v=panel.output(l,e);
                 for (int o=0;o<O;++o) {
@@ -804,7 +804,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 for (int o=0;o<O;++o) {
                     const int id=outer[l*O+o];
                     Dual sum;
-                    for (int m=0;m<=2*l;++m) sum+=dx[id+m]*angle[m];
+                    if(l<transverse.ordinary)for (int m=0;m<=2*l;++m) sum+=dx[id+m]*angle[m];
                     if (attention) {
                         const size_t h=att.index(e,l,o);
                         att.dscale[h]+=sum*Dual(v[o],v[O+o]);
@@ -830,7 +830,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             if (!batched) for (int l=0;l<L;++l) for (int o=0;o<O;++o) {
                 const int u=l*O+o;
                 Dual sum;
-                for (int m=0;m<=2*l;++m) sum+=dx[outer[u]+m]*angle[l*l+m];
+                if(l<transverse.ordinary)for (int m=0;m<=2*l;++m) sum+=dx[outer[u]+m]*angle[l*l+m];
                 if (attention) {
                     const size_t h=att.index(e,l,o);
                     att.dscale[h]+=sum*val[u];
