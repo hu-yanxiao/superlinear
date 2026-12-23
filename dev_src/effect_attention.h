@@ -16,6 +16,8 @@ struct Layout {
     bool source=false;
     bool wbn=false, diagonal=false, safety=false;
     int pair_size=0,wbn_size=0;
+    int gram_width=0,gram_heads=0;
+    bool gram_diag=false,gram_shared=false,gram_local=false;
     bool resolved=false, powers=false, coupling=false, self=false;
     int degree_count=0, rank=0, paths=0;
     bool focus=false,stack=false;
@@ -33,7 +35,8 @@ struct Layout {
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
                s=="turn" || s=="tilt" || s=="twoway" ||
-               s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull";
+               s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
+               s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -41,6 +44,18 @@ struct Layout {
             throw std::invalid_argument("Unsupported experimental Effect attention layout");
         resolved=name=="wide" || name=="liftwide";
         powers=name=="power";
+        if(name=="norm" || name=="diag" || name=="gram" || name=="gramo" || name=="gramfull") {
+            gram_diag=name=="norm" || name=="diag";
+            gram_local=name=="norm";
+            gram_shared=name=="gramo" || name=="gramfull";
+            const int max_size=std::numeric_limits<int>::max();
+            if(1LL*O*L>max_size) throw std::overflow_error("Gram channel overflow");
+            const long long width=gram_local?1:gram_diag?O*L:1LL*O*L*(O+1LL)/2;
+            gram_heads=gram_shared?O:O*L;
+            if(width>max_size/gram_heads)throw std::overflow_error("Gram weight count overflow");
+            gram_width=int(width);
+            if(name!="gramfull")return;
+        }
         wbn=name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
@@ -102,12 +117,12 @@ struct Layout {
         query=name=="out" ? 0 : features;
         receiver=(envelope || name=="qk" || name=="cgq") ? 0 : features;
         const long long stride=radial+receiver+1LL*query*(query+1)+(envelope ? 1 : 0);
-        if (stride*h+1LL*rank*paths*O+wbn_size>std::numeric_limits<int>::max())
+        if (stride*h+1LL*rank*paths*O+wbn_size+gram_heads*gram_width>std::numeric_limits<int>::max())
             throw std::overflow_error("Attention weight count overflow");
         head_size=int(stride);
     }
     int node_offset() const {return heads*head_size;}
-    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size+wbn_size; }
+    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size+wbn_size+gram_heads*gram_width; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }

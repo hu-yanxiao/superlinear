@@ -262,6 +262,44 @@
 
     // The scalar oracle enumerates the channel pairs independently of the
     // fast path's flattened table.
+    auto gram_center = [&]() {
+        std::vector<int> channel;
+        for(int j=0;j<L;++j) {
+            std::vector<int> inv(O);
+            for(int a=0;a<O;++a) {
+                int t=p.leaf(effect_attention::gram_epsilon);
+                for(int m=-j;m<=j;++m) {
+                    int q=moment[OuterKRank1OuterBasicIndex(a,j,m)];
+                    accumulate(t,q,q,1./(2*j+1));
+                }
+                const Dual x=p.nodes[t].x;
+                const double r=1./std::sqrt(x.value), dr=-.5*r/x.value;
+                inv[a]=p.leaf({r,dr*x.dot});
+                p.link(inv[a],t,dr,-1.5*dr*x.dot/x.value);
+                for(int b=layout.gram_diag?a:0;b<=a;++b) {
+                    int z=0;
+                    for(int m=-j;m<=j;++m) {
+                        int u=moment[OuterKRank1OuterBasicIndex(a,j,m)];
+                        int v=moment[OuterKRank1OuterBasicIndex(b,j,m)];
+                        accumulate(z,u,v,1./(2*j+1));
+                    }
+                    channel.push_back(p.product(z,p.product(inv[a],inv[b])));
+                }
+            }
+        }
+        const int width=layout.gram_width;
+        const int start=AttentionWeightOffset()+layout.node_offset();
+        for(int j=0;j<L;++j)for(int o=0;o<O;++o) {
+            const int h=layout.gram_shared?o:j*O+o;
+            int v=0;
+            for(int k=0;k<width;++k)accumulate(v,param(start+h*width+k),channel[layout.gram_local?h:k],1./std::sqrt(double(width)));
+            int g=p.add(p.leaf(1.),p.activate(v));
+            for(int m=-j;m<=j;++m) {
+                int& t=moment[OuterKRank1OuterBasicIndex(o,j,m)];
+                t=p.product(t,g);
+            }
+        }
+    };
     auto wigner_center = [&]() {
         int base=AttentionWeightOffset()+layout.node_offset();
         std::vector<int> u(H*O),npaths(L),gain(O,p.leaf(1.));

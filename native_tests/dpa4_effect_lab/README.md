@@ -227,3 +227,27 @@ weights start at zero. The following settings are available.
 The fast reverse includes both legs of the CG product, the degree
 normalization, and the optional scalar gate. The scalar tape constructs
 a separate reference for joint energy, force and virial derivatives.
+
+### Local gate from tensor contractions
+
+A scalar path can be used to drive the destination gate without an
+extra neighbor pass. We take the degree-zero contraction in each
+degree of the pre-readout moments, inspired by the normalized gate
+and bilinear blocks in [DPA-4](https://arxiv.org/abs/2606.02419).
+The same weights multiply all m values of a target irrep.
+
+\[
+ U_{ja} = Z_{ja}/\sqrt{0.04 + |Z_{ja}|^2/(2j+1)},\quad
+ C_{jab} = U_{ja}\cdot U_{jb}/(2j+1),\quad
+ Z'_{lo} = [1+\tanh(W_{h(lo)} C/\sqrt{\dim C})]\,Z_{lo}.
+\]
+
+There is one new matrix in (head,j,a,b) order with b≤a.
+The first moments use (degree,output channel) order. No constant
+bias is added. The factor equals one at initialization. `norm` maps
+only the term (l,o,o) to its own head. `diag` uses all a=b.
+`gram` also uses a≠b. The three variants resolve heads by (l,o).
+`gramo` uses all pairs but a single head per o across degrees.
+`gramfull` prepends the original `full` aggregation to `gramo`.
+The backward pass includes the tanh response, both
+terms of each Gram product and the two normalization derivatives.
