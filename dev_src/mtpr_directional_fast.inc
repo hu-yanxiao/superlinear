@@ -573,6 +573,8 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const auto lab=AttentionLayout();
     std::vector<double> td(lab.sides ? H : 0);
     const bool attention=lab.heads!=0;
+    effect_attention::SoftRMS<double> rms(lab,L,outer,
+        lab.rms_size ? coeff+AttentionWeightOffset()+lab.count()-lab.rms_size : nullptr);
     effect_attention::GramGate<double> gram(lab,L,outer,
         lab.gram_heads ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Bilinear<double> bilinear(lab,L,outer,
@@ -732,6 +734,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         if (lab.coupling) cg.forward(local,x.data());
         if (lab.wbn) bilinear.forward(x.data());
         if (lab.gram_heads) gram.forward(x.data());
+        if (lab.rms_size) rms.forward(x.data());
         evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
         if (derive) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
@@ -796,6 +799,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         if (!derive) continue;
 
         reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
+        if (lab.rms_size) rms.reverse(dx.data(),nullptr);
         if (lab.coupling) cg.reverse(local_adj,dx.data(),nullptr);
         if (lab.wbn) bilinear.reverse(dx.data(),nullptr);
         if (lab.gram_heads) gram.reverse(dx.data(),nullptr);

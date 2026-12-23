@@ -656,6 +656,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const size_t stride=1+H+P+L*O+2*A;
     const auto lab=AttentionLayout();
     const bool attention=lab.heads!=0;
+    effect_attention::SoftRMS<Dual> rms(lab,L,outer,
+        lab.rms_size ? coeff+AttentionWeightOffset()+lab.count()-lab.rms_size : nullptr);
     effect_attention::GramGate<Dual> gram(lab,L,outer,
         lab.gram_heads ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Bilinear<Dual> bilinear(lab,L,outer,
@@ -763,7 +765,9 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         if (lab.coupling) cg.forward(local,x.data());
         if (lab.wbn) bilinear.forward(x.data());
         if (lab.gram_heads) gram.forward(x.data());
+        if (lab.rms_size) rms.forward(x.data());
         readout(i,a);
+        if (lab.rms_size) rms.reverse(dx.data(),grad+AttentionWeightOffset()+lab.count()-lab.rms_size);
         if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if (lab.wbn) bilinear.reverse(dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if (lab.gram_heads) gram.reverse(dx.data(),grad+AttentionWeightOffset()+lab.node_offset());

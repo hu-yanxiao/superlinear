@@ -997,6 +997,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             if (layout.coupling && !request.penalty) couple_center(i);
             if (layout.wbn && !request.penalty) wigner_center();
             if (layout.gram_heads && !request.penalty) gram_center();
+            if (layout.rms_size && !request.penalty) rms_center();
             if (!request.penalty) {
                 products(sh_products_,OuterKRank1ProductStart(),int(sh_products_.size()));
                 readout(i,col);

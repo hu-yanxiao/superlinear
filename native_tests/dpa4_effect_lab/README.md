@@ -44,6 +44,58 @@ one scalar energy. Gate-X keeps its original definition before the mixer.
 
 ## Running the pilot
 
+### Reproducing a small experiment
+
+Build the `mlp` target of this branch with the development sources enabled.
+A Linux CPU build was tested with Intel MPI, the Intel C++ compiler and MKL.
+The following example uses a separate build and a clean output directory.
+
+```bash
+make -j8 mlp OBJ_DIR="$PWD/lab-build/obj" BIN_DIR="$PWD/lab-build/bin" \
+  CXXFLAGS="-DMLIP_MPI -DMLIP_INTEL_MKL -DMLIP_DEV -std=c++11 -O3 -march=core-avx2 -fp-model precise -diag-disable=10441 -MMD"
+bin="$PWD/lab-build/bin/mlp-sus2"
+lab=native_tests/dpa4_effect_lab
+bash "$lab/run_small.sh" "$bin" train.cfg ref-run B ref 1 400 4
+bash "$lab/run_small.sh" "$bin" train.cfg trial-run B wbnfull 1 400 4
+"$bin" calc-efs trial-run/trained.sus2 val.cfg trial-run/predicted.cfg
+```
+
+The script accepts B or VO2. The expected type maps are B and O,V respectively.
+Each run uses the full input file and assumes a previously fixed train/val split.
+Inside an LSF Intel MPI allocation it uses the allocated ranks. Otherwise the
+default is one process. Use input data with energies, forces and virials.
+The last three arguments are the seed, the maximum number of accepted BFGS
+steps and the common K/O width. The warmup, frozen shifts and energy, force
+and virial weights match the pilot. Validation and checkpoint selection are
+external to the optimizer.
+
+For arbitrary compatible architectures, add `--effect-lab=wbn` or another
+mode to the original `init-sh` options for `--effect-radial-layout=mix-basis`,
+`--directional-channels=cross` and `--directional-limits=3,3,3` (choose
+limits within the model's angular cutoff). Use the same training arguments
+for compared architectures. For example `--init-params=random` starts a
+fresh optimization. To resume, supply the saved file and
+`--init-params=same`. Optimizer history is reinitialized on continuation.
+A training flag cannot silently switch the experiment stored in the file.
+`ref` is interpreted by the script, which omits the lab flag for a reference.
+
+`mark.py` converts an existing 1.24.0 file into the new version under a
+new name, preserving its predictions at zero residual. For the four
+factorized Wigner variants the C++ and Python initializers use different
+Gaussian generators, each with seed 288. Both have exactly zero output
+projection. Use `mark.py` for the historical Wigner seeds. The remaining
+modes have identical serialized starting blocks.
+
+The optimized head assembly uses the analytic prediction adjoints for
+one selected, unscaled basis function at a time, keeping the molecular
+geometry, center factors and interactions fixed. It applies only to this
+experimental model family and to derivative-bearing head solves. Set
+`SUS2_SL_DIRECTIONAL_REFERENCE=1` to recompute using the independent
+scalar program. The probe `columns.cpp` checks all three outputs per
+column, including fixed centers and species-dependent readout.
+
+### Model conversion and attention choices
+
 Start from a native, 1.24.0, Effect mix-basis cross-channel potential.
 Use a new filename, e.g. `python3 mark.py old.sus2 trial.sus2 full`.
 The isolated formats are named `D4A1.<mode>`. No production executable
@@ -340,3 +392,48 @@ by wbng. wbngfull evaluates full attention before wbng. In each case
 the edge coefficients precede the site coefficients. Neither operation
 adds another neighbor shell. When using the standard 1.24.0 input as a
 starting point, all four added paths initially have zero amplitude.
+
+### Optional bounded normalization after the residual
+
+The experiments `rms`, `wbnrms`, `wbngrms` and `wbnrmsfull` append
+one real parameter \(c_{\ell o}\) per irrep in degree-major order.
+The first operates directly on the baseline moments and the others
+apply the map after `wbn`, `wbng` or `wbnfull`, respectively.
+
+\[
+ q=\frac{\|X_{\ell o}\|^2}{(2\ell+1)s_\ell^2},\qquad
+ Y_{\ell o}=X_{\ell o}\left(1+c_{\ell o}\frac{q}{\sqrt{1+q}}+
+ c_{\ell o}^2 q\right)^{-1/2}.
+\]
+
+The dimensionless scales are 1 at degree zero and 0.25 otherwise,
+fixed on both datasets using training-only moment magnitudes. The
+denominator squared is at least \(1-q/(4+4q)\), strictly positive.
+At \(c=0\) the map is the identity and its derivative in \(c\) is
+\(-X q/(2\sqrt{1+q})\). For a nonzero fixed \(c\) each irrep norm
+approaches a finite limit at large input amplitude. This is a local
+experimental normalization. It gives no global force or stability
+bound. It never clips a force label or filters an input frame.
+
+### Local sensitivity diagnostic
+
+Compile `tangent.cpp` with the same library objects as `mlp`, excluding
+the executable entry point. Use a parent model and a `wbnfull` copy
+created with `mark.py`. Run ranks numbered from zero with arguments
+`PARENT COPY TRAIN RANK SIZE F_COMPONENTS JAC META active`.
+Each independent rank writes a binary double file and a matching row
+index. Gather them under `RANK.jac`, `RANK.meta` and `RANK.out`.
+Run `python3 tangent_reduce.py DIR inputs SIZE active` for the 240
+boron frames and 23 sampled force components per frame, or replace
+`inputs` with `vo2` for the 120-frame experiment with up to 47
+components. `parent` evaluates the original wider control, `all`
+also includes frozen or unused coefficients.
+
+The diagnostic checks equality of the parent predictions and original
+derivatives and makes independent directional finite differences. For
+non-negligible columns it uses Euclidean normalization before an exact
+dense singular value decomposition. The absolute cutoff is applied to
+the singular values of that normalized matrix. This compares local
+directions in the physical coefficient space on the sampled rows. The
+result is conditional on the operating point, units and numerical cutoff.
+It does not measure test error or establish a function class theorem.

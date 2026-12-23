@@ -383,3 +383,29 @@
         if(base!=AttentionWeightOffset()+layout.node_offset()+layout.pair_size)
             throw std::logic_error("Incorrect bilinear pair count");
     };
+
+    auto rms_center = [&]() {
+        auto isqrt=[&](int id){
+            const Dual x=p.nodes[id].x;
+            const double r=1./std::sqrt(x.value),s=-.5*r/x.value;
+            const int result=p.leaf({r,s*x.dot});
+            p.link(result,id,s,-1.5*s*x.dot/x.value);
+            return result;
+        };
+        const int one=p.leaf(1.);
+        const int off=AttentionWeightOffset()+layout.count()-layout.rms_size;
+        for(int j=0;j<L;++j) for(int o=0;o<O;++o) {
+            int q=0;
+            for(int m=-j;m<=j;++m){
+                const int y=moment[OuterKRank1OuterBasicIndex(o,j,m)];
+                accumulate(q,y,y,(j==0 ? 1. : 16.)/(2*j+1));
+            }
+            const int c=param(off+j*O+o);
+            const int dot=p.product(p.product(q,c),isqrt(p.add(one,q)));
+            const int gain=isqrt(p.add(p.add(one,dot),p.product(q,p.product(c,c))));
+            for(int m=-j;m<=j;++m){
+                int& y=moment[OuterKRank1OuterBasicIndex(o,j,m)];
+                y=p.product(y,gain);
+            }
+        }
+    };

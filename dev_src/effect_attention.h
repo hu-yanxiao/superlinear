@@ -17,7 +17,7 @@ struct Layout {
     int sides=0,turn_size=0,min_frequency=0;
     bool source=false;
     bool wbn=false, diagonal=false, safety=false;
-    int pair_size=0,wbn_size=0,hidden=0;
+    int pair_size=0,wbn_size=0,hidden=0,rms_size=0;
     int gram_width=0,gram_heads=0;
     bool gram_diag=false,gram_shared=false,gram_local=false;
     bool resolved=false, powers=false, coupling=false, self=false;
@@ -39,6 +39,7 @@ struct Layout {
                s=="turn" || s=="tilt" || s=="twoway" ||
                s=="twowbn" || s=="twowbng" || s=="sowbng" || s=="wbngfull" ||
                s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
+               s=="rms" || s=="wbnrms" || s=="wbngrms" || s=="wbnrmsfull" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
                s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
                s=="soi" || s=="soj" || s=="sopair" || s=="m2i";
@@ -61,19 +62,25 @@ struct Layout {
             gram_width=int(width);
             if(name!="gramfull")return;
         }
+        if(name=="rms" || name=="wbnrms" || name=="wbngrms" || name=="wbnrmsfull") {
+            if(1LL*O*L>std::numeric_limits<int>::max())
+                throw std::overflow_error("RMS channel overflow");
+            rms_size=L*O;
+            if(name=="rms")return;
+        }
         if(name=="wm1" || name=="wm1full")hidden=1;
         if(name=="wm4" || name=="wm4full")hidden=4;
         const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbng";
-        wbn=bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        wbn=rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
             diagonal=name=="wbns";
-            safety=name=="wbng" || name=="wbngfull" || name=="twowbng" || name=="sowbng";
+            safety=name=="wbngrms" || name=="wbng" || name=="wbngfull" || name=="twowbng" || name=="sowbng";
             long long n=0;
             for(int j=0;j<L;++j)for(int h=0;h<=j;++h)
                 for(int d=j-h;d<L && d<=j+h;d+=2)
                     n+=diagonal ? O : j==h ? 1LL*O*(O+1LL)/2 : 1LL*O*O;
-            if(n>std::numeric_limits<int>::max()/O-(safety?O:0))
+            if(n>(std::numeric_limits<int>::max()-rms_size)/O-(safety?O:0))
                 throw std::overflow_error("Local pair weights too large");
             pair_size=int(n*O);
             wbn_size=pair_size+(safety?O*O:0);
@@ -82,7 +89,7 @@ struct Layout {
                     throw std::overflow_error("Wigner channel count overflow");
                 wbn_size=3*L*L*O*hidden;
             }
-            if(!bond_local && name!="wbngfull" && name!="wbnfull" && name!="wm1full" && name!="wm4full")
+            if(!bond_local && name!="wbnrmsfull" && name!="wbngfull" && name!="wbnfull" && name!="wm1full" && name!="wm4full")
                 return;
         }
         if(name=="sowbng" || name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
@@ -143,12 +150,12 @@ struct Layout {
         query=name=="out" ? 0 : features;
         receiver=(envelope || name=="qk" || name=="cgq") ? 0 : features;
         const long long stride=radial+receiver+1LL*query*(query+1)+(envelope ? 1 : 0);
-        if (stride*h+1LL*rank*paths*O+wbn_size+gram_heads*gram_width>std::numeric_limits<int>::max())
+        if (stride*h+1LL*rank*paths*O+wbn_size+rms_size+gram_heads*gram_width>std::numeric_limits<int>::max())
             throw std::overflow_error("Attention weight count overflow");
         head_size=int(stride);
     }
     int node_offset() const {return heads*head_size+turn_size;}
-    int count() const { return node_offset()+rank*paths*channels+focus_size+wbn_size+gram_heads*gram_width; }
+    int count() const { return node_offset()+rank*paths*channels+focus_size+wbn_size+rms_size+gram_heads*gram_width; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }
