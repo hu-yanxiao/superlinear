@@ -571,6 +571,8 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const auto lab=AttentionLayout();
     std::vector<double> td(lab.sides ? H : 0);
     const bool attention=lab.heads!=0;
+    effect_attention::Bilinear<double> bilinear(lab,L,outer,
+        lab.wbn ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Transport<double> transverse(lab,atoms,L,G,inner,outer,state.data(),width,
         lab.sides ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Focus<double> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
@@ -724,6 +726,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         }
 
         if (lab.coupling) cg.forward(local,x.data());
+        if (lab.wbn) bilinear.forward(x.data());
         evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
         if (derive) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
@@ -779,6 +782,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
 
         reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
         if (lab.coupling) cg.reverse(local_adj,dx.data(),nullptr);
+        if (lab.wbn) bilinear.reverse(dx.data(),nullptr);
         for (int e=0;e<nb.count;++e) {
             const double* src=state.data()+size_t(nb.inds[e])*width;
             double* src_adj=adj.data()+size_t(nb.inds[e])*width;

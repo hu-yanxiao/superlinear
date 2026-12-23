@@ -14,6 +14,8 @@ struct Layout {
     double envelope=0.;
     int sides=0,turn_size=0;
     bool source=false;
+    bool wbn=false, diagonal=false, safety=false;
+    int pair_size=0,wbn_size=0;
     bool resolved=false, powers=false, coupling=false, self=false;
     int degree_count=0, rank=0, paths=0;
     bool focus=false,stack=false;
@@ -30,7 +32,8 @@ struct Layout {
                s=="cg" || s=="cgself" || s=="cgq" || s=="cgatt" ||
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
-               s=="turn" || s=="tilt" || s=="twoway";
+               s=="turn" || s=="tilt" || s=="twoway" ||
+               s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -38,6 +41,21 @@ struct Layout {
             throw std::invalid_argument("Unsupported experimental Effect attention layout");
         resolved=name=="wide" || name=="liftwide";
         powers=name=="power";
+        wbn=name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        if(wbn) {
+            if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
+            diagonal=name=="wbns";
+            safety=name=="wbng";
+            long long n=0;
+            for(int j=0;j<L;++j)for(int h=0;h<=j;++h)
+                for(int d=j-h;d<L && d<=j+h;d+=2)
+                    n+=diagonal ? O : j==h ? 1LL*O*(O+1LL)/2 : 1LL*O*O;
+            if(n>std::numeric_limits<int>::max()/O-(safety?O:0))
+                throw std::overflow_error("Local pair weights too large");
+            pair_size=int(n*O);
+            wbn_size=pair_size+(safety?O*O:0);
+            if(name!="wbnfull")return;
+        }
         if (name=="turn" || name=="tilt" || name=="twoway") {
             if (L<2 || L>7) throw std::invalid_argument("Transverse requires degree 1 to 6");
             source=name!="tilt";
@@ -84,12 +102,12 @@ struct Layout {
         query=name=="out" ? 0 : features;
         receiver=(envelope || name=="qk" || name=="cgq") ? 0 : features;
         const long long stride=radial+receiver+1LL*query*(query+1)+(envelope ? 1 : 0);
-        if (stride*h+1LL*rank*paths*O>std::numeric_limits<int>::max())
+        if (stride*h+1LL*rank*paths*O+wbn_size>std::numeric_limits<int>::max())
             throw std::overflow_error("Attention weight count overflow");
         head_size=int(stride);
     }
     int node_offset() const {return heads*head_size;}
-    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size; }
+    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size+wbn_size; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }

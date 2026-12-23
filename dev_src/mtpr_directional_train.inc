@@ -656,6 +656,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const size_t stride=1+H+P+L*O+2*A;
     const auto lab=AttentionLayout();
     const bool attention=lab.heads!=0;
+    effect_attention::Bilinear<Dual> bilinear(lab,L,outer,
+        lab.wbn ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
     effect_attention::Transport<Dual> transverse(lab,atoms,L,G,inner,outer,state.data(),width,
         lab.sides ? coeff+AttentionWeightOffset() : nullptr);
     effect_attention::Focus<Dual> focus(lab,L,lab.focus ? coeff+AttentionWeightOffset() : nullptr);
@@ -757,8 +759,10 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             transverse.edge<false>(i,nb.inds[e],yy,raw,x.data(),nullptr,nullptr,nullptr);
         }
         if (lab.coupling) cg.forward(local,x.data());
+        if (lab.wbn) bilinear.forward(x.data());
         readout(i,a);
         if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
+        if (lab.wbn) bilinear.reverse(dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if(lab.sides)for(int e=0;e<nb.count;++e) {
             Dual* yy=edge.data()+stride*e+1;
             Dual* raw=yy+H+P;

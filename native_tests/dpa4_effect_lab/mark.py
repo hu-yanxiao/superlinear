@@ -13,7 +13,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbng','wbns','wbnfull'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
     d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
@@ -38,6 +38,11 @@ def add_attention(src, mode, sigma=0.0, seed=271):
     if mode in ('turn','tilt','twoway'):
         if not 2<=l<=7:raise ValueError("Transverse transport requires degree 1 to 6")
         n=(l-1)**2*g*o*(2 if mode=='twoway' else 1)
+    if mode in ('wbn','wbng','wbns','wbnfull'):
+        if not 2<=l<=7:raise ValueError("Local bilinear requires degree 1 to 6")
+        pairs=sum((o if mode=='wbns' else o*(o+1)//2 if a==b else o*o)
+                   for a in range(l)for b in range(a+1)for d in range(a-b,min(l,a+b+1),2))
+        n=o*pairs+(o*o if mode=='wbng' else 0)+(o*(6+g*(2+g))if mode=='wbnfull' else 0)
     where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
     rng=random.Random(seed)
     w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))

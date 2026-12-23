@@ -33,6 +33,7 @@ inline double parameter(Dual x) {return x.dot;}
 #include "effect_attention_turn.inc"
 #include "effect_attention_focus.inc"
 #include "effect_attention_cg.inc"
+#include "effect_attention_wbn.inc"
 
 // The same analytic Jacobian runs on real scalars for E/F/W and on
 // (value, directional derivative) pairs for joint E/F/W parameter fitting.

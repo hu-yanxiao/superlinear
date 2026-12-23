@@ -196,3 +196,34 @@ to the original single-edge harmonic. This enlarges the edge map
 without proving a universal accuracy advantage for total energies.
 A direct Cartesian derivative check in `transport_math.py` verifies
 the generator map, orthogonality and projected metric up to degree 6.
+
+### Normalized on-site bilinear layer
+
+This variant takes the local bilinear update from
+[DPA-4, Eqs. (27)–(32)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3)
+as inspiration. It operates once between the existing outer aggregation
+and product graph. Use the same real CG convention as for node coupling.
+
+\[
+ U_{ajm}=Z_{ajm}/\sqrt{0.25+\left\langle Z_{ajm}^2\right\rangle_{a,m}},
+ \qquad Z'_{od}=Z_{od}+\frac{G_o}{\sqrt{N_d}}
+ \sum_{j,h,a,b} W_{jhdabo}[U_{aj}\otimes U_{bh}]_d.
+\]
+
+Use even parity and the triangle rule. Each block has one exchange
+representative, with j≥h, and b≤a when j=h. Include the scalar square.
+N_d counts the input channel pairs for each output degree over all paths.
+The table traverses the scalar square, then the ordered NodeCG blocks
+filtered by degree, then a, b, o (o varies fastest). All additional
+weights start at zero. The following settings are available.
+
+* `wbns` uses a=b, with all output channels.
+* `wbn` uses every independent input pair.
+* `wbng` also appends a matrix B in o,b order and computes
+  \( G_o=1+\tanh(\sum_b B_{ob} U_{b00}/\sqrt{O}) \).
+  All other variants use G=1.
+* `wbnfull` uses the original full edge update followed by `wbn`.
+
+The fast reverse includes both legs of the CG product, the degree
+normalization, and the optional scalar gate. The scalar tape constructs
+a separate reference for joint energy, force and virial derivatives.

@@ -259,3 +259,51 @@
         }
         return result;
     };
+
+    // The scalar oracle enumerates the channel pairs independently of the
+    // fast path's flattened table.
+    auto wigner_center = [&]() {
+        int base=AttentionWeightOffset()+layout.node_offset();
+        std::vector<int> u(H*O),npaths(L),gain(O,p.leaf(1.));
+        for(int j=0;j<L;++j) {
+            int s=p.leaf(.25);
+            for(int a=0;a<O;++a) for(int m=-j;m<=j;++m) {
+                const int t=moment[OuterKRank1OuterBasicIndex(a,j,m)];
+                u[a*H+j*j+j+m]=t;
+                accumulate(s,t,t,1./(O*(2*j+1)));
+            }
+            const Dual x=p.nodes[s].x;
+            const double r=1./std::sqrt(x.value),dr=-.5*r/x.value;
+            const int f=p.leaf({r,dr*x.dot});
+            p.link(f,s,dr,-1.5*dr*x.dot/x.value);
+            for(int a=0;a<O;++a)for(int m=0;m<=2*j;++m) {
+                int& t=u[a*H+j*j+m];t=p.product(t,f);
+            }
+        }
+        if(layout.safety)for(int o=0;o<O;++o) {
+            int t=0;
+            for(int a=0;a<O;++a)accumulate(t,u[a*H],param(base+layout.pair_size+o*O+a),1./std::sqrt(double(O)));
+            gain[o]=p.add(gain[o],p.activate(t));
+        }
+        for(int j=0;j<L;++j)for(int h=0;h<=j;++h)for(int d=j-h;d<=j+h&&d<L;d+=2)
+            npaths[d]+=layout.diagonal ? O : h==j ? O*(O+1)/2 : O*O;
+        auto append_product=[&](int a,int b,int j,int h,int d,const std::vector<effect_attention::NodeCG::Term>& terms) {
+            std::vector<int> z(2*d+1);
+            for(const auto& t:terms)
+                accumulate(z[t.d],u[a*H+j*j+t.j],u[b*H+h*h+t.h],t.c);
+            for(int o=0;o<O;++o) {
+                int w=p.product(gain[o],param(base++));
+                for(int m=-d;m<=d;++m)
+                    accumulate(moment[OuterKRank1OuterBasicIndex(o,d,m)],w,z[m+d],1./std::sqrt(double(npaths[d])));
+            }
+        };
+        for(int a=0;a<O;++a)for(int b=layout.diagonal?a:0;b<=a;++b)
+            append_product(a,b,0,0,0,{{0,0,0,1.}});
+        for(const auto& row:effect_attention::NodeCG::get(L)->blocks)
+            if(row.J>=row.H)for(int a=0;a<O;++a)for(int b=0;b<O;++b) {
+                if(layout.diagonal ? a!=b : row.J==row.H && b>a) continue;
+                append_product(a,b,row.J,row.H,row.D,row.terms);
+            }
+        if(base!=AttentionWeightOffset()+layout.node_offset()+layout.pair_size)
+            throw std::logic_error("Incorrect bilinear pair count");
+    };
