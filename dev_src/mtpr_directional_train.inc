@@ -678,7 +678,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         Dual* d=adj.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),Dual{});
         edge.resize(stride*nb.count);
-        if(lab.min_frequency)transverse.begin(nb.count);
+        if(lab.sides)transverse.begin(nb.count);
         if (attention) {
             att.begin(nb.count);
             for (int e=0;e<nb.count;++e) {

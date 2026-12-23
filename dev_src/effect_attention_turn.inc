@@ -55,12 +55,19 @@ public:
         in(inner.data()),out(outer.data()),theta(weights),scale(R ? .5/std::sqrt(double(R)) : 0.) {
         ordinary=L;
         if(!B) return;
-        if(cfg.min_frequency) {
+        // At the pole, sqrt(2) C(j 0,1 a|j m) is the SAME tangent
+        // isometry for every j. Paired with its transpose it transports
+        // precisely the real ±1 pair. Keep the original 3-vector
+        // implementation as the independent oracle (and at degrees >4).
+        const bool tangent=!cfg.min_frequency && L<=5;
+        if(cfg.min_frequency || tangent) {
             const char* flag=std::getenv("SUS2_SL_SO2");
             const std::string path=flag && *flag ? flag : "joint";
             const bool joint=path=="joint" || path=="light";
-            if(joint && fold_ok && !cfg.heads && !cfg.focus)ordinary=cfg.min_frequency;
-            if(path=="reference")spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
+            if(joint && fold_ok && !cfg.heads && !cfg.focus)ordinary=tangent?1:cfg.min_frequency;
+            if(path=="reference") {
+                if(!tangent)spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
+            }
             else if(path=="cache" || path=="stream" || path=="frame" || path=="pack" || path=="direct" || joint) {
                 const size_t bytes=(path=="stream" || path=="direct" || path=="light") ? 0 :
                     directional_gate::cache_bytes("SUS2_SL_SO2_MB",2);
@@ -91,6 +98,7 @@ public:
         rot.resize(F);drot.resize(F);p.resize(R);dp.resize(R);
         dv.resize(L*O);
     }
+    int angle_count() const { return local || spectral ? 4 : F; }
     void begin(int count) { if(local)local->begin(count); }
     template<bool back> void edge(int i,int j,const T* y,const T* amp,T* x,
                                   const T* dx,T* dy,double* grad,int slot) {

@@ -282,7 +282,7 @@ template<class T> class LocalSpectralTransport {
 public:
     LocalSpectralTransport(const Layout& cfg,int degrees,int rank,const int* output,
         const double* w,size_t bytes,bool rows,bool pack,bool join):L(degrees),H(L*L),G(rank),O(cfg.channels),
-        B(cfg.sides),first(cfg.min_frequency),source(cfg.source),out(output),budget(bytes),fast_frame(rows),packed(pack),fold(join) {
+        B(cfg.sides),first(cfg.min_frequency ? cfg.min_frequency : 1),source(cfg.source),out(output),budget(bytes),fast_frame(rows),packed(pack),fold(join) {
         if(L>5 || !first || first>=L)throw std::invalid_argument("Invalid lab SO2 angular dimension");
         nq=size_t(B)*G*H; nval=nq+size_t(O)*H;
         dq.resize(nq);dv.resize(nval-nq);
@@ -290,6 +290,7 @@ public:
         nrot=8;
         for(int m=first;m<L;++m) {
             base[m]=nrot;nrot+=(2*m+1)*(2*m+1);init_turns(m);
+            if(!cfg.min_frequency && m>1)continue;
             const Span p={m,int(weights.size()),(L-m)*B*G,(L-m)*O,int(from.size()),int(to.size())};
             spans.push_back(p);
             for(int b=0;b<B;++b)for(int h=m;h<L;++h)for(int g=0;g<G;++g)
@@ -305,6 +306,8 @@ public:
                 }
             }
         }
+        if(weights.size()!=size_t(cfg.turn_size))
+            throw std::invalid_argument("SO(2) channel spans do not match file");
 #if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
         if(packed)pack_channels();
 #endif
