@@ -7,9 +7,9 @@ template<class T> class LocalSpectralTransport {
     const bool source;
     const int* out;
     const size_t budget;
-    const bool fast_frame;
+    const bool fast_frame,packed;
     struct Span { int m,offset,nin,nout,src,dst; };
-    std::vector<int> from, to;
+    std::vector<int> from, to; // Map -m directly. The +m component is 2*m slots later.
     std::vector<Span> spans;
     std::vector<double> weights,scales;
     size_t nq,nval,nrot;
@@ -112,30 +112,144 @@ template<class T> class LocalSpectralTransport {
             }
         }
     }
-    template<bool back> void mix(const T* q,T* v,double* grad) {
-        if(back)std::fill(dq.begin(),dq.end(),T());
-        else std::fill_n(v,nval-nq,T());
-        for(const Span& p:spans) {
-            const int m=p.m;
+#if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
+    // A lane always represents an independent channel. There is no horizontal
+    // reduction: both matrix products visit the contracted index in file order.
+    // Keep component planes separate so Dual does not need type-punning.
+    std::vector<double> transposed;
+    typedef __m256d V4;
+    static V4 madd(V4 w,V4 x,V4 acc) {
+#if defined(__FMA__) && !defined(SUS2_SL_SO2_NO_FMA)
+        return _mm256_fmadd_pd(w,x,acc);
+#else
+        return _mm256_add_pd(_mm256_mul_pd(w,x),acc);
+#endif
+    }
+    static void put(double& x,double v,double) { x=v; }
+    static void put(Dual& x,double v,double d) { x=Dual(v,d); }
+    struct Plane {
+        V4 v,d;
+        Plane():v(_mm256_setzero_pd()),d(_mm256_setzero_pd()) {}
+        explicit Plane(T x):v(_mm256_set1_pd(primal(x))),d(_mm256_set1_pd(rate(x))) {}
+        Plane(const T* q,const int* map) {
+            v=_mm256_setr_pd(primal(q[map[0]]),primal(q[map[1]]),
+                             primal(q[map[2]]),primal(q[map[3]]));
+            d=_mm256_setr_pd(rate(q[map[0]]),rate(q[map[1]]),
+                             rate(q[map[2]]),rate(q[map[3]]));
+        }
+        void store(T* q,const int* map) const {
+            double a[4],b[4];
+            _mm256_storeu_pd(a,v);_mm256_storeu_pd(b,d);
+            for(int k=0;k<4;++k)put(q[map[k]],a[k],b[k]);
+        }
+        void add(V4 w,const Plane& x) {
+            v=madd(w,x.v,v);
+            if(std::is_same<T,Dual>::value)d=madd(w,x.d,d);
+        }
+        // parameter(double) selects the value, parameter(Dual) only the
+        // tangent. In particular, no q.dot * seed.dot term is present.
+        V4 product(const Plane& q) const {
+            if(std::is_same<T,Dual>::value)return madd(v,q.d,_mm256_mul_pd(d,q.v));
+            return _mm256_mul_pd(v,q.v);
+        }
+    };
+    template<int blocks> void push_tile(const Span& p,int u,const T* q,T* v) const {
+        Plane s[blocks],t[blocks];
+        const int* src=from.data()+p.src;
+        const double* w=transposed.data()+p.offset;
+        for(int a=0;a<p.nin;++a) {
+            const int h=src[a];
+            const Plane x(q[h]),y(q[h+2*p.m]);
+            for(int i=0;i<blocks;++i) {
+                const V4 c=_mm256_loadu_pd(w+a*p.nout+u+4*i);
+                s[i].add(c,x); t[i].add(c,y);
+            }
+        }
+        for(int i=0;i<blocks;++i) {
+            const int* dst=to.data()+p.dst+u+4*i;
+            s[i].store(v,dst);
+            t[i].store(v+2*p.m,dst);
+        }
+    }
+    template<bool update> void pull_tiles(const Span p,const T* q,double* grad) {
+        const int* dst=to.data()+p.dst;
+        const double* w=weights.data()+p.offset;
+        const T* seed=dv.data();
+        const double* row_scale=scales.data()+p.dst;
+        for(int a=0;a<=p.nin-4;a+=4) {
+            const int* src=from.data()+p.src+a;
+            Plane ds,dt,x,y;
+            if(update) {
+                x=Plane(q,src); y=Plane(q+2*p.m,src);
+            }
             for(int u=0;u<p.nout;++u) {
-                const int d=to[p.dst+u];
-                const int row=p.offset+u*p.nin;
-                const double* w=weights.data()+row;
-                if(!back) {
+                const int d=dst[u],r=u*p.nin+a;
+                const Plane s(seed[d]),t(seed[d+2*p.m]);
+                const V4 c=_mm256_loadu_pd(w+r);
+                ds.add(c,s); dt.add(c,t);
+                if(update) {
+                    double* g=grad+p.offset+r;
+                    const V4 v=_mm256_add_pd(s.product(x),t.product(y));
+                    const V4 scale=_mm256_set1_pd(row_scale[u]);
+                    _mm256_storeu_pd(g,madd(scale,v,_mm256_loadu_pd(g)));
+                }
+            }
+            ds.store(dq.data(),src); dt.store(dq.data()+2*p.m,src);
+        }
+    }
+    void pack_channels() {
+        transposed.resize(weights.size());
+        for(const Span& p:spans) {
+            for(int u=0;u<p.nout;++u) {
+                for(int a=0;a<p.nin;++a)
+                    transposed[p.offset+a*p.nout+u]=weights[p.offset+u*p.nin+a];
+            }
+        }
+    }
+#endif
+    template<bool back> void mix(const T* q,T* v,double* grad) {
+        // Each active (channel, signed m) belongs to exactly one span.
+        // Inactive v and dq slots are zero at allocation and never written.
+        for(const Span& p:spans) {
+            const int step=2*p.m;
+            const double* w=weights.data()+p.offset;
+            if(!back) {
+                int u=0;
+#if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
+                if(packed) {
+                    for(;u<=p.nout-8;u+=8)push_tile<2>(p,u,q,v);
+                    if(u<=p.nout-4) {push_tile<1>(p,u,q,v);u+=4;}
+                }
+#endif
+                for(;u<p.nout;++u) {
+                    const int d=to[p.dst+u];
                     T s{},t{};
                     for(int a=0;a<p.nin;++a) {
                         const int h=from[p.src+a];
-                        s+=w[a]*q[h-m];t+=w[a]*q[h+m];
+                        const double c=w[u*p.nin+a];
+                        s+=c*q[h];t+=c*q[h+step];
                     }
-                    v[d-m]=s;v[d+m]=t;
-                } else {
-                    const T s=dv[d-m],t=dv[d+m];
-                    const double c=scales[p.dst+u];
-                    for(int a=0;a<p.nin;++a) {
-                        const int h=from[p.src+a];
-                        dq[h-m]+=w[a]*s;dq[h+m]+=w[a]*t;
-                        if(grad)grad[row+a]+=parameter(c*(s*q[h-m]+t*q[h+m]));
+                    v[d]=s;v[d+step]=t;
+                }
+            } else {
+                int a=0;
+#if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
+                if(packed) {
+                    if(grad)pull_tiles<true>(p,q,grad);
+                    else pull_tiles<false>(p,q,nullptr);
+                    a=p.nin-p.nin%4;
+                }
+#endif
+                for(;a<p.nin;++a) {
+                    const int h=from[p.src+a];
+                    T ds{},dt{};
+                    for(int u=0;u<p.nout;++u) {
+                        const int d=to[p.dst+u],r=u*p.nin+a;
+                        const T s=dv[d],t=dv[d+step];
+                        ds+=w[r]*s;dt+=w[r]*t;
+                        if(grad)grad[p.offset+r]+=parameter(scales[p.dst+u]*(s*q[h]+t*q[h+step]));
                     }
+                    dq[h]=ds;dq[h+step]=dt;
                 }
             }
         }
@@ -165,22 +279,23 @@ template<class T> class LocalSpectralTransport {
     }
 public:
     LocalSpectralTransport(const Layout& cfg,int degrees,int rank,const int* output,
-        const double* w,size_t bytes,bool rows):L(degrees),H(L*L),G(rank),O(cfg.channels),
-        B(cfg.sides),first(cfg.min_frequency),source(cfg.source),out(output),budget(bytes),fast_frame(rows) {
+        const double* w,size_t bytes,bool rows,bool pack):L(degrees),H(L*L),G(rank),O(cfg.channels),
+        B(cfg.sides),first(cfg.min_frequency),source(cfg.source),out(output),budget(bytes),fast_frame(rows),packed(pack) {
         if(L>5 || !first || first>=L)throw std::invalid_argument("Invalid lab SO2 angular dimension");
         nq=size_t(B)*G*H; nval=nq+size_t(O)*H;
         dq.resize(nq);dv.resize(nval-nq);
+        weights.reserve(cfg.turn_size);
         nrot=8;
         for(int m=first;m<L;++m) {
             base[m]=nrot;nrot+=(2*m+1)*(2*m+1);init_turns(m);
             const Span p={m,int(weights.size()),(L-m)*B*G,(L-m)*O,int(from.size()),int(to.size())};
             spans.push_back(p);
             for(int b=0;b<B;++b)for(int h=m;h<L;++h)for(int g=0;g<G;++g)
-                from.push_back((b*G+g)*H+h*(h+1));
+                from.push_back((b*G+g)*H+h*(h+1)-m);
             for(int l=m;l<L;++l) {
                 const double c=.5/std::sqrt(double(p.nin))*RDM0Angular::PoleValue(l);
                 for(int o=0;o<O;++o) {
-                    to.push_back(o*H+l*(l+1));scales.push_back(c);
+                    to.push_back(o*H+l*(l+1)-m);scales.push_back(c);
                     for(int a=0;a<p.nin;++a) {
                         const double val=w[weights.size()];
                         weights.push_back(c*val);
@@ -188,6 +303,9 @@ public:
                 }
             }
         }
+#if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
+        if(packed)pack_channels();
+#endif
     }
     // Clear ownership between centers. Excess degree uses recomputation;
     // neither the minimum image nor atom order is assumed.

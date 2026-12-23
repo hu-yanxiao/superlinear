@@ -55,13 +55,15 @@ public:
         if(!B) return;
         if(cfg.min_frequency) {
             const char* flag=std::getenv("SUS2_SL_SO2");
-            const std::string path=flag && *flag ? flag : "frame";
+            const std::string path=flag && *flag ? flag : "pack";
             if(path=="reference")spectral.reset(new SpectralTransport<T>(cfg,L,G,out,theta));
-            else if(path=="cache" || path=="stream" || path=="frame") {
-                const size_t bytes=path=="stream" ? 0 :
+            else if(path=="cache" || path=="stream" || path=="frame" || path=="pack" || path=="direct") {
+                const size_t bytes=(path=="stream" || path=="direct") ? 0 :
                     directional_gate::cache_bytes("SUS2_SL_SO2_MB",2);
-                local.reset(new LocalSpectralTransport<T>(cfg,L,G,out,theta,bytes,path=="frame"));
-            } else throw std::invalid_argument("SUS2_SL_SO2 must be frame, cache, stream or reference");
+                local.reset(new LocalSpectralTransport<T>(cfg,L,G,out,theta,bytes,
+                    path=="frame" || path=="pack" || path=="direct",
+                    path=="pack" || path=="direct"));
+            } else throw std::invalid_argument("SUS2_SL_SO2 must be pack, direct, frame, cache, stream or reference");
         }
         z.resize(size_t(atoms)*F*G); dz.resize(z.size()); rms.resize(size_t(atoms)*L);
         phase.resize(B*L);

@@ -3,6 +3,9 @@
 // Envelope-normalized weight relative to the unmodified radial envelope.
 // At zero coefficients, even the derivative of this ratio is exactly zero.
 // No stored tensors indexed by neighbor pairs.
+#if defined(__AVX2__) && !defined(SUS2_SL_SO2_SCALAR_MIX)
+#include <immintrin.h>
+#endif
 namespace directional_gate {
 inline Dual operator+(Dual a,Dual b) { return {a.value+b.value,a.dot+b.dot}; }
 inline Dual operator-(Dual a,Dual b) { return {a.value-b.value,a.dot-b.dot}; }
