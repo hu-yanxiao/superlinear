@@ -527,7 +527,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"sh-factor-pruning",
 			"readout-mode",
 			"joint-readout",
-			"effect-gate-projection",
+			"effect-gate-projection", "effect-lab",
 			"directional-gate", "directional-terms", "directional-limits", "directional-channels",
 			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 			"adaptive-radial-projection",
@@ -2372,6 +2372,9 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			                  zbl_options.typewise, zbl_options.typewise_factor, zbl_options.radius_table);
 		}
 	}
+	if (opts.count("effect-lab") && (opts.at("effect-lab").empty()
+	    || opts.at("effect-lab")!=mtpr.AttentionLayout().mode))
+		ERROR("Cannot replace the experiment saved in the model. Initialize a new model or convert a copy.");
 	const bool loaded_complete_parameters = mtpr.HasCompleteParameters();
 	if (mtpr.DirectionalChannelsCross()) {
 		if ((opts.count("directional-channels") && opts.at("directional-channels") != "cross")

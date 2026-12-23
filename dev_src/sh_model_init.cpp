@@ -1,4 +1,5 @@
 #include "sh_model_init.h"
+#include "effect_attention.h"
 #include "../src/mlp/directional_options.h"
 #include "../src/model_path.h"
 #include "../src/scaling_initialization.h"
@@ -1652,9 +1653,19 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	    || two_layer_gate_mode != "mu-scalar-full" || two_layer_gate_site_mode != "neighbor"
 	    || multi_layer_gate || two_layer_residual || two_layer_gate_readout || two_layer_gate_edge_l1))
 		ERROR("tanh-gate requires ranked coordination-effect, full scalar neighbor gate without auxiliary heads.");
+	// Branch-local experiments use fail-closed model headers and a separate
+	// parameter block. Never silently activate one on an existing potential.
+	const std::string lab_mode=StringOpt(opts,"effect-lab","");
+	if (opts.count("effect-lab") && (!effect_attention::Layout::valid(lab_mode)
+	    || !channel_cross || !directional || !effect_mix_basis || adaptive_mix_basis
+	    || !sus2::directional::UsesLimits(direction_terms)))
+		ERROR("--effect-lab requires a known experiment, Effect mix-basis, --directional-limits and --directional-channels=cross");
+	const effect_attention::Layout lab(lab_mode,lmax+1,two_layer_gate_k_rank,outer_k_rank);
 	const int cross_count = channel_cross ? CheckedGraphCount({size_t(lmax+1),size_t(kmax),
 		size_t(sus2::directional::Limits::Parse(direction_terms).CrossWidth(two_layer_gate_k_rank))},
 		"Cross-channel directional gate weight count") : 0;
+	if (lab.count()>std::numeric_limits<int>::max()-cross_count)
+		ERROR("Effect experiment parameter count overflow");
 	if (sus2::directional::UsesLimits(direction_terms) && std::ifstream(filename.c_str()).good())
 		ERROR("--directional-limits initialization requires a new output path. Resume an existing model with train");
 	std::ofstream ofs(filename.c_str());
@@ -1674,7 +1685,8 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (outer_k_rank_enabled && outer_same_channel_mode)
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
-	ofs << "version = "
+	if (!lab_mode.empty()) ofs << "version = D4A1." << lab_mode << "\n";
+	else ofs << "version = "
 	    << (channel_cross ? "1.24.0" : direction_joint ? (adaptive_mix_basis ? "1.23.0" : "1.22.0") :
 	        direction_cross ? (adaptive_mix_basis ? "1.21.0" : "1.20.0") :
 	        azimuth ? (adaptive_mix_basis ? "1.19.0" : "1.18.0") : transverse ? (adaptive_mix_basis ? "1.17.0" : "1.16.0") : directional ? (adaptive_mix_basis ? "1.15.0" : "1.14.0") : adaptive_mix_basis ? "1.13.0" : effect_mix_basis ? "1.12.0" : effect_tanh ? "1.11.0" : adaptive_projection == "shared-o" ? "1.10.0" : grouped_outer ? "1.9.0" : (legacy_v18 ? "1.8.0" : (adaptive_v17 ? "1.7.0" : (joint_readout ? "1.6.0" : (adaptive_extended ? "1.5.0" : (tensor_message_lmax > 0 ? "1.4.0" : (readout_mode == "species" ? "1.3.0"
@@ -2134,6 +2146,20 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 			    << "directional_gate_weights = {";
 			for (int i=0; i<count; ++i) ofs << (i ? ", 0" : "0");
 			ofs << "}\n";
+			if (!lab_mode.empty()) {
+				// Hidden maps need independent nonzero initials. The output
+				// map and all other new weights are exactly zero at startup.
+				std::mt19937_64 engine(288);
+				std::normal_distribution<double> gaussian(0.,1./std::sqrt(double(outer_k_rank)));
+				const int start=lab.node_offset(), stop=start+(lab.hidden ? 2*(lab.wbn_size/3) : 0);
+				ofs << "sl_attention_weights = {";
+				for (int k=0;k<lab.count();++k) {
+					if (k) ofs << ", ";
+					if (k>=start && k<stop) ofs << gaussian(engine);
+					else ofs << "0";
+				}
+				ofs << "}\n";
+			}
 		}
 		if (radial_coefficient_gate) {
 			const int adaptive_rows = CheckedGraphCount(
