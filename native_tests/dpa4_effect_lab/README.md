@@ -330,3 +330,13 @@ net force and numerical derivatives. pair_probe.cpp accepts a dataset, frame
 count, repeat count and one or more models of equal cutoff. With zero
 repeats it prints all energy, force and virial values. Otherwise it reports
 timings for cached neighbor lists, after warmup and with cyclic order.
+
+### Composing the two operations
+
+The lab also permits a comparison of complementary operations. twowbn
+and twowbng apply twoway (two ends, first transverse sector), then wbn
+or wbng at the center. sowbng uses sopair (all nonzero sectors) followed
+by wbng. wbngfull evaluates full attention before wbng. In each case
+the edge coefficients precede the site coefficients. Neither operation
+adds another neighbor shell. When using the standard 1.24.0 input as a
+starting point, all four added paths initially have zero amplitude.

@@ -13,7 +13,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbng','wbns','wbnfull','diag','norm','gram','gramo','gramfull','wm1','wm4','wm1full','wm4full','soi','soj','sopair','m2i'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbng','wbns','wbnfull','diag','norm','gram','gramo','gramfull','twowbn','twowbng','sowbng','wbngfull','wm1','wm4','wm1full','wm4full','soi','soj','sopair','m2i'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
     d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
@@ -38,11 +38,16 @@ def add_attention(src, mode, sigma=0.0, seed=271):
     if mode in ('turn','tilt','twoway'):
         if not 2<=l<=7:raise ValueError("Transverse transport requires degree 1 to 6")
         n=(l-1)**2*g*o*(2 if mode=='twoway' else 1)
-    if mode in ('wbn','wbng','wbns','wbnfull'):
+    if mode in ('wbn','wbng','wbns','wbnfull','wbngfull','twowbn','twowbng','sowbng'):
         if not 2<=l<=7:raise ValueError("Local bilinear requires degree 1 to 6")
         pairs=sum((o if mode=='wbns' else o*(o+1)//2 if a==b else o*o)
                    for a in range(l)for b in range(a+1)for d in range(a-b,min(l,a+b+1),2))
-        n=o*pairs+(o*o if mode=='wbng' else 0)+(o*(6+g*(2+g))if mode=='wbnfull' else 0)
+        n=o*pairs+(o*o if mode in ('wbng','wbngfull','twowbng','sowbng') else 0)
+        if mode.endswith('full'):n+=o*(6+g*(2+g))
+        if mode in ('twowbn','twowbng'):n+=2*(l-1)**2*g*o
+        if mode=='sowbng':
+            if l>5:raise ValueError("Bond SO(2) supports degree 1 to 4")
+            n+=2*g*o*sum((l-m)**2 for m in range(1,l))
     if mode in ('diag','norm','gram','gramo','gramfull'):
         width=1 if mode=='norm' else l*o if mode=='diag' else l*o*(o+1)//2
         n=width*(o if mode in ('gramo','gramfull') else l*o)

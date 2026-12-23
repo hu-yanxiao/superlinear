@@ -37,6 +37,7 @@ struct Layout {
                s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
                s=="s5" || s=="near" || s=="s5q" || s=="nearq" ||
                s=="turn" || s=="tilt" || s=="twoway" ||
+               s=="twowbn" || s=="twowbng" || s=="sowbng" || s=="wbngfull" ||
                s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
                s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
@@ -62,11 +63,12 @@ struct Layout {
         }
         if(name=="wm1" || name=="wm1full")hidden=1;
         if(name=="wm4" || name=="wm4full")hidden=4;
-        wbn=hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbng";
+        wbn=bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
             diagonal=name=="wbns";
-            safety=name=="wbng";
+            safety=name=="wbng" || name=="wbngfull" || name=="twowbng" || name=="sowbng";
             long long n=0;
             for(int j=0;j<L;++j)for(int h=0;h<=j;++h)
                 for(int d=j-h;d<L && d<=j+h;d+=2)
@@ -80,26 +82,27 @@ struct Layout {
                     throw std::overflow_error("Wigner channel count overflow");
                 wbn_size=3*L*L*O*hidden;
             }
-            if(name!="wbnfull" && name!="wm1full" && name!="wm4full")return;
+            if(!bond_local && name!="wbngfull" && name!="wbnfull" && name!="wm1full" && name!="wm4full")
+                return;
         }
-        if(name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
+        if(name=="sowbng" || name=="soi" || name=="soj" || name=="sopair" || name=="m2i") {
             min_frequency=name=="m2i"?2:1;
             if(L<=min_frequency || L>5)
                 throw std::invalid_argument("Requested frequency unavailable in degree 1..4 frame table");
-            source=name=="soj" || name=="sopair";
-            sides=name=="sopair"?2:1;
+            source=name=="soj" || name=="sopair" || name=="sowbng";
+            sides=name=="sopair" || name=="sowbng" ? 2 : 1;
             long long n=0;
             for(int m=min_frequency;m<L;++m)n+=1LL*O*sides*(L-m)*(L-m);
-            if(n>std::numeric_limits<int>::max()/G)
+            if(n>(std::numeric_limits<int>::max()-wbn_size)/G)
                 throw std::overflow_error("Bond transport weight count overflow");
             turn_size=int(n*G);return;
         }
-        if (name=="turn" || name=="tilt" || name=="twoway") {
+        if (bond_local || name=="turn" || name=="tilt" || name=="twoway") {
             if (L<2 || L>7) throw std::invalid_argument("Transverse requires degree 1 to 6");
             source=name!="tilt";
-            sides=name=="twoway" ? 2 : 1;
+            sides=bond_local || name=="twoway" ? 2 : 1;
             const long long n=1LL*O*(L-1)*(L-1)*sides;
-            if(n>std::numeric_limits<int>::max()/G)
+            if(n>(std::numeric_limits<int>::max()-wbn_size)/G)
                 throw std::overflow_error("Transverse block size overflow");
             turn_size=int(n*G);return;
         }
@@ -144,8 +147,8 @@ struct Layout {
             throw std::overflow_error("Attention weight count overflow");
         head_size=int(stride);
     }
-    int node_offset() const {return heads*head_size;}
-    int count() const { return node_offset()+rank*paths*channels+focus_size+turn_size+wbn_size+gram_heads*gram_width; }
+    int node_offset() const {return heads*head_size+turn_size;}
+    int count() const { return node_offset()+rank*paths*channels+focus_size+wbn_size+gram_heads*gram_width; }
     int head(int l,int o) const { return resolved ? channels*l+o : o; }
     // Each head stores [radial, key bias, QK bilinear, output gate].
     int output() const { return head_size-receiver; }
