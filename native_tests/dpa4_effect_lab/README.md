@@ -100,3 +100,28 @@ polynomials directly, without this factorization.
 The higher auxiliary orders in the last three lifted modes must be
 reported when comparing cost or angular capacity. They do not change
 the order of the main outer tensor or the original product graph.
+
+## Node coupling
+
+In the spirit of [DPA-4, Eqs. (25)–(26)](https://arxiv.org/html/2606.02419v4#S4.SS2.SSS3),
+the aggregated outer tensor can respond to the full orientation of the
+receiver. Let \(Z\) denote the existing second-layer aggregate, with
+optional attention. Normalize the first operand \(z\) per degree by
+\(\sqrt{0.1+\sum_{gm}z_{gJm}^2/[G(2J+1)]}\), writing the result as \(u\).
+Use one local update before evaluating the original scalar graph
+
+\[
+ Z'_{oD}=Z_{oD}+\frac{1}{2\sqrt G}
+  \sum_{J>0,H,g} W_{JHDo g}[u_{gJ}\otimes Z_{oH}]_D .
+\]
+
+The native real Clebsch–Gordan convention is used with triangle and
+even parity, including \(H=0\) and \(D=0\) where allowed. The degree
+and channel bounds are unchanged. The second operand is always the
+pre-update snapshot. For the first operand use the original inner
+tensor (`cg`) or the outer tensor with \(G=O\) (`cgself`). `cgq` and
+`cgatt` combine `cg` with `qk` and `full`, respectively. Coefficients
+follow the attention block in J,H,D,o,g order. All added coefficients
+start at zero. This is a single on-site bilinear contraction with
+no new edge pass. The reverse pass includes the response of the RMS
+denominator, both tensor operands and the original identity derivative.

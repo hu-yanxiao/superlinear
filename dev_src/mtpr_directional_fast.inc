@@ -568,8 +568,11 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         pair_pass(false);
         bilateral.forward();
     }
-    const bool attention=!dpa_lab_.empty();
-    effect_attention::Flow<double> att(AttentionLayout(),atoms,G,CutOff(),
+    const auto lab=AttentionLayout();
+    const bool attention=lab.heads!=0;
+    effect_attention::Coupling<double> cg(lab,inner,outer,
+        lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
+    effect_attention::Flow<double> att(lab,atoms,G,CutOff(),
         attention ? coeff+AttentionWeightOffset() : nullptr,state,width,inner);
     std::vector<double> joint(joint_readout_graph_.moments_count),djoint(joint.size());
     for (int i=0;i<atoms;++i) {
@@ -714,6 +717,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             }
         }
 
+        if (lab.coupling) cg.forward(local,x.data());
         evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
         if (derive) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
@@ -768,6 +772,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         if (!derive) continue;
 
         reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
+        if (lab.coupling) cg.reverse(local_adj,dx.data(),nullptr);
         for (int e=0;e<nb.count;++e) {
             const double* src=state.data()+size_t(nb.inds[e])*width;
             double* src_adj=adj.data()+size_t(nb.inds[e])*width;

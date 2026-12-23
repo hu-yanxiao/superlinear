@@ -13,7 +13,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
     d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
@@ -24,6 +24,12 @@ def add_attention(src, mode, sigma=0.0, seed=271):
     q=0 if mode=='out' else d
     receiver=0 if mode=='qk' else d
     n=h*(radial+q*(q+1)+receiver)
+    if mode in ('cg','cgself','cgq','cgatt'):
+        if not 2<=l<=7:raise ValueError("Node CG requires degree 1 to 6")
+        paths=sum(len(range(abs(j-b),min(j+b+1,l),2)) for j in range(1,l) for b in range(l))
+        n=o*paths*(o if mode=='cgself' else g)
+        if mode=='cgq':n+=o*(g+1)*g
+        if mode=='cgatt':n+=o*(6+g*(g+2))
     where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
     rng=random.Random(seed)
     w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))

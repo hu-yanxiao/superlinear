@@ -114,3 +114,37 @@
                 accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],t,angles_saved[e*H+l*l+l+m],1.);
         }
     };
+
+    // Tape oracle uses out-of-place degree vectors and normalizes before
+    // the contraction. The same native CG convention fixes basis phases.
+    auto couple_center = [&](int i) {
+        const int r=layout.rank,base=AttentionWeightOffset()+layout.node_offset();
+        const auto& rows=effect_attention::NodeCG::get(L)->blocks;
+        std::vector<int> a(r*H),b(O*H);
+        for(int h=0;h<L;++h) for(int m=-h;m<=h;++m) for(int o=0;o<O;++o)
+            b[o*H+h*h+h+m]=moment[OuterKRank1OuterBasicIndex(o,h,m)];
+        for(int j=1;j<L;++j) {
+            int norm=p.leaf(.1);
+            for (int g=0;g<r;++g) for(int m=-j;m<=j;++m) {
+                const int k=g*H+j*j+j+m;
+                a[k]=layout.self ? b[k] : p.bind(state[size_t(i)*width+k]);
+                accumulate(norm,a[k],a[k],1./(r*(2*j+1)));
+            }
+            const Dual x=p.nodes[norm].x;
+            const double inv=1./std::sqrt(x.value),der=-.5*inv/x.value;
+            const int f=p.leaf({inv,der*x.dot});
+            p.link(f,norm,der,-1.5*der*x.dot/x.value);
+            for(int g=0;g<r;++g) for(int m=-j;m<=j;++m) {
+                int& v=a[g*H+j*j+j+m];v=p.product(v,f);
+            }
+        }
+        int idx=base;
+        for(const auto& block:rows) for(int o=0;o<O;++o) for(int g=0;g<r;++g) {
+            std::vector<int> sums(2*block.D+1);
+            for(const auto& t:block.terms)
+                accumulate(sums[t.d],a[g*H+block.J*block.J+t.j],b[o*H+block.H*block.H+t.h],t.c);
+            const int w=param(idx++);
+            for(int m=-block.D;m<=block.D;++m)
+                accumulate(moment[OuterKRank1OuterBasicIndex(o,block.D,m)],sums[m+block.D],w,.5/std::sqrt(double(r)));
+        }
+    };

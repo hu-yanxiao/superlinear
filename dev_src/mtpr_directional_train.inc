@@ -654,8 +654,11 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     // Only the current center stores edge primals. Retain the two
     // exclusions locally for unmatched images, including periodic i==j.
     const size_t stride=1+H+P+L*O+2*A;
-    const bool attention=!dpa_lab_.empty();
-    effect_attention::Flow<Dual> att(AttentionLayout(),atoms,G,CutOff(),
+    const auto lab=AttentionLayout();
+    const bool attention=lab.heads!=0;
+    effect_attention::Coupling<Dual> cg(lab,inner,outer,
+        lab.coupling ? coeff+AttentionWeightOffset()+lab.node_offset() : nullptr);
+    effect_attention::Flow<Dual> att(lab,atoms,G,CutOff(),
         attention ? coeff+AttentionWeightOffset() : nullptr,state,width,inner);
     std::vector<Dual> edge,seed(P),douter(L*O),drc(A),drs(A);
     for (int i=0;i<atoms;++i) {
@@ -729,7 +732,9 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 }
             }
         }
+        if (lab.coupling) cg.forward(local,x.data());
         readout(i,a);
+        if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if (batched) {
             for (int l=0;l<L;++l) for (int e=0;e<nb.count;++e) {
                 const Dual* angle=edge.data()+stride*e+1+l*l;
