@@ -446,7 +446,10 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         // adjoints as prediction. Retain the separate scalar-tape oracle.
         // Energy-only construction already visits all columns together.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
-        if (atoms>0 && derive && AttentionLayout().count()>0 && J>0
+        // The bare directional checkpoint has the same independent readout
+        // columns as the augmented model. A nonzero attention count is not
+        // required. The initial all-zero directional shortcut stays intact.
+        if (atoms>0 && derive && J>0
             && DirectionalChannelsCross() && !adaptive && !tensor_message_lmax_
             && !TwoLayerGateReadoutEnabled() && !JointReadoutEnabled()
             && !request.penalty && !site_features && !descriptors

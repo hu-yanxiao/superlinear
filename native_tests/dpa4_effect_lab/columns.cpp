@@ -19,7 +19,7 @@ int main(int argc,char**argv){
     const int n=c.size(),m=model.LinearEquationCount();
     const bool fixed=std::stoi(argv[3]),forces=std::stoi(argv[4]),stress=std::stoi(argv[5]);
     if(!forces&&!stress)return 4;
-    if(!model.AttentionLayout().count())return 5;
+    if(!model.DirectionalGateLMax())return 5;
     int types=1;
     for(int i=0;i<n;i++)types=std::max(types,c.type(i)+1);
     for(int i=0;i<types;i++)model.Coeff()[model.LinearCoeffOffset()+i]=i%2?-0.61:1.41;
