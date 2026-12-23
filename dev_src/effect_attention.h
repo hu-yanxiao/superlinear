@@ -11,6 +11,7 @@ struct Layout {
     std::string mode;
     int heads=0, channels=0, features=0, radial=0, receiver=0, query=0, head_size=0;
     int angular=0,bias=0;
+    double envelope=0.;
     bool resolved=false, powers=false, coupling=false, self=false;
     int degree_count=0, rank=0, paths=0;
     bool focus=false,stack=false;
@@ -25,7 +26,8 @@ struct Layout {
         return s=="rb" || s=="qk" || s=="full" || s=="wide" || s=="power" || s=="out" ||
                s=="axis" || s=="lift" || s=="joint" || s=="axisfull" || s=="liftwide" ||
                s=="cg" || s=="cgself" || s=="cgq" || s=="cgatt" ||
-               s=="focus" || s=="allfocus" || s=="stack" || s=="route";
+               s=="focus" || s=="allfocus" || s=="stack" || s=="route" ||
+               s=="s5" || s=="near" || s=="s5q" || s=="nearq";
     }
     Layout(const std::string& name, int L,int G,int O) : mode(name),channels(O) {
         if (name.empty()) return;
@@ -52,22 +54,24 @@ struct Layout {
                 throw std::overflow_error("Node CG block size overflow");
             if (name=="cg" || self) return;
         }
+        if(name=="s5" || name=="s5q") envelope=1.;
+        if(name=="near" || name=="nearq") envelope=1.5;
         const bool local=name=="axis" || name=="lift";
         if (name=="axis" || name=="axisfull") angular=L-1;
         if (name=="lift" || name=="joint" || name=="liftwide") angular=std::min(2*(L-1),6);
         if ((local || name=="joint" || name=="axisfull" || name=="liftwide") && (angular<1 || angular>6))
             throw std::invalid_argument("Axial attention requires 1 to 6 angular degrees");
-        const long long d=(name=="rb" || local) ? 0 : (powers ? 1LL*G*L : G);
+        const long long d=(name=="rb" || name=="s5" || name=="near" || local) ? 0 : (powers ? 1LL*G*L : G);
         const long long h=resolved ? 1LL*L*O : O;
         if (d>46339 || h>std::numeric_limits<int>::max())
             throw std::overflow_error("Attention block size overflow");
         features=int(d);
         heads=int(h);
-        bias=(local || name=="qk" || name=="cgq" || name=="out") ? 0 : 6;
+        bias=(local || envelope || name=="qk" || name=="cgq" || name=="out") ? 0 : 6;
         radial=bias+3*angular;
         query=name=="out" ? 0 : features;
-        receiver=(name=="qk" || name=="cgq") ? 0 : features;
-        const long long stride=radial+receiver+1LL*query*(query+1);
+        receiver=(envelope || name=="qk" || name=="cgq") ? 0 : features;
+        const long long stride=radial+receiver+1LL*query*(query+1)+(envelope ? 1 : 0);
         if (stride*h+1LL*rank*paths*O>std::numeric_limits<int>::max())
             throw std::overflow_error("Attention weight count overflow");
         head_size=int(stride);

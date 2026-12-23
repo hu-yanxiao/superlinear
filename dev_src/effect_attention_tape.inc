@@ -55,6 +55,24 @@
             int f=p.nodes[x].x.value<1. ? p.add(one,p.scale(x,-1.)) : 0;
             f=p.product(f,f);
             norm=p.add(norm,f);
+            int prior=0;
+            if(layout.envelope) {
+                const int a=p.scale(x,layout.envelope);
+                // Deliberately use the expanded polynomial in the oracle.
+                int y=0;
+                if (p.nodes[a].x.value<1.) {
+                    int r5=one;
+                    for(int k=0;k<5;++k)r5=p.product(r5,a);
+                    int t=p.leaf(35.);
+                    for(double c : {-120.,140.,-56.})t=p.add(p.leaf(c),p.product(a,t));
+                    y=p.add(one,p.product(r5,t));
+                }
+                const int g=p.add(p.leaf(.025),p.product(y,y,.975));
+                const Dual v=p.nodes[g].x;
+                const double iv=1./v.value;
+                prior=p.leaf({std::log(v.value),v.dot*iv});
+                p.link(prior,g,iv,-iv*iv*v.dot);
+            }
             if(layout.bias) {
                 b[0]=p.activate(p.add(p.scale(x,4.),p.leaf(-1.44)));
                 for(int n=1;n<layout.bias;++n)
@@ -96,7 +114,10 @@
                     for(int t=0;t<D;++t) accumulate(q,a[t],theta[start+layout.radial+D+t*D+g],invD);
                     accumulate(w,q,j[g],invD);
                 }
-                int y=exponential(p.scale(p.activate(p.scale(w,.25)),4.));
+                int logit=p.scale(p.activate(p.scale(w,.25)),4.);
+                if(layout.envelope)
+                    accumulate(logit,prior,p.activate(p.scale(theta[start+layout.head_size-1],.5)),2.);
+                int y=exponential(logit);
                 v[e*heads+h]=y;
                 accumulate(den[h],f,y,1.);
             }

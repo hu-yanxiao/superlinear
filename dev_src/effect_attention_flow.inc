@@ -24,6 +24,8 @@ inline double squash(double x) { return std::tanh(x); }
 inline Dual squash(Dual x) { const double y=std::tanh(x.value);return {y,(1.-y*y)*x.dot}; }
 inline double positive(double x) { return std::exp(x); }
 inline Dual positive(Dual x) { const double y=std::exp(x.value);return {y,y*x.dot}; }
+inline double logarithm(double x) {return std::log(x);}
+inline Dual logarithm(Dual x) { return {std::log(x.value),x.dot/x.value}; }
 inline double parameter(double x) {return x;}
 inline double parameter(Dual x) {return x.dot;}
 
@@ -41,6 +43,7 @@ template<class T> class Flow : public Layout {
     const size_t width;
     const int* map;
     std::vector<T> node,dnode,invnorm,mag;
+    std::vector<T> taper,dtaper;
     std::vector<T> f,df,basis,dbasis,q,dq,out,invden,act,prob;
     T norm;
     void lift(int i) {
@@ -84,6 +87,7 @@ public:
     void compute(int i,const Neighborhood& nb) {
         const size_t n=nb.count;
         f.resize(n); df.resize(n); dr.resize(n);
+        if (envelope) {taper.resize(n);dtaper.resize(n);}
         basis.resize(n*radial);dbasis.resize(basis.size());
         scale.resize(n*heads); act.resize(scale.size()); prob.resize(scale.size());
         dscale.assign(scale.size(),T(0.));
@@ -94,6 +98,17 @@ public:
         for (size_t e=0;e<n;++e) {
             const T x=invR*radius[e],t=primal(x)<1. ? T(1.)-x : T(0.);
             f[e]=t*t; df[e]=(-2.*invR)*t; norm+=f[e];
+            if(envelope) {
+                // DPA4 S5 (Eq. 53), evaluated in factored form. A positive
+                // floor preserves the direction and all edges of the MLIP.
+                const T r=envelope*x, a=primal(r)<1. ? T(1.)-r : T(0.);
+                const T a2=a*a,b2=r*r;
+                const T y=a2*a2*(T(1.)+r*(T(4.)+r*(T(10.)+r*(T(20.)+35.*r))));
+                const T dy=(-280.*envelope*invR)*b2*b2*a2*a;
+                const T g=T(.025)+.975*y*y;
+                taper[e]=logarithm(g);
+                dtaper[e]=1.95*y*dy*reciprocal(g);
+            }
             if (bias) {
                 const T a=squash(4.*(x-T(.36))), da=(4.*invR)*(T(1.)-a*a);
                 T y=1.,dy=0.,b=a,db=da;
@@ -127,7 +142,9 @@ public:
                 for(int j=0;j<radial;++j) s+=p[j]*basis[e*radial+j];
                 for(int j=0;j<query;++j) s+=q[h*query+j]*src[j];
                 act[u]=squash(.25*s);
-                prob[u]=positive(4.*act[u]);
+                T logit=4.*act[u];
+                if(envelope) logit+=2.*std::tanh(.5*p[head_size-1])*taper[e];
+                prob[u]=positive(logit);
                 invden[h]+=f[e]*prob[u];
             }
         }
@@ -152,7 +169,14 @@ public:
             for(int h=0;h<heads;++h) {
                 const size_t u=e*heads+h;
                 const T t=prob[u]*invden[h];
-                const T a=(dscale[u]*scale[u]-ds[h]*f[e]*t)*(T(1.)-act[u]*act[u]);
+                const T dp=dscale[u]*scale[u]-ds[h]*f[e]*t;
+                const T a=dp*(T(1.)-act[u]*act[u]);
+                if(envelope) {
+                    const int ix=(h+1)*head_size-1;
+                    const double s=std::tanh(.5*theta[ix]);
+                    if(grad)grad[ix]+=parameter((1.-s*s)*dp*taper[e]);
+                    else grad_r+=2.*s*dp*dtaper[e];
+                }
                 grad_f+=ds[h]*(invnorme-t);
                 const double* p=theta+h*head_size;
                 for(int j=0;j<radial;++j) {

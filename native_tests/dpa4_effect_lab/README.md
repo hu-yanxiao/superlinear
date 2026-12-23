@@ -149,3 +149,17 @@ The output is
 both matrices. Each matrix is stored in row-major order, W followed
 by B if both exist. The channel shares its weight across all m. All
 gains are bounded. Zero parameters produce the original amplitude.
+
+## Smooth logit bias
+
+The two one-parameter-per-head variants replace the general radial
+polynomial by a smooth radial bias. Let \(x=\nu r/R\) with
+\(\nu=1\) in `s5` or 1.5 in `near`. Use the
+[cutoff polynomial of DPA-4, Eq. (53)](https://arxiv.org/html/2606.02419v4)
+\(s_5=(1-x)^4_+(1+4x+10x^2+20x^3+35x^4)\).
+Add \(2\tanh(\xi_a/2)\log(0.025+0.975s_5^2)\) to the bounded score
+before taking its exponential. A positive floor ensures that all
+neighbors still contribute at the model's original cutoff. The cutoff
+in v and the relative normalization are unchanged. The new weight is
+last in each head. The variants `s5q` and `nearq` include the source
+and receiver-source terms from `qk`.

@@ -13,7 +13,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         return values[0]
     if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
         raise ValueError('requires Effect mix-basis 1.24.0')
-    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route'):
+    if mode not in ('rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
     d=0 if mode in ('rb','axis','lift') else (l*g if mode=='power' else g)
@@ -34,6 +34,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         if mode!='stack' and o<2:raise ValueError("Focus competition requires multiple channels")
         n=0 if mode=='stack' else o*o*(1 if mode=='focus' else l)
         if mode in ('stack','route'):n+=o*l*l
+    if mode in ('s5','near','s5q','nearq'):n=o*(1+(g*(g+1) if mode.endswith('q') else 0))
     where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
     rng=random.Random(seed)
     w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))
