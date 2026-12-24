@@ -11,8 +11,12 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         if len(values)!=1:
             raise ValueError('missing or repeated '+key)
         return values[0]
-    if field('version')!='1.24.0' or field('outer_radial_mode')!='effect-mix-basis':
-        raise ValueError('requires Effect mix-basis 1.24.0')
+    plain = field('version')=='1.12.0' and mode=='wbn'
+    if (field('version')!='1.24.0' and not plain) or field('outer_radial_mode')!='effect-mix-basis':
+        raise ValueError('requires Effect mix-basis 1.24.0 or 1.12.0 for wbn')
+    if plain and (not 1 <= int(field('sh_l_max')) <= 4 or any(
+            s.lstrip().startswith(('directional_gate_', 'sl_attention_')) for s in lines)):
+        raise ValueError('invalid plain WBN base')
     if mode not in ('rms','wbnrms','wbngrms','wbnrmsfull','rb','qk','full','wide','power','out','axis','lift','joint','axisfull','liftwide','cg','cgself','cgq','cgatt','focus','allfocus','stack','route','s5','near','s5q','nearq','turn','tilt','twoway','wbn','wbnz','wbnzx','wbng','wbns','wbnfull','diag','norm','gram','gramo','gramfull','twowbn','twowbng','sowbn','sowbng','wbngfull','wm1','wm4','wm1full','wm4full','soi','soj','sopair','m2i'):
         raise ValueError('unknown ablation')
     l,g,o=int(field('sh_l_max'))+1,int(field('two_layer_gate_k_rank')),int(field('outer_k_rank'))
@@ -66,7 +70,8 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         if not 2<=l<=7:raise ValueError("Wigner block requires degree 1 to 6")
         span=l*l*o*int(mode[2])
         n=(n if mode.endswith('full') else 0)+3*span
-    where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()=='directional_gate_weights')
+    anchor='two_layer_gate_radial_mixing_coeffs' if plain else 'directional_gate_weights'
+    where=next(i for i,s in enumerate(lines) if s.partition('=')[0].strip()==anchor)
     rng=random.Random(seed)
     w=', '.join(format(rng.gauss(0,sigma),'.17g') if sigma else '0' for _ in range(n))
     if span:
@@ -77,7 +82,7 @@ def add_attention(src, mode, sigma=0.0, seed=271):
         rng=random.Random(seed)
         w=', '.join(format(v+(rng.gauss(0,sigma) if sigma else 0.),'.17g') for v in weights)
     lines.insert(where+1,'sl_attention_weights = {'+w+'}')
-    lines[1]='version = D4A1.'+mode
+    lines[1]='version = D4A1.wbn_plain' if plain else 'version = D4A1.'+mode
     return '\n'.join(lines)+'\n'
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)

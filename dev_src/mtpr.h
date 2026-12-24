@@ -1094,6 +1094,8 @@ public:
 	void WriteMTPBasis(std::ofstream& ofs);		// Write MTP basis for file
 
 	void Load(const std::string& filename) override;
+    // Only a training command may explicitly zero-extend an existing potential.
+    void LoadForTraining(const std::string& filename, bool add_wbn);
 	void Save(const std::string& filename) override;
         void Save_2(const std::string& filename);
 	void RadialCoeffsInit(std::ifstream& ifs_rad);
@@ -1133,6 +1135,10 @@ public:
 	int DirectionalChannelWidth() const { return directional_channel_width_; }
 	const std::string& DirectionalGateLimits() const { return directional_gate_limits_; }
 	int DirectionalGateLMax() const { return directional_gate_l_max_; }
+    // Site WBN lives after the outer moments. Its existence is independent of
+    // the edge response. Never fake nonzero angular limits to select this path.
+    bool NeedsOuterUpdate() const { return DirectionalGateLMax() || !dpa_lab_.empty(); }
+    bool SiteOnlyWBN() const { return !DirectionalGateLMax() && dpa_lab_=="wbn"; }
 	bool DirectionalGateJoint() const { return directional_gate_joint_; }
 	bool DirectionalGateCross() const { return directional_gate_cross_; }
 	bool DirectionalGateAzimuth() const { return directional_gate_azimuth_; }
@@ -1977,7 +1983,7 @@ public:
 								regression_coeffs[TwoLayerGateBodyMixWeightOffset() + i] =
 									two_layer_gate_body_mix_weights_[i];
 						}
-					if (DirectionalGateLMax()) {
+					if (NeedsOuterUpdate()) {
 						const int first = DirectionalGateWeightOffset();
 						const int count = DirectionalStorageCount();
 						if (static_cast<int>(old_coeffs.size()) == expected_new_size)

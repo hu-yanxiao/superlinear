@@ -1297,7 +1297,7 @@ void MLMTPR::RefreshFastSHCaches()
 	if (FastSHDisabledByEnv() || !is_sh_potential_ || p_RadialBasis == nullptr
         || EffectGateTanhProjection()
         || OuterUsesAdaptiveRadialCoefficients() || OuterUsesPureRadialMatrix()
-        || DirectionalGateLMax() || JointReadoutEnabled() || tensor_message_lmax_
+        || NeedsOuterUpdate() || JointReadoutEnabled() || tensor_message_lmax_
         || TwoLayerGateReadoutEnabled() || TwoLayerResidualEnabled()
         || TwoLayerGateRadialMixingEnabled() || TwoLayerGateEdgeL1Enabled()
         || multi_layer_gate_enabled_ || RDM0Angular::Enabled()

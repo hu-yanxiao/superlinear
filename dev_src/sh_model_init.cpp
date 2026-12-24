@@ -1656,10 +1656,12 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	// Branch-local experiments use fail-closed model headers and a separate
 	// parameter block. Never silently activate one on an existing potential.
 	const std::string lab_mode=StringOpt(opts,"effect-lab","");
+	const bool plain_wbn=lab_mode=="wbn" && !directional;
 	if (opts.count("effect-lab") && (!effect_attention::Layout::valid(lab_mode)
-	    || !channel_cross || !directional || !effect_mix_basis || adaptive_mix_basis
-	    || !sus2::directional::UsesLimits(direction_terms)))
-		ERROR("--effect-lab requires a known experiment, Effect mix-basis, --directional-limits and --directional-channels=cross");
+	    || !effect_mix_basis || adaptive_mix_basis
+	    || (plain_wbn ? (lmax<1 || lmax>4) :
+	        (!channel_cross || !directional || !sus2::directional::UsesLimits(direction_terms)))))
+		ERROR("--effect-lab=wbn supports plain Effect mix-basis L=1..4 or cross directional Effect. Other experiments require cross directional Effect.");
 	const effect_attention::Layout lab(lab_mode,lmax+1,two_layer_gate_k_rank,outer_k_rank);
 	const int cross_count = channel_cross ? CheckedGraphCount({size_t(lmax+1),size_t(kmax),
 		size_t(sus2::directional::Limits::Parse(direction_terms).CrossWidth(two_layer_gate_k_rank))},
@@ -1685,7 +1687,8 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (outer_k_rank_enabled && outer_same_channel_mode)
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
-	if (!lab_mode.empty()) ofs << "version = D4A1." << lab_mode << "\n";
+	if (plain_wbn) ofs << "version = D4A1.wbn_plain\n";
+	else if (!lab_mode.empty()) ofs << "version = D4A1." << lab_mode << "\n";
 	else ofs << "version = "
 	    << (channel_cross ? "1.24.0" : direction_joint ? (adaptive_mix_basis ? "1.23.0" : "1.22.0") :
 	        direction_cross ? (adaptive_mix_basis ? "1.21.0" : "1.20.0") :
@@ -2146,20 +2149,20 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 			    << "directional_gate_weights = {";
 			for (int i=0; i<count; ++i) ofs << (i ? ", 0" : "0");
 			ofs << "}\n";
-			if (!lab_mode.empty()) {
-				// Hidden maps need independent nonzero initials. The output
-				// map and all other new weights are exactly zero at startup.
-				std::mt19937_64 engine(288);
-				std::normal_distribution<double> gaussian(0.,1./std::sqrt(double(outer_k_rank)));
-				const int start=lab.node_offset(), stop=start+(lab.hidden ? 2*(lab.wbn_size/3) : 0);
-				ofs << "sl_attention_weights = {";
-				for (int k=0;k<lab.count();++k) {
-					if (k) ofs << ", ";
-					if (k>=start && k<stop) ofs << gaussian(engine);
-					else ofs << "0";
-				}
-				ofs << "}\n";
+		}
+		if (!lab_mode.empty()) {
+			// Hidden maps need independent nonzero initials. The output
+			// map and all other new weights are exactly zero at startup.
+			std::mt19937_64 engine(288);
+			std::normal_distribution<double> gaussian(0.,1./std::sqrt(double(outer_k_rank)));
+			const int start=lab.node_offset(), stop=start+(lab.hidden ? 2*(lab.wbn_size/3) : 0);
+			ofs << "sl_attention_weights = {";
+			for (int k=0;k<lab.count();++k) {
+				if (k) ofs << ", ";
+				if (k>=start && k<stop) ofs << gaussian(engine);
+				else ofs << "0";
 			}
+			ofs << "}\n";
 		}
 		if (radial_coefficient_gate) {
 			const int adaptive_rows = CheckedGraphCount(

@@ -357,7 +357,9 @@ bool MLMTPR::UseStreamedMix(bool training) const
         if (training || !flag || std::strcmp(flag,"1")) return false;
     } else if (!TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()) return false;
     const char* mode=std::getenv("SUS2_SL_STREAM_MIX");
-    return !mode || std::strcmp(mode,"0");
+    // The older fallback predates the site update. With J=0 WBN still
+    // requires the outer site evaluator even if ordinary streaming is disabled.
+    return SiteOnlyWBN() || !mode || std::strcmp(mode,"0");
 }
 
 // For a fixed linear head problem h = h_scalar + B D. At B=0 its
@@ -365,7 +367,7 @@ bool MLMTPR::UseStreamedMix(bool training) const
 // d/dB, so only the linear component builders may use this shortcut.
 bool MLMTPR::NeedsDirectionalLinearComponents() const
 {
-    if (!DirectionalGateLMax()) return false;
+    if (!NeedsOuterUpdate()) return false;
     if (!is_sh_potential_ || !EffectUsesMixBasis() || !TwoLayerGateEnabled()
         || TwoLayerResidualEnabled() || TwoLayerGateEdgeL1Enabled()
         || MultiLayerGateEnabled() || TwoLayerGateReadoutEnabled()
@@ -449,8 +451,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         // The bare directional checkpoint has the same independent readout
         // columns as the augmented model. A nonzero attention count is not
         // required. The initial all-zero directional shortcut stays intact.
-        if (atoms>0 && derive && J>0
-            && DirectionalChannelsCross() && !adaptive && !tensor_message_lmax_
+        if (atoms>0 && derive && (SiteOnlyWBN() || (J>0 && DirectionalChannelsCross())) && !adaptive && !tensor_message_lmax_
             && !TwoLayerGateReadoutEnabled() && !JointReadoutEnabled()
             && !request.penalty && !site_features && !descriptors
             && cols==species_count+(species ? species_count : 1)*alpha_scalar_moments
@@ -482,7 +483,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         cfg.type_mean.assign(cfg.unique_elems.size(),0.0);
         // Keep the tape available as a numerical oracle for prediction.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
-        if (!J || !reference || std::strcmp(reference,"1")!=0) {
+        if ((!J && !SiteOnlyWBN()) || !reference || std::strcmp(reference,"1")!=0) {
             PredictDirectionalGate(cfg,neighborhoods,forces,stress,request.fused_gate_x);
             return;
         }

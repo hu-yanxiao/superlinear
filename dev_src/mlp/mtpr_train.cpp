@@ -2307,11 +2307,12 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		mtpr.SetScalingShiftRange(s_range.first, s_range.second);
 	for (int i = 0; i < end; i++) {
 		try {
-			mtpr.Load(args[0]);
+			mtpr.LoadForTraining(args[0], opts.count("effect-lab") && opts.at("effect-lab")=="wbn");
 			end = 1;
 		}
 		catch (MlipException& exp) {
 			std::cout << exp.What() << std::endl;
+			if (i==9 || opts.count("effect-lab")) throw;
 			end = 10;
 		}
 	}
