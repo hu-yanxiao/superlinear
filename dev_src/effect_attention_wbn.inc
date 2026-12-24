@@ -5,6 +5,8 @@ struct PairCG {
     struct Index { int start1,start2,row,offset; };
     std::vector<Index> indices;
     std::vector<NodeCG::Block> rows;
+    std::vector<NodeCG::Block> third;
+    bool cross=false;
     std::vector<double> factor;
     int block=0;
     PairCG(const Layout& lab,int L,int O) {
@@ -26,6 +28,19 @@ struct PairCG {
         }
         for(double& f:factor)f=1./std::sqrt(f);
         if(block!=lab.pair_size)throw std::logic_error("Inconsistent on-site weight table");
+        if(lab.trilinear) {
+            // Ordered B_lambda x Z_J paths. The scalar B leg is included.
+            cross=lab.trilinear_cross;
+            for(int j=0;j<L;++j) {
+                NodeCG::Block scalar{0,j,j,{}};
+                for(int m=0;m<=2*j;++m)scalar.terms.push_back({0,m,m,1.});
+                third.push_back(std::move(scalar));
+            }
+            for(const auto& row:NodeCG::get(L)->blocks)
+                if(row.J<=2)third.push_back(row);
+            if(block+int(third.size())*O*(cross ? O : 1)!=lab.wbn_size)
+                throw std::logic_error("Inconsistent B x Z weight table");
+        }
     }
 };
 template<class T> class Bilinear {
@@ -73,8 +88,50 @@ template<class T> class Bilinear {
         }
     }
     std::vector<T> u,du,inv,g,dg,inc,dinc;
+    std::vector<T> original,doriginal;
     double invO;
     static int id(int d,int o,int O){return d*d*O+(2*d+1)*o;}
+
+    // Mix the raw Z channels before contracting with B. Each B and all
+    // of Z are snapshots, so the cubic output cannot feed another path.
+    // For reverse, x still holds the unmodified incoming adjoint.
+    template<bool backward> void third_pass(T* x,double* grad) {
+        int offset=plan.block;
+        if(backward)std::fill(doriginal.begin(),doriginal.end(),T(0.));
+        for(const auto& row:plan.third)for(int o=0;o<O;++o) {
+            const int start=plan.cross ? 0 : o, stop=plan.cross ? O : o+1;
+            const int width=2*row.H+1;
+            T mix[13]={},dmix[13]={};
+            for(int c=start;c<stop;++c) {
+                const double p=w[offset+c-start];
+                const T* z=&original[id(row.H,c,O)];
+                for(int m=0;m<width;++m)mix[m]+=p*z[m];
+            }
+            T* y=x+output[row.D*O+o];
+            const T* b=&inc[id(row.J,o,O)];
+            if(backward) {
+                T* db=&dinc[id(row.J,o,O)];
+                for(const auto& t:row.terms) {
+                    const T seed=t.c*y[t.d];
+                    db[t.j]+=seed*mix[t.h];
+                    dmix[t.h]+=seed*b[t.j];
+                }
+                for(int c=start;c<stop;++c) {
+                    const int k=offset+c-start;
+                    const int z=id(row.H,c,O);
+                    T dp=0.;
+                    for(int m=0;m<width;++m) {
+                        doriginal[z+m]+=w[k]*dmix[m];
+                        if(grad)dp+=dmix[m]*original[z+m];
+                    }
+                    if(grad)grad[k]+=parameter(dp);
+                }
+            } else {
+                for(const auto& t:row.terms)y[t.d]+=t.c*b[t.j]*mix[t.h];
+            }
+            offset+=stop-start;
+        }
+    }
 public:
     Bilinear(const Layout& cfg,int degrees,const std::vector<int>& out,const double* weights):
         L(degrees),O(cfg.channels),gate(cfg.safety),output(out.data()),w(weights),
@@ -88,6 +145,10 @@ public:
         u.resize(size_t(L)*L*O);du.resize(u.size());inv.resize(L);
         g.resize(O,T(1.));dg.resize(O);
         inc.resize(u.size());dinc.resize(u.size());
+        if(cfg.trilinear) {
+            original.resize(u.size());
+            doriginal.resize(u.size());
+        }
     }
     void forward(T* x){
         std::fill(inc.begin(),inc.end(),T(0.));
@@ -99,6 +160,8 @@ public:
                 u[id(j,o,O)+m]=v;
                 s+=k*v*v;
             }
+            if(!plan.third.empty())
+                std::copy(u.begin()+j*j*O,u.begin()+(j+1)*(j+1)*O,original.begin()+j*j*O);
             inv[j]=reciprocal(root(s));
             for(int r=j*j*O;r<(j+1)*(j+1)*O;++r)u[r]=u[r]*inv[j];
         }
@@ -120,6 +183,7 @@ public:
         }
         for(int d=0;d<L;++d)for(int o=0;o<O;++o)for(int m=0;m<=2*d;++m)
             x[output[d*O+o]+m]+=g[o]*inc[id(d,o,O)+m];
+        if(!plan.third.empty())third_pass<false>(x,nullptr);
     }
     void finish(double* grad) {
         if(chi && !deffective.empty())fold<true>(grad);
@@ -136,6 +200,12 @@ public:
             const T seed=dx[output[d*O+o]+m];
             dinc[k]=seed*g[o];
             if(gate)dg[o]+=seed*inc[k];
+        }
+        if(!plan.third.empty()) {
+            third_pass<true>(dx,grad);
+            // The third leg bypasses the WBN RMS normalization.
+            for(int j=0;j<L;++j)for(int o=0;o<O;++o)for(int m=0;m<=2*j;++m)
+                dx[output[j*O+o]+m]+=doriginal[id(j,o,O)+m];
         }
         if(gate)for(int o=0;o<O;++o) {
             const T dt=invO*dg[o]*g[o]*(T(2.)-g[o]);

@@ -2618,7 +2618,7 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"Options: --scaling-map=K|L|LK|pair (default=LK),\n"
 				"         --effect-gate-projection=linear|tanh-gate (coordination-effect only; default=linear),\n"
 				"         --directional-gate[=D|T|A|X|P] (Effect through X by default),\n"
-				"         --effect-lab=<mode> (branch-only Effect mix-basis experiment, e.g. wbn, wbng, wbnfull, full),\n"
+				"         --effect-lab=<mode> (branch-only Effect mix-basis experiment, e.g. wbn, wbnz, wbnzx, wbng, wbnfull, full),\n"
 				"         --directional-channels=same|cross (default same, cross writes 1.24.0 unless --effect-lab is set),\n"
 				"         --directional-limits=s|J,H,lambda (Effect joint topology, repeat when fitting),\n"
 				"         --directional-terms=D,X (allocate topology for a subset, repeat when fitting),\n"

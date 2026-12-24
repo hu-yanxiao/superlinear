@@ -17,6 +17,7 @@ struct Layout {
     int sides=0,turn_size=0,min_frequency=0;
     bool source=false;
     bool wbn=false, diagonal=false, safety=false;
+    bool trilinear=false, trilinear_cross=false;
     int pair_size=0,wbn_size=0,hidden=0,rms_size=0;
     int gram_width=0,gram_heads=0;
     bool gram_diag=false,gram_shared=false,gram_local=false;
@@ -41,6 +42,7 @@ struct Layout {
                s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
                s=="rms" || s=="wbnrms" || s=="wbngrms" || s=="wbnrmsfull" ||
                s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
+               s=="wbnz" || s=="wbnzx" ||
                s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
                s=="soi" || s=="soj" || s=="sopair" || s=="m2i";
     }
@@ -71,9 +73,13 @@ struct Layout {
         if(name=="wm1" || name=="wm1full")hidden=1;
         if(name=="wm4" || name=="wm4full")hidden=4;
         const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbn" || name=="sowbng";
-        wbn=rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        trilinear_cross=name=="wbnzx";
+        trilinear=trilinear_cross || name=="wbnz";
+        wbn=trilinear || rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
+            if(1LL*O*O>std::numeric_limits<int>::max())
+                throw std::overflow_error("Local pair channels too large");
             diagonal=name=="wbns";
             safety=name=="wbngrms" || name=="wbng" || name=="wbngfull" || name=="twowbng" || name=="sowbng";
             long long n=0;
@@ -84,6 +90,16 @@ struct Layout {
                 throw std::overflow_error("Local pair weights too large");
             pair_size=int(n*O);
             wbn_size=pair_size+(safety?O*O:0);
+            if(trilinear) {
+                // P[lambda,J,d,o,(c)] follows the unmodified WBN array.
+                long long extra=0;
+                for(int lam=0;lam<L && lam<=2;++lam)for(int j=0;j<L;++j)
+                    for(int d=std::abs(lam-j);d<L && d<=lam+j;d+=2)
+                        extra+=1LL*O*(trilinear_cross ? O : 1);
+                if(extra>std::numeric_limits<int>::max()-wbn_size)
+                    throw std::overflow_error("Local trilinear weights too large");
+                wbn_size+=int(extra);
+            }
             if(hidden) {
                 if(3LL*L*L*O*hidden>std::numeric_limits<int>::max())
                     throw std::overflow_error("Wigner channel count overflow");

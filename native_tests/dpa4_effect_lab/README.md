@@ -437,3 +437,52 @@ the singular values of that normalized matrix. This compares local
 directions in the physical coefficient space on the sampled rows. The
 result is conditional on the operating point, units and numerical cutoff.
 It does not measure test error or establish a function class theorem.
+
+### Reusing the bilinear output
+
+The site update is applied once, before scalar contractions. For degree \(j\)
+normalize the input \(Z_{ajm}\) by
+\(\sqrt{1/4+\operatorname{mean}_{a,m} Z_{ajm}^2}\) to get \(U_{ajm}\).
+The full WBN result before adding the residual is
+\[
+ B_{od}=\frac{1}{\sqrt{N_d}}\sum_{j,h,a,b} W_{jhdabo}
+       [U_{aj}\otimes U_{bh}]_d.
+\]
+The sum takes \(j\ge h\) and includes all input channels for \(j>h\).
+For \(j=h\), take \(b\le a\). \(N_d\) counts the included channel pairs
+with multiplicity over paths for output degree \(d\).
+
+In both trilinear modes the new output is \(Z+B+C\), with
+\[
+ C_{o\ell}=\sum_{\lambda,J,c}P_{\lambda J\ell oc}
+             [B_{o\lambda}\otimes Z_{cJ}]_\ell .
+\]
+Use the same snapshot of the original, unnormalized \(Z\) throughout.
+The existing scale of \(B\) is retained. The second coupling has no extra
+path-count factor. No additional edges or repeated application of the
+residual are needed. The two arguments of this coupling have different
+roles, so there is no exchange reduction. Both couplings enforce the
+triangle inequalities and even total angular degree.
+
+The new coefficients follow WBN in native order. Traverse \(\lambda\)
+from 0 to \(\min(2,L)\), then \(J=0,\ldots,L\), then \(\ell\) in
+ascending steps of two starting at \(|\lambda-J|\) through
+\(\min(L,\lambda+J)\), and finally \(o\) then \(c\). The appended
+block has 17 paths at \(L=3\).
+
+* **wbnz** uses \(c=o\) only. It adds 68 weights at \(O=4,L=3\).
+* **wbnzx** uses all \(c\) with \(c\) changing fastest. It adds 272
+  weights at the same size.
+
+Setting \(P=0\) recovers the underlying WBN model. Starting with both
+blocks zero also makes the first gradient with respect to \(P\) zero.
+Check activation after updating WBN. The adjoint for \(B\) includes
+the direct residual and the first argument of the second coupling.
+The original \(Z\) receives its direct gradient, the second argument
+gradient and both normalized bilinear argument gradients. Check mixed
+parameter and coordinate derivatives with both blocks nonzero.
+
+Run `python -B wbnz_check.py --pt /path/to/SUS2-SH-PyTorch` with
+a matching experimental PT tree and a C++ compiler. The reference
+uses independent autodiff on synthetic inputs. The two native paths
+include the streamlined evaluator and the training tape.

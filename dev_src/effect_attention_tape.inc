@@ -302,14 +302,27 @@
             }
         }
     };
+    // Construct the oracle's ordered CG tables once per configuration.
+    std::vector<effect_attention::NodeCG::Block> bz_rows;
+    if(layout.trilinear)for(int lam=0;lam<=2 && lam<L;++lam)for(int j=0;j<L;++j)
+        for(int d=std::abs(lam-j);d<L && d<=lam+j;d+=2) {
+            effect_attention::NodeCG::Block row{lam,j,d,{}};
+            for(int a=-lam;a<=lam;++a)for(int b=-j;b<=j;++b)for(int m=-d;m<=d;++m) {
+                const double cg=GateUpgradeRealCGCoeff(lam,a,j,b,d,m);
+                if(cg!=0.)row.terms.push_back({lam+a,j+b,d+m,cg});
+            }
+            bz_rows.push_back(std::move(row));
+        }
     auto wigner_center = [&]() {
         int base=AttentionWeightOffset()+layout.node_offset();
         std::vector<int> u(H*O),npaths(L),gain(O,p.leaf(1.));
+        std::vector<int> original(layout.trilinear ? H*O : 0),inc(original.size());
         for(int j=0;j<L;++j) {
             int s=p.leaf(.25);
             for(int a=0;a<O;++a) for(int m=-j;m<=j;++m) {
                 const int t=moment[OuterKRank1OuterBasicIndex(a,j,m)];
                 u[a*H+j*j+j+m]=t;
+                if(layout.trilinear)original[a*H+j*j+j+m]=t;
                 accumulate(s,t,t,1./(O*(2*j+1)));
             }
             const Dual x=p.nodes[s].x;
@@ -369,8 +382,11 @@
                 accumulate(z[t.d],u[a*H+j*j+t.j],u[b*H+h*h+t.h],t.c);
             for(int o=0;o<O;++o) {
                 int w=p.product(gain[o],param(base++));
-                for(int m=-d;m<=d;++m)
-                    accumulate(moment[OuterKRank1OuterBasicIndex(o,d,m)],w,z[m+d],1./std::sqrt(double(npaths[d])));
+                for(int m=-d;m<=d;++m) {
+                    int& dst=layout.trilinear ? inc[o*H+d*d+d+m]
+                                               : moment[OuterKRank1OuterBasicIndex(o,d,m)];
+                    accumulate(dst,w,z[m+d],1./std::sqrt(double(npaths[d])));
+                }
             }
         };
         for(int a=0;a<O;++a)for(int b=layout.diagonal?a:0;b<=a;++b)
@@ -382,6 +398,28 @@
             }
         if(base!=AttentionWeightOffset()+layout.node_offset()+layout.pair_size)
             throw std::logic_error("Incorrect bilinear pair count");
+        if(layout.trilinear) {
+            for(int o=0;o<O;++o)for(int d=0;d<L;++d)for(int m=-d;m<=d;++m) {
+                const int k=o*H+d*d+d+m;
+                moment[OuterKRank1OuterBasicIndex(o,d,m)]=p.add(original[k],inc[k]);
+            }
+            // Oracle forms a separate angular product for every ordered (o,c).
+            // No channel folding, normalized Z or extra path scaling.
+            for(const auto& row:bz_rows) {
+                const int lam=row.J,j=row.H,d=row.D;
+                for(int o=0;o<O;++o)for(int c=0;c<O;++c) {
+                    if(!layout.trilinear_cross && c!=o)continue;
+                    int product[13]={};
+                    for(const auto& t:row.terms)
+                        accumulate(product[t.d],inc[o*H+lam*lam+t.j],original[c*H+j*j+t.h],t.c);
+                    const int w=param(base++);
+                    for(int m=-d;m<=d;++m)
+                        accumulate(moment[OuterKRank1OuterBasicIndex(o,d,m)],w,product[d+m],1.);
+                }
+            }
+            if(base!=AttentionWeightOffset()+layout.node_offset()+layout.wbn_size)
+                throw std::logic_error("Incorrect trilinear weight count");
+        }
     };
 
     auto rms_center = [&]() {

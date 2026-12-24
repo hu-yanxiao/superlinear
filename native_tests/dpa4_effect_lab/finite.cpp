@@ -63,6 +63,9 @@ int main(int argc,char**argv) {
     if(copy.CoeffCount()!=m.CoeffCount()) return 24;
     auto cloned=c; copy.CalcEFS(cloned);match(cloned);
     const auto layout=copy.AttentionLayout();
+    if(layout.mode!=m.AttentionLayout().mode || layout.count()!=m.AttentionLayout().count())return 53;
+    if(layout.trilinear)for(int k=0;k<layout.count();++k)
+        oracle.add(copy.Coeff()[copy.AttentionWeightOffset()+k],m.Coeff()[m.AttentionWeightOffset()+k]);
     if(layout.hidden) {
         const int regular=copy.DirectionalGateWeightOffset();
         const int extras=copy.AttentionWeightOffset();
@@ -144,12 +147,17 @@ int main(int argc,char**argv) {
     double norm=0.;
     for(int k=beg;k<beg+count;++k)norm+=g[k]*g[k];
     if(count>0 && !(norm>0.))return 30;
-    for(int j=0;j<24;++j) {
+    for(int j=0;j<(layout.trilinear ? 29 : 24);++j) {
         double dot=0.;
         for(int k=0;k<n;++k) {
             u[k]=j<10 ? gauss(rand)/sqrt(n) : (k==n-1-(j-10)?1.:0.);
             if(j>=16 && count>0) u[k]=(j<20 ? int(k==beg+(count-1)*(j-16)/3) :
                      (k>=beg && k<beg+count ? gauss(rand)/sqrt(double(count)) : 0.));
+            if(j>=24) {
+                const int p0=beg+layout.pair_size, np=count-layout.pair_size;
+                u[k]=j<27 ? double(k==p0+(np-1)*(j-24)/2) :
+                     (k>=p0 && k<p0+np ? gauss(rand)/sqrt(double(np)) : 0.);
+            }
             dot+=g[k]*u[k];
         }
         double slope=fd([&](double h) {
