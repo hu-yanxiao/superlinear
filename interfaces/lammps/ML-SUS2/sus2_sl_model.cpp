@@ -135,6 +135,48 @@ void list_values(const char *&p,std::vector<double> &out,const std::string &key)
     require(*p!='}',"trailing list separator in "+key);
   }
 }
+// Same local numbering as PT grouped_plan. Preserve the file's term order
+// within each group, even if products from different groups are interleaved.
+// The caller has checked bounds, ownership and availability of both inputs.
+void validate_wbn_cross(const Model& model, const std::vector<int>& group,
+                        int begin, int end, int first, int groups) {
+  std::vector<int> local(model.moments-begin,-1), next(groups);
+  // Primitives already occur in descending degree, virtual channel, then
+  // ascending m. Subsequent nodes are numbered by increasing target index.
+  for(int node=begin;node<model.moments;++node) {
+    const int g=group[node];
+    require(g>=0,"WBN-Cross outer graph contains unowned nodes");
+    local[node-begin]=next[g]++;
+  }
+  std::vector<unsigned char> consumed(model.moments-end);
+  std::vector<int> reference;
+  for(int i=first;i<static_cast<int>(model.products.size());++i) {
+    const auto& p=model.products[i];
+    require(!consumed[p.out-end],"WBN-Cross outer graph reads an unfinished dependency");
+    if(p.a>=end) consumed[p.a-end]=1;
+    if(p.b>=end) consumed[p.b-end]=1;
+    if(group[p.out]==0) reference.push_back(i);
+  }
+  std::fill(next.begin(),next.end(),0);
+  for(std::size_t i=first;i<model.products.size();++i) {
+    const auto& p=model.products[i];
+    const int pos=next[group[p.out]]++;
+    require(pos<static_cast<int>(reference.size()),"WBN-Cross extra product in group");
+    const auto& r=model.products[reference[pos]];
+    require(local[p.a-begin]==local[r.a-begin] && local[p.b-begin]==local[r.b-begin] &&
+            local[p.out-begin]==local[r.out-begin] && p.c==r.c,
+            "WBN-Cross groups must share one exact product template");
+  }
+  for(int n:next) require(n==static_cast<int>(reference.size()),"WBN-Cross missing product in group");
+  require(model.scalar_count%groups==0,"WBN-Cross unequal scalar counts");
+  const int per_group=model.scalar_count/groups;
+  for(int i=0;i<model.scalar_count;++i) {
+    const int node=model.scalar_mapping[i];
+    require(group[node]==i/per_group,"WBN-Cross readout must be group-major");
+    require(local[node-begin]==local[model.scalar_mapping[i%per_group]-begin],
+            "WBN-Cross groups must share one exact scalar template");
+  }
+}
 }
 bool Model::has(const std::string &key) const { return fields.count(key)!=0; }
 sus2_zbl_md::Metadata Model::zbl() const {
@@ -480,6 +522,7 @@ void Model::validate() const {
       group[p.out]=group[p.a];
     }
     for(int node:scalar_mapping) require(group[node]>=0,"grouped outer scalar is outside the outer graph");
+    if(wbn_cross()) validate_wbn_cross(*this,group,begin,end,first,rank/2);
   }
   if(integer("two_layer_gate_k_rank")>0) {
     const int rg=integer("two_layer_gate_k_rank"), begin=integer("two_layer_gate_k_rank_basic_begin"), n=integer("two_layer_gate_k_rank_basic_count"), p=integer("two_layer_gate_k_rank_product_begin"), end=integer("two_layer_gate_k_rank_product_end");

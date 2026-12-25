@@ -54,3 +54,23 @@ adds `-k on g 1 -sf kk -pk kokkos newton on neigh half comm device gpu/aware off
 GPU checks also require the CUDA FP64 startup marker. Use
 `tests/embedded_atomic_virial.py` separately to compare CPU per-atom
 virials with a finite difference of site energies.
+
+### Grouped import regression
+
+For WBN-Cross only, the embedded reader verifies that every outer node
+belongs to one physical group, that all contributions to each node precede
+its first use, and that local product sequences, CG values and scalar
+templates agree. Products of different groups can interleave. The scalar
+map must be group-major. Validation runs at load time on the host for all
+three embedded backends.
+
+From this directory, set PT_ROOT to the WBN-Cross PyTorch repository and
+CASES to the directory containing the multi-group boron and VO2 exports.
+
+```bash
+c++ -O2 -std=c++17 -I ML-SUS2 tests/embedded_model_check.cpp \
+  ML-SUS2/sus2_sl_model.cpp -o embedded_model_check
+./embedded_model_check "$CASES"/*.mtp "$CASES"/full/*.mtp
+PYTHONPATH="$PT_ROOT" python -B tests/embedded_wbn_graph.py \
+  ./embedded_model_check "$CASES"/*-wbncross.mtp
+```
