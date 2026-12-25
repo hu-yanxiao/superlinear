@@ -634,8 +634,6 @@ void PairSUS2Embedded::coeff(int narg,char** arg)
       throw std::runtime_error("Specify the model filename only once, in pair_style or pair_coeff");
     const bool numbered_types=narg<=3;
     SUS2SL::Model model; model.load(narg==2?model_file_:arg[2]);
-    if(model.wbn() && device_!="cpu")
-      throw std::runtime_error("WBN and WBN-Cross require CPU sus2/embedded");
     std::vector<std::string> metadata;
     const auto atomic_numbers=model.zbl().z;
     if(!atomic_numbers.empty()) {
@@ -686,6 +684,8 @@ void PairSUS2Embedded::coeff(int narg,char** arg)
       }
     }
 
+    if(model.wbn() && effective_device!="cpu")
+      throw std::runtime_error("WBN and WBN-Cross require CPU sus2/embedded");
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
       SUS2SL::cuda_destroy(embedded_->cuda_ctx);
@@ -890,6 +890,8 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     if(list->inum!=nlocal)
       throw std::runtime_error("sus2/embedded requires a full neighbor list for every owned atom");
 
+    if(model.wbn() && effective_device!="cpu")
+      throw std::runtime_error("WBN and WBN-Cross require CPU sus2/embedded");
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
       if(site_virial)
