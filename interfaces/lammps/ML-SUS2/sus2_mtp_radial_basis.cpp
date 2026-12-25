@@ -133,21 +133,25 @@ void SUS2RadialMTPBasis::ReadBasisProperties(TextFileReader &tfr)
 
   // Read the lower cutoff
   if (keyword != "min_val" && keyword != "min_dist")
-    lmp->error->all(FLERR, "Error in reading MTP file. Cannot read lower cutoff.");
+    lmp->error->one(FLERR, "Error in reading MTP file. Cannot read lower cutoff.");
   min_cutoff = line_tokens.next_double();
 
   // Read the upper cutoff
   line_tokens = ValueTokenizer(std::string(tfr.next_line()), separators);
   keyword = line_tokens.next_string();
   if (keyword != "max_val" && keyword != "max_dist")
-    lmp->error->all(FLERR, "Error in reading MTP file. Cannot read upper cutoff.");
+    lmp->error->one(FLERR, "Error in reading MTP file. Cannot read upper cutoff.");
   max_cutoff = line_tokens.next_double();
 
   // Read the basis size set value
   line_tokens = ValueTokenizer(std::string(tfr.next_line()), separators);
   keyword = line_tokens.next_string();
+  // This legacy reader runs on rank 0 only. A collective error here would
+  // leave the other ranks blocked in the subsequent model broadcast.
+  if (keyword == "angular_max_dist")
+    lmp->error->one(FLERR, "Dual cutoffs require pair_style sus2/embedded.");
   if (keyword != "radial_basis_size")
-    lmp->error->all(FLERR, "Error in reading MTP file. Cannot read radial basis set size.");
+    lmp->error->one(FLERR, "Error in reading MTP file. Cannot read radial basis set size.");
   size = line_tokens.next_int();    // Assuming size is an int
 
   //Allocate the memory for the basis set values and derivatives.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <new>
 #include <cmath>
+#include "sus2_sl_fast_ops.h"
 #include <limits>
 #if __has_include("sus2_sl_warp.h")
 #include "sus2_sl_warp.h"
@@ -54,11 +55,11 @@ class MixRadial {
 
   void configure(RadialTableMode mode,double spacing,std::size_t budget) {
     if(!std::isfinite(spacing)||spacing<=0) throw std::invalid_argument("Invalid radial table spacing");
-    block_intervals_=0; mode_=mode; spacing_=spacing; budget_=budget; tables_.clear(); stats_=RadialTableStats();
+    slots_.clear(); block_intervals_=0; mode_=mode; spacing_=spacing; budget_=budget; tables_.clear(); stats_=RadialTableStats();
   }
 
   void enable_blocks() {
-    block_intervals_=32; tables_.clear(); stats_=RadialTableStats();
+    slots_.clear(); block_intervals_=32; tables_.clear(); stats_=RadialTableStats();
   }
 
   // Each shell is independent so interpolation never crosses a cutoff.
@@ -90,36 +91,80 @@ class MixRadial {
     return table;
   }
 
+ private:
+  // Admission and interpolation must select the identical block, also at
+  // exact knots and the upper endpoint. Do not charge a prefetch as a hit.
+  Table* lookup(double r,int ti,int tj,bool gate,int shell,std::size_t& i,double& u) {
+    const double span=cutoff(shell)-model_.min_dist;
+    const double count=std::ceil(span/spacing_);
+    if(!(count>=1 && count<static_cast<double>(std::numeric_limits<std::size_t>::max())))return nullptr;
+    const auto intervals=static_cast<std::size_t>(count);
+    const double step=span/count, x=(r-model_.min_dist)/step;
+    const auto global_i=std::min(intervals-1,static_cast<std::size_t>(x));
+    const auto first=block_intervals_ ? global_i/block_intervals_*block_intervals_ : 0;
+    const auto pair=static_cast<std::size_t>(ti)*model_.species_count+tj;
+    const auto key=4*pair+2*static_cast<int>(gate)+shell;
+    Table* t=slots_.empty()?nullptr:slots_[key];
+    if(!t){
+      t=&tables_[{key,first}];
+      if(!t->state) build(*t,ti,tj,gate,shell,first,block_intervals_);
+      if(!slots_.empty())slots_[key]=t;
+    }
+    i=global_i-first;
+    u=x-static_cast<double>(global_i);
+    return t;
+  }
+ public:
+  // The std::map owns every table and never erases a slot during a
+  // run. A bounded index removes tree walks for complete shell tables.
+  // Block tables keep their original (type pair, first knot) key.
+  void index_tables(){
+    const auto pairs=std::size_t(model_.species_count)*model_.species_count;
+    if(!block_intervals_ && mode_!=RadialTableMode::Direct &&
+       pairs<=512u*1024u/(4*sizeof(Table*))){
+      try {slots_.assign(4*pairs,nullptr);}catch(const std::bad_alloc&){}
+    }
+  }
+  // A projected directional batch reads all ordered reverse curves before
+  // contracting any outer rows. Reserve tables in original edge order so
+  // the same pairs are admitted even if the budget fits a partial set.
+  void admit_outer(double r,int ti,int tj) {
+    if(r<model_.min_dist || r>=model_.max_dist)return;
+    std::size_t i;
+    double u;
+    const bool angular=L_>1 && r<model_.angular_max_dist;
+    if(!slots_.empty()){
+      const auto key=4*(std::size_t(ti)*model_.species_count+tj);
+      const auto reverse=4*(std::size_t(tj)*model_.species_count+ti);
+      if(slots_[key] && (!angular || (slots_[key+1] && slots_[reverse+3])))return;
+    }
+    if(angular && ti!=tj)lookup(r,tj,ti,true,1,i,u);
+    lookup(r,ti,tj,false,0,i,u);
+    if(angular)lookup(r,ti,tj,false,1,i,u);
+  }
   void evaluate(double r,int ti,int tj,bool gate,int shell,bool deriv,double* v,double* d) {
     const int width=rows(gate,shell);
     if(!width)return;
     if(r>=cutoff(shell)) {
       std::fill(v,v+width,0.0); if(deriv) std::fill(d,d+width,0.0); return;
     }
-    const auto pair=static_cast<std::size_t>(ti)*model_.species_count+tj;
     if(mode_!=RadialTableMode::Direct && r>=model_.min_dist) {
-      const double span=cutoff(shell)-model_.min_dist;
-      const double count=std::ceil(span/spacing_);
-      // Validate before converting to size_t. A global grid may exceed the
-      // knot budget when an individual on-demand block still fits.
-      if(!(count>=1 && count<static_cast<double>(std::numeric_limits<std::size_t>::max()))) {
+      std::size_t i;
+      double u;
+      const auto* slot=lookup(r,ti,tj,gate,shell,i,u);
+      if(!slot){
         ++stats_.memory_fallbacks; ++stats_.direct_fallbacks;
         direct(r,ti,tj,gate,shell,deriv,v,d);
         return;
       }
-      const auto intervals=static_cast<std::size_t>(count);
-      const double step=span/count, x=(r-model_.min_dist)/step;
-      const auto global_i=std::min(intervals-1,static_cast<std::size_t>(x));
-      const auto first=block_intervals_ ? global_i/block_intervals_*block_intervals_ : 0;
-      auto &t=tables_[{4*pair+2*static_cast<int>(gate)+shell,first}];
-      if(!t.state) build(t,ti,tj,gate,shell,first,block_intervals_);
+      const auto& t=*slot;
       if(t.state==1) {
-        const auto i=global_i-first;
-        const double u=x-static_cast<double>(global_i), w=1-u;
+        const double w=1-u;
         const auto stride=2*static_cast<std::size_t>(width);
         const double *a=t.knots.data()+i*stride, *b=a+stride;
         const double av=(1+2*u)*w*w, ad=t.step*u*w*w, bv=u*u*(3-2*u), bd=-t.step*u*u*w;
         const double dv=6*u*w/t.step, da=w*(1-3*u), db=u*(3*u-2);
+        #pragma omp simd
         for(int j=0;j<width;++j) {
           v[j]=av*a[j]+ad*a[static_cast<std::size_t>(width)+j]+bv*b[j]+bd*b[static_cast<std::size_t>(width)+j];
           if(deriv) d[j]=dv*(b[j]-a[j])+da*a[static_cast<std::size_t>(width)+j]+db*b[static_cast<std::size_t>(width)+j];
@@ -137,14 +182,62 @@ class MixRadial {
   // the inner layer followed by the same four ranges for the outer layer.
   // When their warps coincide we can form all eight ranges in one visit.
   bool can_fuse() const {
-    return enabled_ && mode_==RadialTableMode::Direct && chebyshev_ && shared_scale_;
+    return mode_==RadialTableMode::Direct && eligible();
+  }
+  bool eligible() const {
+    return enabled_ && chebyshev_ && shared_scale_;
   }
 
-  void fused(double r,int ti,int tj,double* curves) {
-    if (cross_packed()) fused_impl<false,false,true>(r,ti,tj,curves);
-    else if (!adaptive_) fused_impl<false,false>(r,ti,tj,curves);
-    else if (shared_n_) fused_impl<true,true>(r,ti,tj,curves);
-    else fused_impl<true,false>(r,ti,tj,curves);
+  enum Stage { Both, Inner, Outer };
+  int warp_width() const { return 2*(by_k_?K_:K_*L_); }
+  void fused(double r,int ti,int tj,double* curves,Stage stage=Both,double* warp=nullptr) {
+    if (cross_packed()) fused_impl<false,false,true>(r,ti,tj,curves,stage,warp);
+    else if (!adaptive_) fused_impl<false,false>(r,ti,tj,curves,stage,warp);
+    else if (shared_n_) fused_impl<true,true>(r,ti,tj,curves,stage,warp);
+    else fused_impl<true,false>(r,ti,tj,curves,stage,warp);
+  }
+
+  // Probe immutable rejections only.  Do not build or reserve a table
+  // here: its first request still occurs in the original edge order.
+  unsigned char analytic_mask(double r,int ti,int tj,bool gate) const {
+    const bool two=L_>1 && r<model_.angular_max_dist;
+    if(r<model_.min_dist)return two?3:1;
+    if(slots_.empty())return 0;
+    const auto k=4*(std::size_t(ti)*model_.species_count+tj)+2*int(gate);
+    return (slots_[k] && slots_[k]->state==2 ? 1:0) |
+           (two && slots_[k+1] && slots_[k+1]->state==2 ? 2:0);
+  }
+  void charge_analytic(double r,unsigned char mask) {
+    const int n=mask==3?2:1;
+    if(r<model_.min_dist)stats_.domain_fallbacks+=n;
+    else stats_.memory_fallbacks+=n;
+    stats_.direct_fallbacks+=n;
+  }
+
+  // Contract analytical misses as a bank. The shell requests and the
+  // choice of knots are identical to evaluate(). Partial hits still use
+  // the ordinary per-shell path, including Hermite slope interpolation.
+  bool fallback_bank(double r,int ti,int tj,bool gate,double* bank) {
+    const bool angular=L_>1 && r<model_.angular_max_dist;
+    const int count=angular?2:1;
+    if(r<model_.min_dist)stats_.domain_fallbacks+=count;
+    else {
+      const auto key=4*(std::size_t(ti)*model_.species_count+tj)+2*int(gate);
+      if(!slots_.empty() && slots_[key] && slots_[key]->state==1)return false;
+      int memory=0;
+      for(int shell=0;shell<count;++shell){
+        std::size_t i;
+        double u;
+        auto* t=lookup(r,ti,tj,gate,shell,i,u);
+        if(t && t->state==1)return false;
+        if(!t || t->state==2)++memory;
+      }
+      stats_.memory_fallbacks+=memory;
+      stats_.invalid_fallbacks+=count-memory;
+    }
+    stats_.direct_fallbacks+=count;
+    fused(r,ti,tj,bank,gate?Inner:Outer);
+    return true;
   }
 
   // When each k uses the same warp across l, a split cutoff needs just
@@ -162,7 +255,7 @@ class MixRadial {
     return outer_by_o_.data()+std::size_t(l)*O_*K_*model_.radial_size;
   }
   template<bool Adaptive,bool SharedN,bool Packed=false>
-  void fused_impl(double r,int ti,int tj,double* curves) {
+  void fused_impl(double r,int ti,int tj,double* curves,Stage stage,double* warp) {
     const int B=model_.radial_size,C=model_.species_count,F=K_*L_;
     const int nw=by_k_?K_:F;
     const int span=C*C,ij=ti*C+tj;
@@ -170,22 +263,27 @@ class MixRadial {
     const int nt=SharedN?lanes_:1;
     const auto ab=source_species_?std::size_t(tj)*F*B*nt*O_:0;
     const double* scales=scales_.data()+ij;
-    double* x=warp_.data(),*dx=x+nw;
-    for(int w=0;w<nw;++w) {
-      const auto p=std::size_t(2)*w*span;
-      dx[w]=.5*scales[p];
-      x[w]=dx[w]*(r-scales[p+span]);
-    }
-    if(asymmetric_){
+    double* x=warp?warp:warp_.data(),*dx=x+nw;
+    // The inner and outer radii are identical in this layout. A tiled
+    // outer pass can reuse both x and dx generated by the inner pass.
+    if(!(warp && stage==Outer)) {
       for(int w=0;w<nw;++w) {
-        auto a=sus2_sl_warp::evaluate<1>(x[w],eta_[by_k_?w:w/L_]);
-        x[w]=a.x; dx[w]*=a.first;
+        const auto p=std::size_t(2)*w*span;
+        dx[w]=.5*scales[p];
+        x[w]=dx[w]*(r-scales[p+span]);
       }
-    }else{
-      for(int w=0;w<nw;++w)x[w]=std::tanh(x[w]);
-      for(int w=0;w<nw;++w)dx[w]*=1.-x[w]*x[w];
+      if(asymmetric_){
+        for(int w=0;w<nw;++w) {
+          auto a=sus2_sl_warp::evaluate<1>(x[w],eta_[by_k_?w:w/L_]);
+          x[w]=a.x; dx[w]*=a.first;
+        }
+      }else{
+        for(int w=0;w<nw;++w)x[w]=std::tanh(x[w]);
+        for(int w=0;w<nw;++w)dx[w]*=1.-x[w]*x[w];
+      }
     }
-    std::fill_n(curves,Packed?2*ng:2*(ng+width*L_),0.);
+    if(stage!=Outer)std::fill_n(curves,2*ng,0.);
+    if(!Packed && stage!=Inner)std::fill_n(curves+2*ng,2*width*L_,0.);
     for(int k=0;k<K_;++k)for(int l=0;l<L_;++l) {
       const int mu=k*L_+l,w=by_k_?k:mu;
       const double cutoff=l?model_.angular_max_dist:model_.max_dist;
@@ -205,7 +303,8 @@ class MixRadial {
       const int head=l?l+1:0,rows=l?L_-1:1;
       const auto a=std::size_t(l*K_+k)*B;
       double* g=curves+head*G_;
-      contract_effect<true>((Adaptive ? inner4_ : inner_).data()+a*((G_+3)/4)*4,G_,gate_factor(ti,tj,mu),true,g,g+rows*G_);
+      if(stage!=Outer)contract_effect<true>((Adaptive ? inner4_ : inner_).data()+a*((G_+3)/4)*4,G_,gate_factor(ti,tj,mu),true,g,g+rows*G_);
+      if(stage==Inner)continue;
       if(Packed) {
         if(!l || cross_shell(l)!=cross_shell(l-1)) {
           auto* dest=curves+2*ng+2*std::size_t(B)*(cross_shell(l)*K_+k);
@@ -222,26 +321,36 @@ class MixRadial {
       }
       const auto* types=model_.radial_coeffs.data()+mu*(B+C)+B;
       const double fac=types[ti]*types[tj];
-      // Read a row of the base matrix once for both derivatives.
-      // Keep the accumulator live across n, especially for shared-n.
-      const auto* base=outer_by_o_.data()+a*O_;
-      const auto* amp=amp_by_o_.data()+ab+a*nt*O_;
-      accumulate(v,d,base,fac,B,O_);
-      if(SharedN){
-        for(int n=0;n<B;++n){
-          const auto first=std::size_t(n)*nt*O_;
-          add_row(v+O_,d+O_,amp+first,fac*rb_[n],fac*dr_[n],nt*O_);
-        }
-      }else{
-        for(int n=0;n<B;++n)
-          add_row(v+(n+1)*O_,d+(n+1)*O_,amp+n*O_,fac*rb_[n],fac*dr_[n],O_);
-      }
+      contract_adaptive<true,SharedN>(v,d,outer_by_o_.data()+a*O_,
+                                      amp_by_o_.data()+ab+a*nt*O_,fac,B);
     }
   }
   void enable_fusion(bool enabled,bool pack=false) {
     enabled_=enabled;
     cross_tile_=0;
-    if(!can_fuse())return;
+    // The same packed matrices also accelerate direct evaluations past
+    // the edge cache budget, with independent warps or other radial bases.
+    if(enabled && adaptive_ && inner4_.empty())try {
+      const int B=model_.radial_size;
+      inner4_=inner_;
+      transpose(inner4_,G_);
+      // No O(C^2) precomputation. Reorder the immutable model once.
+      auto reorder=[&](const std::vector<double>& src,std::vector<double>& dst,int features) {
+        dst.resize(src.size());
+        const auto stride=std::size_t(O_)*features;
+        for(std::size_t base=0;base<src.size();base+=stride)
+          for(int a=0;a<O_;++a)for(int f=0;f<features;++f)
+            dst[base+f*O_+a]=src[base+a*features+f];
+      };
+      reorder(outer_,outer_by_o_,B*K_);
+      reorder(amplitude_,amp_by_o_,B*K_*(shared_n_?lanes_:1));
+    } catch(const std::bad_alloc&) {
+      std::vector<double>().swap(inner4_);
+      std::vector<double>().swap(outer_by_o_);
+      std::vector<double>().swap(amp_by_o_);
+      enabled_=false;
+    }
+    if(!eligible())return;
     const int B=model_.radial_size;
     warp_.resize(2*L_*K_); rb_.resize(B); dr_.resize(B); eta_.resize(K_);
     for(int k=0;k<K_;++k)eta_[k]=sus2_sl_warp::channel_eta(k,K_);
@@ -249,7 +358,7 @@ class MixRadial {
     // Reserve a tile only when at least eight rows fit in 1 MiB and the
     // packed edge record uses at most 3/8 of the former outer storage
     // (two arrays of L*K*O values). The ordinary path remains available.
-    if(pack && !adaptive_) {
+    if(pack && !adaptive_ && can_fuse()) {
       const std::size_t w=std::size_t(B)*K_, row=w+O_+2*std::size_t(K_)*L_;
       const auto tile=std::min<std::size_t>(128,1024*1024/sizeof(double)/row);
       if(tile>=8 && 4*(cross_basis_width()+std::size_t(L_)*O_) <= 3*std::size_t(L_)*K_*O_) {
@@ -267,23 +376,13 @@ class MixRadial {
         }
       }
     }
-    if(!adaptive_ || !inner4_.empty())return;
-    inner4_=inner_;
-    transpose(inner4_,G_);
-    // No O(C^2) precomputation. Reorder the immutable model once.
-    auto reorder=[&](const std::vector<double>& src,std::vector<double>& dst,int features) {
-      dst.resize(src.size());
-      const auto stride=std::size_t(O_)*features;
-      for(std::size_t base=0;base<src.size();base+=stride)
-        for(int a=0;a<O_;++a)for(int f=0;f<features;++f)
-          dst[base+f*O_+a]=src[base+a*features+f];
-    };
-    reorder(outer_,outer_by_o_,B*K_);
-    reorder(amplitude_,amp_by_o_,B*K_*(shared_n_?lanes_:1));
   }
 
+  #include "sus2_sl_mix_lanes.inc"
   std::size_t fusion_bytes() const {
-    return sizeof(double)*(inner4_.capacity()+outer_by_o_.capacity()+amp_by_o_.capacity()+
+    return sizeof(*this)+sizeof(Table*)*slots_.capacity()+sizeof(double)*(inner_.capacity()+outer_.capacity()+
+                          scales_.capacity()+separate_.capacity()+type_.capacity()+rb_.capacity()+dr_.capacity()+
+                          lane_work_.capacity()+inner4_.capacity()+outer_by_o_.capacity()+amp_by_o_.capacity()+
                           warp_.capacity()+eta_.capacity()+cross_buffer_.capacity());
   }
  private:
@@ -292,29 +391,53 @@ class MixRadial {
   int cross_tile_=0;
   std::vector<double> inner4_,outer_by_o_,amp_by_o_,warp_,eta_,cross_buffer_;
   const double* packed_inner()const {return adaptive_?inner4_.data():inner_.data();}
-  void accumulate(double* __restrict v,double* __restrict d,
-                  const double* __restrict src,double factor,int basis,int channels) const {
+  // Four adjacent output channels share each radial value and slope.
+  // Accumulate the base in registers while streaming the n-dependent
+  // responses. Shared-n instead reduces all n into each latent row.
+  template<bool Deriv,bool SharedN>
+  void contract_adaptive(double* __restrict v,double* __restrict d,
+                         const double* __restrict base,const double* __restrict amp,
+                         double factor,int B) const {
+    const int O=O_;
     int a=0;
-    for(;a+4<=channels;a+=4) {
+    for(;a+4<=O;a+=4){
+      constexpr int count=4;
       double x[4],y[4];
-      for(int t=0;t<4;++t){x[t]=v[a+t]; y[t]=d[a+t];}
-      for(int n=0;n<basis;++n) {
-        const auto* row=src+n*channels+a;
-        const double f=rb_[n]*factor,df=dr_[n]*factor;
-        for(int t=0;t<4;++t){x[t]+=row[t]*f;y[t]+=row[t]*df;}
+      for(int j=0;j<count;++j){x[j]=v[a+j]; if(Deriv)y[j]=d[a+j];}
+      for(int n=0;n<B;++n){
+        const double f=rb_[n]*factor,df=Deriv?dr_[n]*factor:0.;
+        for(int j=0;j<count;++j){
+          const int q=n*O+a+j;
+          x[j]+=base[q]*f;
+          if(Deriv)y[j]+=base[q]*df;
+          if(!SharedN){
+            v[O+q]+=amp[q]*f;
+            if(Deriv)d[O+q]+=amp[q]*df;
+          }
+        }
       }
-      for(int t=0;t<4;++t){v[a+t]=x[t]; d[a+t]=y[t];}
+      for(int j=0;j<count;++j){v[a+j]=x[j]; if(Deriv)d[a+j]=y[j];}
     }
-    for(;a<channels;++a)for(int n=0;n<basis;++n){
-      const double w=src[n*channels+a];
-      v[a]+=w*(rb_[n]*factor);d[a]+=w*(dr_[n]*factor);
+    for(;a<O;++a)for(int n=0;n<B;++n){
+      const int q=n*O+a;
+      const double f=rb_[n]*factor,df=Deriv?dr_[n]*factor:0.;
+      v[a]+=base[q]*f;
+      if(Deriv)d[a]+=base[q]*df;
+      if(!SharedN){
+        v[O+q]+=amp[q]*f;
+        if(Deriv)d[O+q]+=amp[q]*df;
+      }
     }
-  }
-  static inline void add_row(double* __restrict v,double* __restrict d,
-                             const double* __restrict src,double f,double df,int n){
-    if(n==8){
-      for(int a=0;a<8;++a){v[a]+=src[a]*f;d[a]+=src[a]*df;}
-    }else for(int a=0;a<n;++a){v[a]+=src[a]*f;d[a]+=src[a]*df;}
+    if(SharedN){
+      const int width=lanes_*O;
+      for(int n=0;n<B;++n){
+        const double f=rb_[n]*factor,df=Deriv?dr_[n]*factor:0.;
+        for(int j=0;j<width;++j){
+          v[O+j]+=amp[n*width+j]*f;
+          if(Deriv)d[O+j]+=amp[n*width+j]*df;
+        }
+      }
+    }
   }
   Radial basis_;
   const int L_,K_,G_,O_;
@@ -328,6 +451,7 @@ class MixRadial {
   std::size_t budget_=0;
   std::size_t block_intervals_=0;
   std::map<std::pair<std::size_t,std::size_t>,Table> tables_;
+  std::vector<Table*> slots_;
   RadialTableStats stats_;
 
   // Pack output channels in tiles of four so each radial coefficient
@@ -359,7 +483,8 @@ class MixRadial {
     }
   }
 
-  void direct(double r,int ti,int tj,bool gate,int shell,bool deriv,double* v,double* d) {
+  void direct(double r,int ti,int tj,bool gate,int shell,bool deriv,double* v,double* d,
+              bool constructing=false) {
     const auto &m=model_;
     const int C=m.species_count, F=m.radial_funcs, B=m.radial_size, channels=gate?G_:O_;
     const auto &scale=gate && !separate_.empty()?separate_:scales_;
@@ -373,11 +498,31 @@ class MixRadial {
         basis_.eval(r,scale[ix],scale[ix+C*C],k,rb_,dr_,deriv,shell!=0);
       }
       const double factor=gate?type_[ti*F+mu]*type_[tj*F+mu]:1.;
-      if(!adaptive_){
-        const auto *w=weights.data()+(static_cast<std::size_t>(l)*K_+k)*((channels+3)/4)*B*4;
+      // Pack fallback evaluations too. Preserve the original operation order
+      // for all knot and midpoint acceptance decisions.
+      const bool packed=adaptive_ && enabled_ && !constructing;
+      if(!adaptive_ || (packed && gate)){
+        const auto *w=(adaptive_?inner4_:weights).data()+(static_cast<std::size_t>(l)*K_+k)*((channels+3)/4)*B*4;
         const int offset=gate?(l-first)*G_:((l-first)*K_+k)*O_;
         if(deriv)contract_effect<true>(w,channels,factor,gate,v+offset,d+offset);
         else contract_effect<false>(w,channels,factor,gate,v+offset,nullptr);
+        continue;
+      }
+      if(packed){
+        const auto a=std::size_t(l*K_+k)*B*O_;
+        const auto ab=source_species_?std::size_t(tj)*F*B*O_:0;
+        const auto* types=m.radial_coeffs.data()+mu*(B+C)+B;
+        const double pair=types[ti]*types[tj];
+        const auto* base=outer_by_o_.data()+a;
+        const auto* amp=amp_by_o_.data()+(ab+a)*(shared_n_?lanes_:1);
+        const int offset=(l-first)*outer_stride()*O_;
+        if(shared_n_){
+          if(deriv)contract_adaptive<true,true>(v+offset,d+offset,base,amp,pair,B);
+          else contract_adaptive<false,true>(v+offset,nullptr,base,amp,pair,B);
+        }else{
+          if(deriv)contract_adaptive<true,false>(v+offset,d+offset,base,amp,pair,B);
+          else contract_adaptive<false,false>(v+offset,nullptr,base,amp,pair,B);
+        }
         continue;
       }
       for(int c=0;c<channels;++c){
@@ -434,10 +579,10 @@ class MixRadial {
     for(std::size_t i=0;i<=t.intervals;++i){
       auto *b=knots.data()+i*stride;
       const auto global_i=first+i;
-      direct(global_i==total?hi:lo+global_i*t.step,ti,tj,gate,shell,true,b,b+width);
+      direct(global_i==total?hi:lo+global_i*t.step,ti,tj,gate,shell,true,b,b+width,true);
       if(!i)continue;
       const auto *a=b-stride;
-      direct(lo+(global_i-0.5)*t.step,ti,tj,gate,shell,true,mid.data(),mid.data()+width);
+      direct(lo+(global_i-0.5)*t.step,ti,tj,gate,shell,true,mid.data(),mid.data()+width,true);
       for(int j=0;j<width;++j){
         const double v=.5*(a[j]+b[j])+t.step*.125*(a[static_cast<std::size_t>(width)+j]-b[static_cast<std::size_t>(width)+j]);
         const double d=1.5*(b[j]-a[j])/t.step-.25*(a[static_cast<std::size_t>(width)+j]+b[static_cast<std::size_t>(width)+j]);

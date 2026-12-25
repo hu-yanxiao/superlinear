@@ -30,11 +30,29 @@ class Radial {
   void eval(double r, double slope, double shift, int k,
             std::vector<double>& vals, std::vector<double>& ders,
             bool derivatives = true, bool positive_l = false);
+  // Borrow until the next evaluation. Values-only calls do not refresh slopes.
+  void eval_view(double r,double slope,double shift,int k,const double*& values,
+                 const double*& slopes,bool derivatives,bool positive_l) {
+    basis_->RB_CalcForCutoff(r,slope,shift,k,positive_l?angular_cutoff_:basis_->max_dist,derivatives);
+    values=basis_->rb_vals.data();
+    slopes=basis_->rb_ders.data();
+  }
   // Frozen hits/fallbacks count scalar contraction requests; generic counts
   // count basis-vector requests. tables/bytes describe resident knot storage.
   RadialTableStats stats() const;
+  std::size_t basis_index_bytes() const;
+  // Fill an ordinary Adaptive edge record from already admitted basis tables.
+  // On a miss no counters change and the caller evaluates the usual path.
+  bool has_adaptive_fallbacks() const {
+    if(!basis_batch_)return false;
+    const auto s=basis_->GetInferenceRadialTableStats();
+    return s.memory_fallbacks || s.domain_fallbacks;
+  }
+  bool adaptive_table_miss(double r,int ti,int tj) const;
+  bool eval_adaptive_tables(double r,int ti,int tj,double* record,std::size_t width,
+                            bool direct_ready=false);
   // Frozen Legacy coefficient contractions. Dynamic Adaptive coefficients must
-  // continue to use eval(). Calling configure invalidates knots, not requests.
+  // use eval() or eval_view(). Calling configure invalidates knots, not requests.
   void freeze(const Model& model);
   // Only ordered pairs of these original model species receive requests.
   // An explicitly empty set creates no frozen requests; freeze(model) uses all.
@@ -84,6 +102,16 @@ class Radial {
     std::vector<FastRun> runs;
   };
   std::vector<FastGroup> fast_groups_;
+  struct BasisGroup {
+    std::vector<radial_math::AnyRadialBasis::InferenceLane> lanes;
+    bool packed=false;
+    std::size_t intervals=0, attempted=0, missing=0;
+    double step=0;
+  };
+  std::vector<BasisGroup> basis_groups_;
+  int basis_orders_=0, basis_outputs_=0;
+  bool basis_by_k_=false;
+  bool basis_batch_=false;
   void compile_fast_group(std::size_t gidx, const std::size_t* handles);
   void free_shared_windows();
   struct SharedState;

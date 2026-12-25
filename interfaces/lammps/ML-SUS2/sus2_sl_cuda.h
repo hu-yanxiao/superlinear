@@ -49,7 +49,20 @@ struct CudaMixPlan {
   std::size_t amp_count;
 };
 
+struct CudaWBNRow { int physical,z,b,l; };
+struct CudaWBNTerm { int a,b,w; double c; };
+struct CudaWBN {
+  int n=0;
+  bool cross=false;
+  CudaWBNRow* rows=nullptr;
+  CudaWBNTerm* terms=nullptr;
+  int* offset=nullptr;
+  double* weights=nullptr;
+};
+
 struct CudaModelDesc {
+  CudaWBN wbn;
+  std::size_t wbn_weights=0,wbn_terms=0;
   CudaMixPlan mix{};
 
   // Core dimensions
@@ -131,6 +144,17 @@ struct CudaModelDesc {
 };
 
 struct CudaContext;
+
+// The Kokkos CUDA pair borrows these device buffers for one step. They are
+// owned by CudaContext and may move on the next call to cuda_prepare_device.
+struct CudaDeviceStep {
+  int *offsets=nullptr, *neighbors=nullptr, *types=nullptr;
+  double *positions=nullptr, *forces=nullptr, *signal=nullptr, *adjoint=nullptr;
+};
+struct Model;
+CudaContext* cuda_create_for_kokkos(const Model&, int device, int& width);
+bool cuda_prepare_device(CudaContext*, int owned, int all, bool rebuild, std::size_t edges,
+                         CudaDeviceStep&, char* error, std::size_t capacity);
 
 int cuda_device_count();
 

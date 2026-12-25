@@ -7,6 +7,7 @@
 #else
 #include "../../../dev_src/sus2_sl_cross.h"
 #endif
+#include "sus2_sl_zbl_metadata.h"
 #include <array>
 #include <map>
 #include <string>
@@ -24,14 +25,30 @@ struct Model {
   std::vector<int> scalar_mapping;
   // Neighbor cutoff includes the optional ZBL contribution.
   double cutoff() const;
+  sus2_zbl_md::Metadata zbl() const;
+  void zbl_cutoffs(const sus2_zbl_md::Metadata&, std::vector<double>& inner,
+                   std::vector<double>& outer) const;
   void load(const std::string &path);
   void validate() const;
   bool has(const std::string &key) const;
-  bool directional_channels_cross() const { return text("version")=="1.24.0"; }
+  bool wbn_cross() const {
+    const auto v=text("version");
+    return v=="D4A1.wbncross" || v=="D4A1.wbncross_plain";
+  }
+  bool wbn() const {
+    const auto v=text("version");
+    return wbn_cross() || v=="D4A1.wbn" || v=="D4A1.wbn_plain";
+  }
+  std::string base_version() const {
+    const auto v=text("version");
+    if(!wbn())return v;
+    return v=="D4A1.wbn_plain" || v=="D4A1.wbncross_plain" ? "1.12.0" : "1.24.0";
+  }
+  bool directional_channels_cross() const { return base_version()=="1.24.0"; }
   sus2::directional::Limits directional_limits() const;
   bool directional_joint() const {
     const auto version=text("version");
-    return version=="1.24.0" || version=="1.22.0" || version=="1.23.0";
+    return directional_channels_cross() || version=="1.22.0" || version=="1.23.0";
   }
   bool directional_cross() const {
     const auto version=text("version");

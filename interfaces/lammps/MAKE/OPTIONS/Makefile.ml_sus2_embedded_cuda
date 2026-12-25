@@ -12,5 +12,5 @@ LIB += -L$(CUDA_HOME)/lib64 -lcudart_static -lrt -lpthread -ldl
 override OBJ += sus2_sl_cuda.o
 $(ARLIB) $(SHLIB): sus2_sl_cuda.o
 
-sus2_sl_cuda.o: ../sus2_sl_cuda.cu ../sus2_sl_cuda.h ../sus2_sl_cuda_mix.cuh ../sus2_sl_cuda_graph.cuh ../sus2_sl_warp.h
+sus2_sl_cuda.o: ../sus2_sl_cuda.cu ../sus2_sl_cuda.h ../sus2_sl_cuda_mix.cuh ../sus2_sl_cuda_graph.cuh ../sus2_sl_cuda_wbn.cuh ../sus2_sl_warp.h
 	$(NVCC) -O3 -std=c++17 $(SL_GENCODE) -Xcompiler -fPIC -ccbin $(NVCC_HOST) -I.. -c $< -o $@

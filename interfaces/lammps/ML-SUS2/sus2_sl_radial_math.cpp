@@ -80,6 +80,69 @@ RadialTableStats AnyRadialBasis::GetInferenceRadialTableStats() const
 	return inference_table_stats_;
 }
 
+bool AnyRadialBasis::InferenceKnots(const std::vector<InferenceKey>& keys,
+	std::vector<InferenceLane>& lanes, std::size_t& intervals, double& step, bool& packed)
+{
+	if (keys.empty()) return false;
+	const std::size_t n=keys.size(), width=2*std::size_t(rb_size);
+	std::vector<HermiteTable*> tabs;
+	tabs.reserve(n);
+	bool eligible=n>2, have_grid=false;
+	for (auto& q:keys) {
+		// Match RB_CalcForCutoff. An asymmetric channel must remain distinct.
+		int k=split_cutoff_enabled_&&!channel_dependent_warp_?0:q.k;
+		const TableKey key={RadialDoubleBits(q.slope),RadialDoubleBits(q.shift),
+		                    RadialDoubleBits(q.cutoff),k};
+		const auto p=inference_tables_.find(key);
+		if (p==inference_tables_.end()) return false;
+		auto& t=p->second;
+		if (t.knots.empty() && !t.panel) {
+			// No storage was admitted for this key. Its value remains
+			// analytical even when other channels have Hermite knots.
+			if (!t.memory_rejected) return false;
+			tabs.push_back(nullptr);
+			eligible=false;
+			continue;
+		}
+		if (have_grid && (intervals!=t.intervals || step!=t.step)) return false;
+		have_grid=true;
+		intervals=t.intervals;
+		step=t.step;
+		eligible=eligible && t.pitch==0;
+		tabs.push_back(&t);
+	}
+	std::vector<InferenceLane> out(n);
+	packed=false;
+	// Reorder only qualified tables. No change to cache capacity, admission
+	// order, key sharing or knot precision. Account for peak scratch storage.
+	const auto allow=std::min<std::size_t>(32u<<20,inference_table_max_bytes_-inference_table_stats_.bytes);
+	if (eligible && intervals<allow/sizeof(double)/width/n) {
+		auto unique=tabs;
+		std::sort(unique.begin(),unique.end(),std::less<HermiteTable*>());
+		if (std::adjacent_find(unique.begin(),unique.end())==unique.end()) {
+			const auto pitch=n*width;
+			auto panel=std::make_shared<std::vector<double>>((intervals+1)*pitch);
+			for (std::size_t row=0;row<=intervals;++row)
+				for (std::size_t i=0;i<n;++i)
+					std::copy_n(tabs[i]->knots.data()+row*width,width,panel->data()+row*pitch+i*width);
+			for (std::size_t i=0;i<n;++i) {
+				auto& t=*tabs[i];
+				t.panel=panel; t.index=i*width; t.pitch=pitch;
+				std::vector<double>().swap(t.knots);
+			}
+			packed=true;
+		}
+	}
+	for (std::size_t i=0;i<n;++i) {
+		if (!tabs[i]) {out[i]={nullptr,0};continue;}
+		auto& t=*tabs[i];
+		if (!t.pitch) t.pitch=width;
+		out[i]={t.data(),t.pitch};
+	}
+	lanes.swap(out);
+	return true;
+}
+
 bool AnyRadialBasis::TryInferenceRadialTable(double r, double scal, double s, int k)
 {
 	if (raw_envelope_ || !inference_table_active_ || inference_table_building_ ||
@@ -115,7 +178,7 @@ bool AnyRadialBasis::TryInferenceRadialTable(double r, double scal, double s, in
 	auto found = inference_tables_.find(key);
 	// Empty entries memoize a rejected direct basis, avoiding a table rebuild
 	// for every neighbor. Their metadata is outside the knot-storage cap.
-	if (found != inference_tables_.end() && found->second.knots.empty()) {
+	if (found != inference_tables_.end() && found->second.knots.empty() && !found->second.panel) {
 		if (found->second.memory_rejected) ++inference_table_stats_.memory_fallbacks;
 		else ++inference_table_stats_.invalid_fallbacks;
 		++inference_table_stats_.direct_fallbacks;
@@ -231,8 +294,9 @@ bool AnyRadialBasis::TryInferenceRadialTable(double r, double scal, double s, in
 	const double d10 = 3*t2 - 4*t + 1;
 	const double d01 = (-6*t2 + 6*t) / table.step, d11 = 3*t2 - 2*t;
 	const std::size_t width = 2 * static_cast<std::size_t>(rb_size);
-	const double* left = table.knots.data() + interval * width;
-	const double* right = left + width;
+	const auto pitch=table.pitch?table.pitch:width;
+	const double* left = table.data() + interval * pitch;
+	const double* right = left + pitch;
 	for (int b = 0; b < rb_size; ++b) {
 		const double y0 = left[b], y1 = right[b];
 		const double m0 = left[rb_size + b], m1 = right[rb_size + b];

@@ -3,7 +3,13 @@
    ML-SUS2 source units. There is no MLMTPR or training-library dependency. */
 #include "pair_sus2_embedded.h"
 #include "sus2_sl_kernel.h"
-#ifdef SUS2_SL_USE_CUDA
+#if defined(LMP_KOKKOS) && __has_include("sus2_sl_kokkos_native.cpp")
+#include <Kokkos_Macros.hpp>
+#ifdef KOKKOS_ENABLE_CUDA
+#define SUS2_SL_KOKKOS_CUDA 1
+#endif
+#endif
+#if defined(SUS2_SL_USE_CUDA) || defined(SUS2_SL_KOKKOS_CUDA)
 #include "sus2_sl_cuda.h"
 #include "sus2_sl_cuda_columns.h"
 #endif
@@ -68,13 +74,17 @@ double positive_number(const char* input,const std::string& key,bool zero=false)
   return value;
 }
 
-#ifdef SUS2_SL_USE_CUDA
+#if defined(SUS2_SL_USE_CUDA) || defined(SUS2_SL_KOKKOS_CUDA)
 double vec_at(const std::vector<double>& v, int i, double fallback = 0.0) {
   return (i >= 0 && i < static_cast<int>(v.size())) ? v[i] : fallback;
 }
 
 struct CudaHostStaging {
   SUS2SL::CudaColumns columns;
+  std::vector<SUS2SL::CudaWBNRow> wbn_rows;
+  std::vector<SUS2SL::CudaWBNTerm> wbn_terms;
+  std::vector<int> wbn_offset;
+  std::vector<double> wbn_weights;
   std::vector<double> scal_coeffs, gate_scal_coeffs;
   std::vector<double> outer_rad_c, gate_rad_c, gate_fused_rad_c, static_fused_rad_c;
   std::vector<double> effect_outer_type, effect_gate_type, effect_gate_add;
@@ -98,8 +108,13 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   const bool pure=outer_mode=="pure-matrix";
   // Reuse the same channel-major kernel for older ranked layouts. A
   // diagonal Adaptive output has only one k per row and stays compact.
-  const bool promote=!physical_mix && (adaptive || pure || m.angular_max_dist!=m.max_dist ||
-      m.text("radial_basis_type")=="RBChebyshev_sss_asym" ||
+  // A rankless Static potential feeds the K*H raw primitives directly into
+  // the graph. It must not be lowered to a (nonexistent) ranked contraction.
+  const bool raw_static=!m.boolean("two_layer_gate_enabled") &&
+      !m.boolean("outer_k_rank1_enabled") && outer_mode=="legacy-plus-mixer";
+  const bool asymmetric=m.text("radial_basis_type")=="RBChebyshev_sss_asym";
+  const bool promote=!physical_mix && (adaptive || pure ||
+      (!raw_static && (m.angular_max_dist!=m.max_dist || asymmetric)) ||
       m.kmax>16 || m.radial_size>64 || m.radial_funcs>64 ||
       m.integer("two_layer_gate_k_rank")>8 || m.integer("outer_k_rank",1)>8);
   const bool mix_basis=physical_mix || promote;
@@ -123,7 +138,7 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   int rb_type = -1;
   if (rbt == "RBChebyshev_sss") rb_type = 0;
   else if (rbt == "RBChebyshev_sss_rational") rb_type = 1;
-  else if (mix_basis && rbt == "RBChebyshev_sss_asym") rb_type = 2;
+  else if ((mix_basis || raw_static) && asymmetric) rb_type = 2;
   else {
     reason = "radial_basis_type=" + rbt;
     return false;
@@ -191,6 +206,13 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   }
 
   d = SUS2SL::CudaModelDesc{};
+  if(m.wbn()){
+    SUS2SL::SiteBilinear(m).pack(st.wbn_rows,st.wbn_terms,st.wbn_offset,st.wbn_weights);
+    d.wbn={int(st.wbn_rows.size()),m.wbn_cross(),st.wbn_rows.data(),st.wbn_terms.data(),
+           st.wbn_offset.data(),st.wbn_weights.data()};
+    d.wbn_weights=st.wbn_weights.size();
+    d.wbn_terms=st.wbn_terms.size();
+  }
   d.species_count = C;
   d.lmax = lmax;
   d.kmax = K;
@@ -438,17 +460,11 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   }
 
   if (d.zbl_enabled) {
-    const auto z = m.integers("zbl_atomic_numbers");
+    const auto md = m.zbl();
     const int P = C * C;
     std::vector<SUS2SLZBLPairConstants> zc(P);
-    std::vector<double> sq(P);
-    st.zbl_inner.resize(P);
-    st.zbl_outer.resize(P);
-    sus2_sl_zbl::FillPairConstants(C, z.data(), zc.data());
-    sus2_sl_zbl::FillPairCutoffTables(C, z.data(), m.real("zbl_inner", 0.7), m.real("zbl_outer", 1.4),
-                                      m.boolean("zbl_typewise_cutoff_enabled"),
-                                      m.real("zbl_typewise_cutoff_factor", 0.7),
-                                      st.zbl_inner.data(), st.zbl_outer.data(), sq.data());
+    sus2_sl_zbl::FillPairConstants(C, md.z.data(), zc.data());
+    m.zbl_cutoffs(md, st.zbl_inner, st.zbl_outer);
     st.zbl_consts.resize(P);
     for (int p = 0; p < P; ++p) st.zbl_consts[p] = {zc[p].screening_inv, zc[p].prefactor};
   }
@@ -489,6 +505,25 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
 #endif
 }
 
+#ifdef SUS2_SL_KOKKOS_CUDA
+SUS2SL::CudaContext* SUS2SL::cuda_create_for_kokkos(const SUS2SL::Model& model,
+                                                     int device, int& width)
+{
+  CudaHostStaging staging;
+  SUS2SL::CudaModelDesc desc;
+  std::string why;
+  if (!build_cuda_model_desc(model, staging, desc, why))
+    throw std::runtime_error("Kokkos native CUDA: "+why);
+  if (desc.gated && desc.mix.comm <= 0)
+    throw std::runtime_error("Invalid native CUDA communication layout");
+  char error[512] = {}, info[256] = {};
+  auto* ctx=SUS2SL::cuda_create(desc,device,error,sizeof(error),info,sizeof(info));
+  if (!ctx) throw std::runtime_error(error);
+  width=desc.gated ? desc.mix.comm : 0;
+  return ctx;
+}
+#endif
+
 struct PairSUS2Embedded::Embedded {
   std::unique_ptr<SUS2SL::Kernel> kernel;
   std::vector<int> types;
@@ -496,6 +531,7 @@ struct PairSUS2Embedded::Embedded {
   std::vector<int> active_species_flags;
   std::vector<unsigned char> pair_seen;
   bool shared_tables_primed = false;
+  bool virial_reported = false;
 #ifdef SUS2_SL_USE_CUDA
   SUS2SL::CudaContext* cuda_ctx = nullptr;
   std::string cuda_info;
@@ -535,7 +571,7 @@ struct PairSUS2Embedded::Embedded {
 PairSUS2Embedded::PairSUS2Embedded(LAMMPS* lmp) : Pair(lmp),embedded_(new Embedded)
 {
   single_enable=0; restartinfo=0; one_coeff=1; manybody_flag=1;
-  centroidstressflag=CENTROID_NOTAVAIL;
+  centroidstressflag=CENTROID_AVAIL;
   no_virial_fdotr_compute=1;
 }
 PairSUS2Embedded::~PairSUS2Embedded()
@@ -610,7 +646,7 @@ void PairSUS2Embedded::coeff(int narg,char** arg)
     const bool numbered_types=narg<=3;
     SUS2SL::Model model; model.load(narg==2?model_file_:arg[2]);
     std::vector<std::string> metadata;
-    const auto atomic_numbers=model.integers("zbl_atomic_numbers");
+    const auto atomic_numbers=model.zbl().z;
     if(!atomic_numbers.empty()) {
       if(static_cast<int>(atomic_numbers.size())!=model.species_count)
         throw std::runtime_error("ZBL element metadata does not match species count");
@@ -853,8 +889,7 @@ double PairSUS2Embedded::init_one(int i,int j)
 void PairSUS2Embedded::compute(int eflag,int vflag)
 {
   ev_init(eflag,vflag);
-  if(vflag_atom || cvflag_atom)
-    error->all(FLERR,"sus2/embedded supports global virial only; per-atom and centroid virials are not implemented");
+  const bool site_virial=vflag_atom || cvflag_atom;
   try {
     double stamp=profile_every_?MPI_Wtime():0.;
     const auto stage=[&](int index) {
@@ -866,6 +901,8 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
 
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
+      if(site_virial)
+        error->all(FLERR,"sus2/embedded native CUDA does not implement site virials; use device cpu for stress/atom or centroid/stress/atom");
       SUS2SL::CudaContext* ctx = embedded_->cuda_ctx;
       char err_buf[512] = {0};
       const int nghost = atom->nghost;
@@ -1056,6 +1093,7 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     // CPU execution path
     if(neighbor->ago==0)update_table_species();
     auto& kernel=*embedded_->kernel;
+    kernel.request_atom_virial(site_virial,nlocal,nall);
     if(kernel.supports_lammps_soa()) {
       // Only the initial shared-table allocation has a rank-independent
       // budget. Subsequent newly encountered pairs can use lazy local tables.
@@ -1126,6 +1164,23 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     if(comm_reverse) comm->reverse_comm(this);
     stage(4);
     const auto& result=kernel.finish();
+    if(site_virial) {
+      if(kernel.start_atom_virial()) {
+        for(int axis=0;axis<3;++axis) {
+          kernel.seed_atom_virial(axis);
+          if(comm_reverse)comm->reverse_comm(this);
+          kernel.pull_atom_virial(axis);
+        }
+      }
+      // The stress computes perform their own ghost-to-owner reduction.
+      kernel.emit_atom_virial(vflag_atom?vatom:nullptr,cvflag_atom?cvatom:nullptr);
+      if(!embedded_->virial_reported) {
+        if(comm->me==0)utils::logmesg(lmp,
+          "SUS2 embedded CPU: stress/atom gives sym(W); use centroid/stress/atom NULL virial "
+          "with heat/flux for the full GPUMD many-body current.\n");
+        embedded_->virial_reported=true;
+      }
+    }
     stage(5);
     for(int i=0;i<nall;++i) for(int a=0;a<3;++a) atom->f[i][a]+=result.force[i][a];
     if(eflag_global) eng_vdwl+=result.energy;
