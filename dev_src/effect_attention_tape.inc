@@ -384,7 +384,7 @@
                 int w=p.product(gain[o],param(base++));
                 for(int m=-d;m<=d;++m) {
                     int& dst=layout.trilinear ? inc[o*H+d*d+d+m]
-                                               : moment[OuterKRank1OuterBasicIndex(o,d,m)];
+                                               : moment[OuterKRank1OuterBasicIndex(o,d,m)-(layout.wbn_cross ? 2*d+1 : 0)];
                     accumulate(dst,w,z[m+d],1./std::sqrt(double(npaths[d])));
                 }
             }

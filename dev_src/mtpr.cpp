@@ -2440,12 +2440,18 @@ void MLMTPR::ValidateOuterModeConfiguration() const
 		ERROR("SUS2-SH outer_radial_mode should be legacy-plus-mixer, pure-matrix, adaptive-coefficients, or effect-mix-basis");
 	if (readout_mode_ != "shared" && readout_mode_ != "species")
 		ERROR("SUS2-SH readout_mode should be shared or species");
-    if (outer_channel_mode_=="grouped-cross") {
-        if (!OuterKRankEnabled() || outer_channel_block_size_<=0 || OuterKRank()%outer_channel_block_size_)
+    if (WBNCross() && (!OuterUsesSameChannelGraph() || outer_channel_block_size_!=0))
+        ERROR("WBN-Cross requires same-channel outer mode without explicit block metadata");
+    if (WBNCross() || outer_channel_mode_=="grouped-cross") {
+        const int block=WBNCross() ? 1 : outer_channel_block_size_;
+        if (!OuterKRankEnabled() || block<=0 || OuterKRank()%block)
             ERROR("Grouped outer block must be positive and divide O");
         std::vector<int> groups(alpha_moments_count,-1);
-        for(int o=0;o<OuterKRank();++o) for(int l=0;l<=sh_l_max_;++l) for(int m=-l;m<=l;++m)
-            groups[OuterKRank1OuterBasicIndex(o,l,m)]=o/outer_channel_block_size_;
+        for(int o=0;o<OuterKRank();++o) for(int l=0;l<=sh_l_max_;++l) for(int m=-l;m<=l;++m) {
+            const int z=OuterKRank1OuterBasicIndex(o,l,m);
+            groups[z]=o/block;
+            if (WBNCross()) groups[z-(2*l+1)]=o;
+        }
         for(size_t j=outer_k_rank1_product_begin_;j<sh_products_.size();++j) {
             const auto& v=sh_products_[j];
             if(groups[v.left]<0 || groups[v.left]!=groups[v.right] || (groups[v.target]>=0 && groups[v.target]!=groups[v.left]))
@@ -2454,7 +2460,7 @@ void MLMTPR::ValidateOuterModeConfiguration() const
         }
         for(int i=0;i<alpha_scalar_moments;++i) if(groups[alpha_moment_mapping[i]]<0)
             ERROR("Grouped readout references foreign scalar");
-        const int ng=OuterKRank()/outer_channel_block_size_;
+        const int ng=OuterKRank()/block;
         const int np=static_cast<int>(sh_products_.size())-outer_k_rank1_product_begin_;
         const int nn=alpha_moments_count-outer_k_rank1_basic_begin_-outer_k_rank1_basic_count_;
         if(np%ng || nn%ng || alpha_scalar_moments%ng) ERROR("Grouped topology sizes must match uniform groups");
@@ -4835,8 +4841,8 @@ void MLMTPR::LoadForTraining(const string& filename, bool add_wbn)
 		ERROR("MTP file must contain a version header");
 	std::string model_file_version = ReadAssignmentTail(tmpline);
     dpa_lab_.clear();
-    if (model_file_version=="D4A1.wbn_plain") {
-        dpa_lab_="wbn";
+    if (model_file_version=="D4A1.wbn_plain" || model_file_version=="D4A1.wbncross_plain") {
+        dpa_lab_=model_file_version=="D4A1.wbn_plain" ? "wbn" : "wbncross";
         model_file_version="1.12.0";
     } else if (model_file_version.compare(0,5,"D4A1.")==0) {
         dpa_lab_=model_file_version.substr(5);
@@ -5897,7 +5903,7 @@ void MLMTPR::LoadForTraining(const string& filename, bool add_wbn)
 		if (readout_mode_ == "species" && !OuterUsesAdaptiveRadialCoefficients() && !legacy_v18)
 			ERROR("Legacy species readout requires model version 1.8.0");
 		if (outer_k_rank_ > std::numeric_limits<int>::max()
-			/ ((sh_l_max_ + 1) * (sh_l_max_ + 1)))
+			/ ((sh_l_max_ + 1) * (sh_l_max_ + 1)) / (WBNCross() ? 2 : 1))
 			ERROR("SUS2-SH outer primitive count exceeds supported index range");
 		if (tmpstr != "outer_k_rank1_basic_begin")
 			ERROR("SUS2-SH outer K-rank metadata is missing outer_k_rank1_basic_begin");
@@ -5938,7 +5944,7 @@ void MLMTPR::LoadForTraining(const string& filename, bool add_wbn)
 		ifs >> tmpstr;
 
 		const int expected_basic_count =
-			outer_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1);
+			OuterGraphChannels() * (sh_l_max_ + 1) * (sh_l_max_ + 1);
 		if (outer_k_rank1_basic_count_ != expected_basic_count)
 			ERROR("SUS2-SH outer K-rank contracted primitive count is inconsistent");
 		if (outer_k_rank1_basic_begin_ < alpha_index_basic_count
@@ -7548,7 +7554,7 @@ void MLMTPR::Save(const string& filename)
 		is_sh_potential_
 		&& (OuterKRankEnabled() || TwoLayerGateKRankEnabled()
 		    || TwoLayerGateReadoutEnabled());
-	if (SiteOnlyWBN()) ofs << "version = D4A1.wbn_plain\n";
+	if (SiteOnlyWBN()) ofs << "version = D4A1." << dpa_lab_ << "_plain\n";
     else if (!dpa_lab_.empty()) ofs << "version = D4A1." << dpa_lab_ << '\n';
     else ofs << "version = "
         << (DirectionalChannelsCross() ? "1.24.0" : DirectionalGateJoint() ? (AdaptiveUsesMixBasis() ? "1.23.0" : "1.22.0") :
@@ -7710,7 +7716,7 @@ void MLMTPR::Save(const string& filename)
 		if (outer_k_rank_ > sh_k_max_ && !OuterUsesPureRadialMatrix() && !AdaptiveUsesMixBasis() && outer_channel_mode_!="grouped-cross")
 			ERROR("SUS2-SH outer K-rank exceeds sh_k_max");
 		if (outer_k_rank1_basic_count_
-		    != outer_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1))
+		    != OuterGraphChannels() * (sh_l_max_ + 1) * (sh_l_max_ + 1))
 			ERROR("SUS2-SH outer K-rank contracted primitive count is inconsistent");
 		ValidateSHProductGraphDefinitions();
 		ofs << "outer_k_rank1_enabled = true\n";
@@ -12860,7 +12866,7 @@ void MLMTPR::MemAlloc()
 	outer_k_rank1_raw_basic_indices_.clear();
 	if (OuterKRankEnabled()) {
 		const int expected_outer_basic_count =
-			outer_k_rank_ * (sh_l_max_ + 1) * (sh_l_max_ + 1);
+			OuterGraphChannels() * (sh_l_max_ + 1) * (sh_l_max_ + 1);
 		if (outer_k_rank1_basic_count_ != expected_outer_basic_count)
 			ERROR("SUS2-SH outer K-rank primitive count is inconsistent");
 		const int angular_basic_count =
@@ -13032,7 +13038,7 @@ void MLMTPR::ValidateSHProductGraphDefinitions() const
 		if (OuterKRankEnabled() && moment < outer_k_rank1_basic_begin_)
 			ERROR("SUS2-SH outer K-rank alpha_moment_mapping references the gate graph");
 	}
-	if (OuterUsesSameChannelGraph()) {
+	if (OuterUsesSameChannelGraph() && !WBNCross()) {
 		// Bind each outer primitive to its physical output channel, then
 		// propagate that label through the actual DAG. Metadata alone must not
 		// silently permit a cross-channel product in a channelwise model.

@@ -1138,7 +1138,10 @@ public:
     // Site WBN lives after the outer moments. Its existence is independent of
     // the edge response. Never fake nonzero angular limits to select this path.
     bool NeedsOuterUpdate() const { return DirectionalGateLMax() || !dpa_lab_.empty(); }
-    bool SiteOnlyWBN() const { return !DirectionalGateLMax() && dpa_lab_=="wbn"; }
+    bool WBNCross() const { return dpa_lab_=="wbncross"; }
+    bool SiteOnlyWBN() const { return !DirectionalGateLMax() && (dpa_lab_=="wbn" || WBNCross()); }
+    // Only the graph has a second lane per physical output channel.
+    int OuterGraphChannels() const { return outer_k_rank_ * (WBNCross() ? 2 : 1); }
 	bool DirectionalGateJoint() const { return directional_gate_joint_; }
 	bool DirectionalGateCross() const { return directional_gate_cross_; }
 	bool DirectionalGateAzimuth() const { return directional_gate_azimuth_; }

@@ -1325,8 +1325,10 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		ERROR("--tensor-message-lmax currently requires --superlinear-mode=radial-coefficient-gate.");
 	if (tensor_message_lmax > lmax)
 		ERROR("--tensor-message-lmax cannot exceed --l-max.");
+	const std::string lab_mode=StringOpt(opts,"effect-lab","");
+	const bool wbn_cross=lab_mode=="wbncross";
 	const SHFactorPruning factor_pruning = ParseFactorPruning(opts,
-		"sh-factor-pruning", (pure_w_channelwise || radial_coefficient_gate)
+		"sh-factor-pruning", (pure_w_channelwise || radial_coefficient_gate || wbn_cross)
 			? SHFactorPruning::SameK : SHFactorPruning::QTotal);
 	const bool outer_same_channel_mode = !grouped_outer && (pure_w_channelwise || factor_pruning == SHFactorPruning::SameK);
 	const auto outer_k_rank1_alias_it = opts.find("outer-k-rank1");
@@ -1617,13 +1619,17 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 	}
 	if (HasOpt(opts,"outer-channel-block-size") && (!grouped_outer || !outer_k_rank_enabled || outer_k_rank % outer_channel_block_size || pure_w_channelwise))
 		ERROR("--outer-channel-block-size must be positive, divide O, and requires ranked non-pure outer mode");
+	if (wbn_cross && (!outer_same_channel_mode || !outer_k_rank_enabled || grouped_outer))
+		ERROR("WBN-Cross requires --outer-k-rank and same-k without --outer-channel-block-size");
+	const int graph_rank = wbn_cross
+		? CheckedGraphCount({size_t(outer_k_rank),2}, "WBN-Cross graph channels") : outer_k_rank;
 	SHGraphBuilder outer_rank_graph(
-		lmax, std::max(1, outer_k_rank), factor_pruning, &cg_cache);
+		lmax, std::max(1, graph_rank), wbn_cross ? SHFactorPruning::QTotal : factor_pruning, &cg_cache);
 	if (outer_k_rank_enabled) {
 		outer_rank_graph.Build();
 		outer_rank_graph.AddAllBasics();
-		if (grouped_outer) {
-			SHGraphBuilder local(lmax,outer_channel_block_size,SHFactorPruning::QTotal,&cg_cache);
+		if (grouped_outer || wbn_cross) {
+			SHGraphBuilder local(lmax,wbn_cross ? 2 : outer_channel_block_size,SHFactorPruning::QTotal,&cg_cache);
 			local.Build();local.AddAllBasics();local.AddScalars(body_order,body_lmax);
 			outer_rank_graph.BindGroupedPlan(local);
 		} else if (outer_same_channel_mode) {
@@ -1642,7 +1648,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 			outer_rank_graph.AddScalars(body_order, body_lmax);
 		}
 		if (outer_rank_graph.basic_.size()
-		    != static_cast<size_t>(outer_k_rank * (lmax + 1) * (lmax + 1)))
+		    != static_cast<size_t>(graph_rank) * (lmax + 1) * (lmax + 1))
 			ERROR("--outer-k-rank generated an unexpected contracted basic-moment layout.");
 		if (outer_rank_graph.scalars_.empty())
 			ERROR("--outer-k-rank generated no outer scalar basis functions.");
@@ -1655,13 +1661,12 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		ERROR("tanh-gate requires ranked coordination-effect, full scalar neighbor gate without auxiliary heads.");
 	// Branch-local experiments use fail-closed model headers and a separate
 	// parameter block. Never silently activate one on an existing potential.
-	const std::string lab_mode=StringOpt(opts,"effect-lab","");
-	const bool plain_wbn=lab_mode=="wbn" && !directional;
+	const bool plain_wbn=(lab_mode=="wbn" || wbn_cross) && !directional;
 	if (opts.count("effect-lab") && (!effect_attention::Layout::valid(lab_mode)
 	    || !effect_mix_basis || adaptive_mix_basis
 	    || (plain_wbn ? (lmax<1 || lmax>4) :
 	        (!channel_cross || !directional || !sus2::directional::UsesLimits(direction_terms)))))
-		ERROR("--effect-lab=wbn supports plain Effect mix-basis L=1..4 or cross directional Effect. Other experiments require cross directional Effect.");
+		ERROR("--effect-lab=wbn or wbncross supports plain Effect mix-basis L=1..4 or cross directional Effect. Other experiments require cross directional Effect.");
 	const effect_attention::Layout lab(lab_mode,lmax+1,two_layer_gate_k_rank,outer_k_rank);
 	const int cross_count = channel_cross ? CheckedGraphCount({size_t(lmax+1),size_t(kmax),
 		size_t(sus2::directional::Limits::Parse(direction_terms).CrossWidth(two_layer_gate_k_rank))},
@@ -1687,7 +1692,7 @@ void WriteSphericalHarmonicModel(const std::string& filename,
 		    || (outer_k_rank_enabled && outer_same_channel_mode)
 		    || (two_layer_gate_k_rank_enabled
 		        && two_layer_gate_factor_pruning == SHFactorPruning::SameK));
-	if (plain_wbn) ofs << "version = D4A1.wbn_plain\n";
+	if (plain_wbn) ofs << "version = D4A1." << lab_mode << "_plain\n";
 	else if (!lab_mode.empty()) ofs << "version = D4A1." << lab_mode << "\n";
 	else ofs << "version = "
 	    << (channel_cross ? "1.24.0" : direction_joint ? (adaptive_mix_basis ? "1.23.0" : "1.22.0") :

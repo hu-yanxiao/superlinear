@@ -16,7 +16,7 @@ struct Layout {
     double envelope=0.;
     int sides=0,turn_size=0,min_frequency=0;
     bool source=false;
-    bool wbn=false, diagonal=false, safety=false;
+    bool wbn=false, wbn_cross=false, diagonal=false, safety=false;
     bool trilinear=false, trilinear_cross=false;
     int pair_size=0,wbn_size=0,hidden=0,rms_size=0;
     int gram_width=0,gram_heads=0;
@@ -41,7 +41,7 @@ struct Layout {
                s=="twowbn" || s=="twowbng" || s=="sowbn" || s=="sowbng" || s=="wbngfull" ||
                s=="wm1" || s=="wm4" || s=="wm1full" || s=="wm4full" ||
                s=="rms" || s=="wbnrms" || s=="wbngrms" || s=="wbnrmsfull" ||
-               s=="wbn" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
+               s=="wbn" || s=="wbncross" || s=="wbng" || s=="wbns" || s=="wbnfull" ||
                s=="wbnz" || s=="wbnzx" ||
                s=="norm" || s=="diag" || s=="gram" || s=="gramo" || s=="gramfull" ||
                s=="soi" || s=="soj" || s=="sopair" || s=="m2i";
@@ -75,7 +75,8 @@ struct Layout {
         const bool bond_local=name=="twowbn" || name=="twowbng" || name=="sowbn" || name=="sowbng";
         trilinear_cross=name=="wbnzx";
         trilinear=trilinear_cross || name=="wbnz";
-        wbn=trilinear || rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
+        wbn_cross=name=="wbncross";
+        wbn=wbn_cross || trilinear || rms_size || bond_local || name=="wbngfull" || hidden || name=="wbn" || name=="wbng" || name=="wbns" || name=="wbnfull";
         if(wbn) {
             if(L<2 || L>7) throw std::invalid_argument("Local bilinear block requires degree 1 to 6");
             if(1LL*O*O>std::numeric_limits<int>::max())

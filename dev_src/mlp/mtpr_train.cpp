@@ -1539,6 +1539,39 @@ DatasetStats AddConfigs(const string cfgfnm, NonLinearRegression& dtr, int proc_
 	return LoadConfigsViaRank0Shards(cfgfnm, proc_rank, proc_size, training_set, "train", cutoff);
 }
 
+// A first linear solve cannot identify any column containing B when
+// the bilinear weights are zero. If those coefficients are all zero too,
+// both Jacobians vanish and BFGS cannot leave this point. Seed only
+// degree-one-in-B readout terms, preserving E/F/W exactly at B=0.
+static int SeedInitialWBNCrossReadout(MLMTPR& model)
+{
+    if (!model.WBNCross()) return 0;
+    const double* bilinear=model.Coeff()+model.AttentionWeightOffset();
+    const int count=model.AttentionLayout().count();
+    for (int k=0;k<count;++k) if (bilinear[k]!=0.) return 0;
+    const int n=model.alpha_scalar_moments;
+    if (int(model.sh_scalar_info_.size())!=n)
+        ERROR("WBN-Cross initialization requires SH scalar metadata");
+    const int heads=model.UsesSpeciesReadout() ? model.species_count : 1;
+    double* w=model.Coeff()+model.LinearCoeffOffset()+model.species_count;
+    std::vector<int> candidates;
+    for (int q=0;q<n;++q) {
+        // Basic q indices descend from 2*O-1, so even indices encode B.
+        int degree=0;
+        for (int index:model.sh_scalar_info_[q].q)
+            if (index>=0 && !(index&1)) ++degree;
+        if (degree!=1) continue;
+        for (int t=0;t<heads;++t) if (w[t*n+q]!=0.) return 0;
+        candidates.push_back(q);
+    }
+    if (candidates.empty()) ERROR("Missing WBN-Cross single-B columns");
+    const double scale=1./std::sqrt(double(candidates.size()));
+    for (int q:candidates)
+        for (int t=0;t<heads;++t) w[t*n+q]=scale;
+    model.LinCoeff();
+    return int(candidates.size())*heads;
+}
+
 void Rescale(MTPR_trainer& trainer, MLMTPR& mtpr, const std::vector<Neighborhoods>* training_neighborhoods)
 {
 #ifdef MLIP_MPI
@@ -3675,7 +3708,12 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			                    training_set,
 			                    linear_training_neighborhoods_ptr,
 			                    "initial untrained model warmup");
-		trainer.BroadcastCoeffsWorld();
+		if (prank==0) {
+            const int seeded=SeedInitialWBNCrossReadout(mtpr);
+            if (seeded) std::cout << "WBN-Cross zero-weight warmup: seeded " << seeded
+                << " single-B readout coefficients at unit norm per head" << std::endl;
+        }
+        trainer.BroadcastCoeffsWorld();
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] "
 			          << "Initial untrained model warmup rescale+linear solve done"

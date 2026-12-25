@@ -45,7 +45,7 @@ struct PairCG {
 };
 template<class T> class Bilinear {
     const int L,O;
-    const bool gate;
+    const bool gate,separate;
     const int* output;
     const double* w;
     PairCG plan;
@@ -134,7 +134,7 @@ template<class T> class Bilinear {
     }
 public:
     Bilinear(const Layout& cfg,int degrees,const std::vector<int>& out,const double* weights):
-        L(degrees),O(cfg.channels),gate(cfg.safety),output(out.data()),w(weights),
+        L(degrees),O(cfg.channels),gate(cfg.safety),separate(cfg.wbn_cross),output(out.data()),w(weights),
         plan(cfg,L,O),chi(cfg.hidden),span(chi?cfg.wbn_size/3:0),raw(weights),invO(O?1./std::sqrt(double(O)):0.) {
         if(!cfg.wbn)return;
         if(chi) {
@@ -181,6 +181,13 @@ public:
                 for(int m=0;m<=2*d;++m)target[m]+=a*z[m];
             }
         }
+        // Graph order is descending q=2*o+s. Lane 1 (B) immediately
+        // precedes lane 0 (Z), which retains its original value.
+        if(separate) {
+            for(int d=0;d<L;++d)for(int o=0;o<O;++o)
+                std::copy_n(inc.data()+id(d,o,O),2*d+1,x+output[d*O+o]-(2*d+1));
+            return;
+        }
         for(int d=0;d<L;++d)for(int o=0;o<O;++o)for(int m=0;m<=2*d;++m)
             x[output[d*O+o]+m]+=g[o]*inc[id(d,o,O)+m];
         if(!plan.third.empty())third_pass<false>(x,nullptr);
@@ -197,7 +204,9 @@ public:
         std::fill(dg.begin(),dg.end(),T(0.));
         for(int d=0;d<L;++d)for(int o=0;o<O;++o)for(int m=0;m<=2*d;++m) {
             const int k=id(d,o,O)+m;
-            const T seed=dx[output[d*O+o]+m];
+            // Only B seeds the CG pullback. The direct Z seed remains
+            // in dx and receives the additional normalization derivative.
+            const T seed=dx[output[d*O+o]+m-(separate ? 2*d+1 : 0)];
             dinc[k]=seed*g[o];
             if(gate)dg[o]+=seed*inc[k];
         }
