@@ -899,8 +899,6 @@ void PairSUS2Embedded::compute(int eflag,int vflag)
     if(list->inum!=nlocal)
       throw std::runtime_error("sus2/embedded requires a full neighbor list for every owned atom");
 
-    if(model.wbn() && effective_device!="cpu")
-      throw std::runtime_error("WBN and WBN-Cross require CPU sus2/embedded");
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
       if(site_virial)
