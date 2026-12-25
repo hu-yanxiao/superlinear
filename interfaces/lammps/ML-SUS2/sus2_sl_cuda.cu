@@ -435,14 +435,19 @@ __device__ __forceinline__ void eval_cheb_from_ksi_dev(
   }
 }
 
-template <bool NEED_D>
+template <bool NEED_D, bool CHANNEL_WARP = false>
 __device__ __forceinline__ void eval_cheb_dev(
     double r, double slope, double shift, double rc, double scaling, int R,
     int rb_type, int cutoff_type, int cutoff_p,
-    double* rb, double* dr) {
+    double* rb, double* dr, int channel=0) {
   const double x = slope * (r - shift) * 0.5;
   double ksi, der = 0.0;
-  if (rb_type == 0) {
+  if (CHANNEL_WARP && rb_type==2) {
+    const auto eta=sus2_sl_warp::channel_eta(channel,c_dm.K);
+    const auto w=sus2_sl_warp::evaluate<NEED_D?1:0>(x,eta);
+    ksi=w.x;
+    if (NEED_D) der=w.first;
+  } else if (rb_type == 0) {
     ksi = tanh(x);
     if (NEED_D) der = 1.0 - ksi * ksi;
   } else {
@@ -2274,6 +2279,43 @@ __global__ void __launch_bounds__(128, 2) k_mix_l3_reverse_v2(
 // GENERAL L <= 4 KERNELS (handles arbitrary lmax 0..4, rank 0..8, non-fused)
 // =========================================================================
 
+// A scale can be shared across many primitive rows, but a radial envelope
+// is shared only within a cutoff shell. Enumerate the rows in a group by
+// stride instead of scanning all F rows for every scale. An asymmetric
+// warp also distinguishes k when the input scale is shared across k.
+template<bool Back>
+__device__ __forceinline__ void generic_radial_rows(double r,int ti,int tj,
+    const double* scal,int size,const double* coeff,double* rb,double* dr,
+    double* rv,double* rd) {
+  const auto& m=c_dm;
+  const int L=m.L, mode=m.scaling_mode;
+  const bool by_l=mode==1 || mode==3;
+  const bool by_k=mode>=2 || m.rb_type==2;
+  const bool split=!by_l && L>1 && m.mix.rc_angular!=m.rc;
+  const int groups_l=by_l ? L : (split ? 2 : 1);
+  const int groups_k=by_k ? m.K : 1;
+  for (int k=0;k<groups_k;++k) for (int l=0;l<groups_l;++l) {
+    const int first=k*L+l;
+    const int block=mode==0 ? 0 : mode==1 ? l : mode==2 ? k : first;
+    const double rc=l ? m.mix.rc_angular : m.rc;
+    const bool inside=r<rc;
+    if (inside) {
+      double slope,shift;
+      load_scale_dev(scal,size,m.C,block,ti,tj,slope,shift);
+      eval_cheb_dev<Back,true>(r,slope,shift,rc,m.scaling,m.R,m.rb_type,
+                              m.cutoff_type,m.cutoff_p,rb,dr,k);
+    }
+    const int last=by_k ? (k+1)*L : m.F;
+    const int step=(by_l || (split && !l)) ? L : 1;
+    for (int mu=first;mu<last;mu+=step) {
+      if (split && l && mu%L==0) continue;
+      const double* row=coeff+static_cast<std::size_t>(mu)*m.R;
+      rv[mu]=inside ? rad_dot_dev(m.R,row,rb) : 0.;
+      if (Back) rd[mu]=inside ? rad_dot_dev(m.R,row,dr) : 0.;
+    }
+  }
+}
+
 template <int G, bool GATE>
 __global__ void k_generic_forward(
     int nlocal, std::size_t N_stride,
@@ -2364,17 +2406,7 @@ __global__ void k_generic_forward(
       }
     } else {
       double rv[kMaxF];
-      const int nblocks = (smode == 0) ? 1 : (smode == 1 ? L : (smode == 2 ? K : F));
-      for (int sb = 0; sb < nblocks; ++sb) {
-        double slope, shift;
-        load_scale_dev(scal, scal_sz, C, sb, ti, tj, slope, shift);
-        eval_cheb_dev<false>(r, slope, shift, rc, sc_val, R, c_dm.rb_type, c_dm.cutoff_type, c_dm.cutoff_p, rb, nullptr);
-        for (int mu = 0; mu < F; ++mu) {
-          const int mu_sb = (smode == 0) ? 0 : (smode == 1 ? (mu % L) : (smode == 2 ? (mu / L) : mu));
-          if (mu_sb != sb) continue;
-          rv[mu] = rad_dot_dev(R, rad_c + static_cast<std::size_t>(mu) * R, rb);
-        }
-      }
+      generic_radial_rows<false>(r,ti,tj,scal,scal_sz,rad_c,rb,nullptr,rv,nullptr);
       if (use_fused) {
         for (int l = 0; l < L; ++l) {
           const int h0 = l * l, nm = 2 * l + 1;
@@ -2534,19 +2566,7 @@ __global__ void k_generic_reverse(
       }
     } else {
       double rv[kMaxF], rd[kMaxF];
-      const int nblocks = (smode == 0) ? 1 : (smode == 1 ? L : (smode == 2 ? K : F));
-      for (int sb = 0; sb < nblocks; ++sb) {
-        double slope, shift;
-        load_scale_dev(scal, scal_sz, C, sb, ti, tj, slope, shift);
-        eval_cheb_dev<true>(r, slope, shift, rc, sc_val, R, c_dm.rb_type, c_dm.cutoff_type, c_dm.cutoff_p, rb, dr);
-        for (int mu = 0; mu < F; ++mu) {
-          const int mu_sb = (smode == 0) ? 0 : (smode == 1 ? (mu % L) : (smode == 2 ? (mu / L) : mu));
-          if (mu_sb != sb) continue;
-          const double* crow = rad_c + static_cast<std::size_t>(mu) * R;
-          rv[mu] = rad_dot_dev(R, crow, rb);
-          rd[mu] = rad_dot_dev(R, crow, dr);
-        }
-      }
+      generic_radial_rows<true>(r,ti,tj,scal,scal_sz,rad_c,rb,dr,rv,rd);
       if (use_fused) {
         for (int l = 0; l < L; ++l) {
           const int h0 = l * l, nm = 2 * l + 1;
@@ -2975,6 +2995,11 @@ __global__ void k_zbl(
 #include "sus2_sl_cuda_graph.cuh"
 
 struct CudaContext {
+#ifdef SUS2_SL_KOKKOS_CUDA
+  bool device_io = false;
+#else
+  static constexpr bool device_io = false;
+#endif
   ProductPlan gate_plan,outer_plan;
   CudaPairColumn* d_columns=nullptr;
   CudaEndpointRow* d_endpoint_rows=nullptr;
@@ -3637,6 +3662,25 @@ bool cuda_prepare_step(CudaContext* ctx, int nlocal, int nall,
   return true;
 }
 
+#ifdef SUS2_SL_KOKKOS_CUDA
+bool cuda_prepare_device(CudaContext* ctx, int owned, int all, bool rebuild, std::size_t edges,
+                         CudaDeviceStep& view, char* error, std::size_t capacity) {
+  double* staging=nullptr;
+  int* types=nullptr;
+  ctx->device_io = true;
+  if (!cuda_prepare_step(ctx, owned, all, rebuild, edges, &staging, &types,
+                         nullptr, nullptr, error, capacity)) return false;
+  view.offsets=ctx->d_row_ptr;
+  view.neighbors=ctx->d_col_idx;
+  view.types=ctx->d_type;
+  view.positions=ctx->d_x;
+  view.forces=ctx->d_f;
+  view.signal=ctx->d_gate;
+  view.adjoint=ctx->d_gate_adj;
+  return true;
+}
+#endif
+
 bool cuda_set_ghost_map(CudaContext* ctx, int nghost, const int* ghost_src,
                         char* err_buf, std::size_t err_cap) {
   if (nghost <= 0) return true;
@@ -3887,7 +3931,7 @@ bool cuda_begin(CudaContext* ctx, bool rebuild_csr, bool use_gpu_ghost_sync,
   cudaStream_t st = ctx->stream;
 
   REC_EV(0);
-  if (rebuild_csr) {
+  if (rebuild_csr && !ctx->device_io) {
     if (!check_cuda(cudaMemcpyAsync(ctx->d_row_ptr, ctx->h_row_ptr, static_cast<std::size_t>(nlocal + 1) * sizeof(int),
                                     cudaMemcpyHostToDevice, st), "H2D row_ptr", err_buf, err_cap)) return false;
     if (ctx->raw_edges > 0) {
@@ -3895,11 +3939,13 @@ bool cuda_begin(CudaContext* ctx, bool rebuild_csr, bool use_gpu_ghost_sync,
                                       cudaMemcpyHostToDevice, st), "H2D col_idx", err_buf, err_cap)) return false;
     }
   }
-  if (nall > 0) {
+  if (nall > 0 && !ctx->device_io) {
     if (!check_cuda(cudaMemcpyAsync(ctx->d_x, ctx->h_x, static_cast<std::size_t>(nall) * 3 * sizeof(double),
                                     cudaMemcpyHostToDevice, st), "H2D x", err_buf, err_cap)) return false;
     if (!check_cuda(cudaMemcpyAsync(ctx->d_type, ctx->h_type, static_cast<std::size_t>(nall) * sizeof(int),
                                     cudaMemcpyHostToDevice, st), "H2D type", err_buf, err_cap)) return false;
+  }
+  if (nall > 0) {
     if (!check_cuda(cudaMemsetAsync(ctx->d_f, 0, static_cast<std::size_t>(nall) * 3 * sizeof(double), st),
                     "memset d_f", err_buf, err_cap)) return false;
   }
@@ -3975,7 +4021,7 @@ bool cuda_begin(CudaContext* ctx, bool rebuild_csr, bool use_gpu_ghost_sync,
   }
 
   if (!use_gpu_ghost_sync) {
-    if (nlocal > 0) {
+    if (nlocal > 0 && !ctx->device_io) {
       if (!check_cuda(cudaMemcpyAsync(ctx->h_gate, ctx->d_gate, static_cast<std::size_t>(nlocal) * dm.mix.comm * sizeof(double),
                                       cudaMemcpyDeviceToHost, st), "D2H gate", err_buf, err_cap)) return false;
     }
@@ -4001,7 +4047,7 @@ bool cuda_outer(CudaContext* ctx, bool use_gpu_ghost_sync, bool /*eflag_atom*/,
       if (use_gpu_ghost_sync) {
         const std::size_t tot = static_cast<std::size_t>(nghost) * dm.mix.comm;
         k_ghost_forward_gate<<<static_cast<int>((tot + 255) / 256), 256, 0, st>>>(nlocal, nghost, dm.mix.comm, ctx->d_ghost_src, ctx->d_gate);
-      } else {
+      } else if (!ctx->device_io) {
         const std::size_t off = static_cast<std::size_t>(nlocal) * dm.mix.comm;
         const std::size_t bytes = static_cast<std::size_t>(nghost) * dm.mix.comm * sizeof(double);
         if (!check_cuda(cudaMemcpyAsync(ctx->d_gate + off, ctx->h_gate + off, bytes,
@@ -4062,8 +4108,8 @@ bool cuda_outer(CudaContext* ctx, bool use_gpu_ghost_sync, bool /*eflag_atom*/,
   }
 
   if (dm.gated && !use_gpu_ghost_sync) {
-    if (nlocal > 0) std::memset(ctx->h_gate_adj, 0, static_cast<std::size_t>(nlocal) * dm.mix.comm * sizeof(double));
-    if (nghost > 0) {
+    if (!ctx->device_io && nlocal > 0) std::memset(ctx->h_gate_adj, 0, static_cast<std::size_t>(nlocal) * dm.mix.comm * sizeof(double));
+    if (!ctx->device_io && nghost > 0) {
       const std::size_t off = static_cast<std::size_t>(nlocal) * dm.mix.comm;
       const std::size_t bytes = static_cast<std::size_t>(nghost) * dm.mix.comm * sizeof(double);
       if (!check_cuda(cudaMemcpyAsync(ctx->h_gate_adj + off, ctx->d_gate_adj + off, bytes,
@@ -4096,7 +4142,8 @@ bool cuda_finish(CudaContext* ctx, bool use_gpu_ghost_sync,
         const std::size_t tot = static_cast<std::size_t>(nghost) * dm.mix.comm;
         k_ghost_reverse_gate<<<static_cast<int>((tot + 255) / 256), 256, 0, st>>>(nlocal, nghost, dm.mix.comm, ctx->d_ghost_src, ctx->d_gate_adj);
       }
-    } else if (nlocal > 0) {
+    } else if (!ctx->device_io && nlocal > 0) {
+      // Kokkos reverse communication adds directly into d_gate_adj.
       const std::size_t tot = static_cast<std::size_t>(nlocal) * dm.mix.comm;
       if (!check_cuda(cudaMemcpyAsync(ctx->d_gate_adj_comm, ctx->h_gate_adj, tot * sizeof(double),
                                       cudaMemcpyHostToDevice, st), "H2D owned gate_adj delta", err_buf, err_cap)) return false;
@@ -4151,7 +4198,7 @@ bool cuda_finish(CudaContext* ctx, bool use_gpu_ghost_sync,
   REC_EV(10);
 
   const int f_atoms = do_fold ? nlocal : nall;
-  if (f_atoms > 0) {
+  if (f_atoms > 0 && !ctx->device_io) {
     if (!check_cuda(cudaMemcpyAsync(ctx->h_f, ctx->d_f, static_cast<std::size_t>(f_atoms) * 3 * sizeof(double),
                                     cudaMemcpyDeviceToHost, st), "D2H f", err_buf, err_cap)) return false;
   }

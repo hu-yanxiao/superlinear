@@ -42,6 +42,28 @@ styles read directional files through 1.24, including independent
 endpoint channels. The installer copies the shared radial and angular
 headers from the same revision of this repository.
 
+## ZBL compatibility and regression checks
+
+The [ZBL table in the fitted model](../../docs/zbl-radii-v1.md) controls
+repulsion. A file using the original 94-element table stays on that table.
+Leave disabled and global headers unchanged. New typewise exports include
+the version label, species numbers and 118-element table radii in model order.
+The reader validates these and computes the pair cutoffs once at load time.
+
+On an allocated compute node, run the table check and the relevant executable
+checks from this directory. The smoke test uses a C–O bond across a periodic
+boundary at 1.00 and 1.15 Å. It subtracts the learned-only prediction and
+checks energy, force and virial after model reloads. It also checks rejection
+of mixed old and new fields.
+
+```bash
+python3 tests/test_zbl_radius_table.py
+python3 tests/zbl_md_smoke.py cpu /path/to/lmp --table --launch 'mpirun -n 2'
+python3 tests/zbl_md_smoke.py cuda /path/to/lmp-gpu
+python3 tests/zbl_md_smoke.py kk /path/to/lmp-kokkos --table --launch 'mpirun -n 1'
+python3 tests/zbl_md_smoke.py gpumd /path/to/gpumd
+```
+
 ## Current superlinear models: Kokkos/GPU interface
 
 Use [`sus2/embedded/kk`](README.superlinear-kokkos.md) for native Static,
@@ -160,7 +182,12 @@ export OMPI_CC=gcc
 export OMPI_CXX=g++
 ```
 
-Recommended CMake shape:
+For `sus2mtp/kk`, start from a clean source tree and run
+`bash scripts/install_into_lammps.sh "$LAMMPS_ROOT" --cmake`. This keeps
+the package files in their source directories, as required by LAMMPS CMake.
+Use the dedicated embedded installer above for `sus2/embedded/kk`.
+
+Recommended CMake configuration
 
 ```bash
 cd "$LAMMPS_ROOT"

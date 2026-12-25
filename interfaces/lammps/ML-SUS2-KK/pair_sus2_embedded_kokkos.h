@@ -35,6 +35,9 @@ class PairSUS2EmbeddedKokkos : public PairSUS2Embedded, public KokkosBase {
   // be public. These host launch helpers do not expose device storage.
   void rebuild_neighbors();
   void update_device_species();
+#ifdef KOKKOS_ENABLE_CUDA
+  void compute_native_cuda(bool rebuild);
+#endif
  private:
   struct DeviceState;
   std::unique_ptr<DeviceState> device_;

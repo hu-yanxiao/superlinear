@@ -16,6 +16,7 @@
 //
 
 #include "pair_sus2_mtp.h"
+#include "sus2_sl_zbl_metadata.h"
 
 #include "sus2_mtp_radial_basis.h"
 #include "sus2_mtp_rb_chebyshev_basis.h"
@@ -7833,6 +7834,7 @@ access to the buffer size that is not provided in PFR.
                     zbl_pair_outer_cutoffs, zbl_pair_outer_sq,
                     zbl_pair_constants);
 
+  int zbl_v1 = 0;
   //Open the MTP file on proc 0
   if (comm->me == 0) {
     TextFileReader tfr(mtp_file, "ml-mtp");
@@ -7926,66 +7928,36 @@ access to the buffer size that is not provided in PFR.
 
     std::string header_line = std::string(tfr.next_line());
     keyword = first_keyword(header_line);
-    if (keyword == "zbl_enabled") {
-      zbl_enabled = parse_bool_assignment(header_line);
-      if (zbl_enabled) {
-        header_line = std::string(tfr.next_line());
-        if (first_keyword(header_line) != "zbl_inner")
-          error->one(FLERR, "SUS2 ZBL section is missing zbl_inner.");
-        zbl_inner = parse_double_assignment(header_line);
-
-        header_line = std::string(tfr.next_line());
-        if (first_keyword(header_line) != "zbl_outer")
-          error->one(FLERR, "SUS2 ZBL section is missing zbl_outer.");
-        zbl_outer = parse_double_assignment(header_line);
-
-        header_line = std::string(tfr.next_line());
-        if (first_keyword(header_line) != "zbl_typewise_cutoff_enabled")
-          error->one(FLERR, "SUS2 ZBL section is missing zbl_typewise_cutoff_enabled.");
-        zbl_typewise_cutoff_enabled = parse_bool_assignment(header_line);
-
-        header_line = std::string(tfr.next_line());
-        if (first_keyword(header_line) != "zbl_typewise_cutoff_factor")
-          error->one(FLERR, "SUS2 ZBL section is missing zbl_typewise_cutoff_factor.");
-        zbl_typewise_cutoff_factor = parse_double_assignment(header_line);
-
-        header_line = std::string(tfr.next_line());
-        if (first_keyword(header_line) != "zbl_atomic_numbers")
-          error->one(FLERR, "SUS2 ZBL section is missing zbl_atomic_numbers.");
-        const std::vector<int> zbl_numbers = parse_int_list_line(header_line);
-        if (static_cast<int>(zbl_numbers.size()) != species_count)
-          error->one(FLERR, "SUS2 ZBL atomic-number count should match species_count.");
-        if (!std::isfinite(zbl_inner) || zbl_inner < 0.0)
-          error->one(FLERR, "SUS2 ZBL inner cutoff should be finite and non-negative.");
-        if (!std::isfinite(zbl_outer) || zbl_outer <= 0.0)
-          error->one(FLERR, "SUS2 ZBL outer cutoff should be finite and positive.");
-        if (!zbl_typewise_cutoff_enabled && zbl_outer <= zbl_inner)
-          error->one(FLERR, "SUS2 ZBL fixed cutoffs should satisfy inner < outer.");
-        if (!std::isfinite(zbl_typewise_cutoff_factor) ||
-            zbl_typewise_cutoff_factor < 0.5)
-          error->one(FLERR, "SUS2 ZBL typewise cutoff factor should be finite and >= 0.5.");
-        memory->create(zbl_atomic_numbers, species_count, "zbl_atomic_numbers");
-        for (int i = 0; i < species_count; ++i) {
-          if (zbl_numbers[i] < 1 || zbl_numbers[i] > 94)
-            error->one(FLERR, "SUS2 ZBL atomic number should be in [1, 94].");
-          zbl_atomic_numbers[i] = zbl_numbers[i];
+    if (keyword.compare(0, 4, "zbl_") == 0) {
+      try {
+        sus2_zbl_md::Section section;
+        if (keyword != "zbl_enabled") error->one(FLERR, "Expected zbl_enabled first");
+        do {
+          section.line(header_line);
+          header_line = std::string(tfr.next_line());
+          keyword = first_keyword(header_line);
+        } while (!section.pending.empty() || keyword.compare(0, 4, "zbl_") == 0 ||
+                 keyword == "scaling_elements");
+        const auto md = sus2_zbl_md::parse(section.fields, species_count);
+        zbl_enabled = md.enabled;
+        if (zbl_enabled) {
+          for (const char *key : {"zbl_inner","zbl_outer","zbl_typewise_cutoff_enabled"})
+            if (!section.fields.count(key)) error->one(FLERR, "SUS2 ZBL missing {}", key);
+          zbl_v1 = md.v1 ? 1 : 0;
+          zbl_typewise_cutoff_enabled = md.typewise;
+          zbl_inner = md.inner;
+          zbl_outer = md.outer;
+          zbl_typewise_cutoff_factor = md.factor;
+          memory->create(zbl_atomic_numbers, species_count, "zbl_atomic_numbers");
+          std::copy(md.z.begin(), md.z.end(), zbl_atomic_numbers);
+          zbl_max_outer = md.v1 ? md.fill_v1(nullptr, nullptr, nullptr) :
+              sus2_mtp_zbl::MaxPairOuterCutoff(species_count, zbl_atomic_numbers,
+                                               zbl_outer, md.typewise, md.factor);
+          zbl_max_outer_sq = zbl_max_outer * zbl_max_outer;
         }
-        zbl_max_outer =
-            sus2_mtp_zbl::MaxPairOuterCutoff(species_count, zbl_atomic_numbers,
-                                             zbl_outer,
-                                             zbl_typewise_cutoff_enabled,
-                                             zbl_typewise_cutoff_factor);
-        zbl_max_outer_sq = zbl_max_outer * zbl_max_outer;
+      } catch (const std::exception &e) {
+        error->one(FLERR, "{}", e.what());
       }
-      do {
-        header_line = std::string(tfr.next_line());
-        keyword = first_keyword(header_line);
-      } while (!zbl_enabled &&
-               (keyword == "zbl_inner" ||
-                keyword == "zbl_outer" ||
-                keyword == "zbl_typewise_cutoff_enabled" ||
-                keyword == "zbl_typewise_cutoff_factor" ||
-                keyword == "zbl_atomic_numbers"));
     }
 
     // Read the potential tag (also optional)
@@ -9493,24 +9465,37 @@ access to the buffer size that is not provided in PFR.
   if (zbl_enabled) {
     if (comm->me != 0)
       memory->create(zbl_atomic_numbers, species_count, "zbl_atomic_numbers");
+    MPI_Bcast(&zbl_v1, 1, MPI_INT, 0, world);
     MPI_Bcast(zbl_atomic_numbers, species_count, MPI_INT, 0, world);
     const int zbl_pair_count = species_count * species_count;
     memory->create(zbl_pair_inner_cutoffs, zbl_pair_count, "zbl_pair_inner_cutoffs");
     memory->create(zbl_pair_outer_cutoffs, zbl_pair_count, "zbl_pair_outer_cutoffs");
     memory->create(zbl_pair_outer_sq, zbl_pair_count, "zbl_pair_outer_sq");
     memory->create(zbl_pair_constants, zbl_pair_count, "zbl_pair_constants");
-    sus2_mtp_zbl::FillPairCutoffTables(species_count, zbl_atomic_numbers,
-                                       zbl_inner, zbl_outer,
-                                       zbl_typewise_cutoff_enabled,
-                                       zbl_typewise_cutoff_factor,
-                                       zbl_pair_inner_cutoffs,
-                                       zbl_pair_outer_cutoffs,
-                                       zbl_pair_outer_sq);
-    zbl_max_outer =
-        sus2_mtp_zbl::MaxPairOuterCutoff(species_count, zbl_atomic_numbers,
-                                         zbl_outer,
+    // Recreate the validated pair table on every rank. Both CPU and /kk
+    // consume these same cutoffs, including after replacing a potential.
+    if (zbl_v1) {
+      sus2_zbl_md::Metadata md;
+      md.v1 = true;
+      md.z.assign(zbl_atomic_numbers, zbl_atomic_numbers + species_count);
+      md.outer = zbl_outer;
+      md.factor = zbl_typewise_cutoff_factor;
+      zbl_max_outer = md.fill_v1(zbl_pair_inner_cutoffs, zbl_pair_outer_cutoffs,
+                                 zbl_pair_outer_sq);
+    } else {
+      sus2_mtp_zbl::FillPairCutoffTables(species_count, zbl_atomic_numbers,
+                                         zbl_inner, zbl_outer,
                                          zbl_typewise_cutoff_enabled,
-                                         zbl_typewise_cutoff_factor);
+                                         zbl_typewise_cutoff_factor,
+                                         zbl_pair_inner_cutoffs,
+                                         zbl_pair_outer_cutoffs,
+                                         zbl_pair_outer_sq);
+      zbl_max_outer =
+          sus2_mtp_zbl::MaxPairOuterCutoff(species_count, zbl_atomic_numbers,
+                                           zbl_outer,
+                                           zbl_typewise_cutoff_enabled,
+                                           zbl_typewise_cutoff_factor);
+    }
     zbl_max_outer_sq = zbl_max_outer * zbl_max_outer;
     sus2_mtp_zbl::FillPairConstants(species_count, zbl_atomic_numbers,
                                     zbl_pair_constants);

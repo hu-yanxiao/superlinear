@@ -32,6 +32,9 @@ class BlockedMixRadial {
         type_[t*F+mu]=old.empty()?m.radial_coeffs[mu*(m.radial_size+C)+m.radial_size+t]:old.at(t);
     }
     basis_.configure(RadialTableMode::Direct);
+    // Exporters can serialize a second, identical warp. Only exact
+    // equality permits sharing the radial evaluation of both stages.
+    if(separate_==scales_)separate_.clear();
     flat_tables_.resize(4*static_cast<std::size_t>(C)*C);
     asymmetric_ = m.text("radial_basis_type")=="RBChebyshev_sss_asym";
     fast_cheb_sss_ = (asymmetric_ || m.text("radial_basis_type")=="RBChebyshev_sss")
@@ -110,9 +113,16 @@ class BlockedMixRadial {
   int rows(bool gate,int shell) const {return (shell?L_-1:1)*(gate?G_:K_*O_);}
   int total_rows(bool gate) const {return L_*(gate?G_:K_*O_);}
   double cutoff(int shell) const {return shell?model_.angular_max_dist:model_.max_dist;}
+  std::size_t storage_bytes() const {
+    return sizeof(*this)+sizeof(double)*(inner_.capacity()+outer_.capacity()+inner_k_packed_.capacity()+
+               outer_k_packed_.capacity()+scales_.capacity()+separate_.capacity()+type_.capacity()+
+               rb_.capacity()+dr_.capacity())+sizeof(Table)*flat_tables_.capacity()+
+           sizeof(SharedTable)*shared_merged_.capacity()+shared_pair_built_.capacity();
+  }
   const RadialTableStats& stats() const {return stats_;}
   bool can_fast_direct_merged() const { return mode_==RadialTableMode::Direct && fast_cheb_sss_; }
   bool can_fast_direct_both() const { return can_fast_direct_merged() && separate_.empty(); }
+  bool expensive_shared_warp() const { return asymmetric_ && can_fast_direct_both(); }
   bool is_table_mode() const { return mode_!=RadialTableMode::Direct; }
   bool single_cutoff() const { return model_.angular_max_dist == model_.max_dist; }
 
@@ -293,98 +303,174 @@ class BlockedMixRadial {
     return true;
   }
 
-  bool eval_shared_merged_lane8(const double r[8], int ti, const int tj[8], int cnt,
-                                bool gate, bool deriv,
-                                double* __restrict dst_v, double* __restrict dst_d,
-                                unsigned long long* hits_out = nullptr) {
-    if (mode_ == RadialTableMode::Direct || !single_cutoff() || shared_merged_.empty()) return false;
-    const int width = total_rows(gate);
-    if (width <= 0 || width > 128) return false;
-    const double lo = model_.min_dist, hi = model_.max_dist;
-    const int C = model_.species_count;
-    const std::size_t stride = 2 * static_cast<std::size_t>(width);
-
-    const double* a_ptr[8];
-    double av_w[8], ad_w[8], bv_w[8], bd_w[8], dv_w[8], da_w[8], db_w[8];
-    unsigned char st_kind[8]; // 0=pad, 1=table, 2=zero(>=rc)
-    const std::size_t base_row = static_cast<std::size_t>(ti) * C;
-
-    for (int p = 0; p < cnt; ++p) {
-      const double rp = r[p];
-      if (rp >= hi) {
-        st_kind[p] = 2;
-        a_ptr[p] = nullptr;
-        continue;
-      }
-      if (!(rp >= lo)) return false;
-      const std::size_t pair = base_row + static_cast<std::size_t>(tj[p]);
-      const SharedTable& st = shared_merged_[2 * pair + static_cast<std::size_t>(gate)];
-      if (st.state != 1) return false;
-      const double x = (rp - lo) * st.inv_step;
-      const std::size_t idx = std::min(st.intervals - 1, static_cast<std::size_t>(x));
-      const double u = x - static_cast<double>(idx), w = 1.0 - u;
-      a_ptr[p] = st.knots + idx * stride;
-      av_w[p] = (1.0 + 2.0 * u) * w * w;
-      ad_w[p] = st.step * u * w * w;
-      bv_w[p] = u * u * (3.0 - 2.0 * u);
-      bd_w[p] = -st.step * u * u * w;
-      if (deriv) {
-        dv_w[p] = 6.0 * u * w * st.inv_step;
-        da_w[p] = w * (1.0 - 3.0 * u);
-        db_w[p] = u * (3.0 * u - 2.0);
-      }
-      st_kind[p] = 1;
+  // Each slot describes one contiguous shell at this edge's distance.
+  // Keep the complete knot stride even when the output is tiled. The two
+  // shells may point into one shared table or two independent local tables.
+  struct CurveSlot {
+    enum Kind : unsigned char { Zero, Direct, Interpolate };
+    Kind kind;
+    const double* a;
+    std::size_t pitch;
+    double av, ad, bv, bd, dv, da, db;
+    void set(const double* start, std::size_t width, std::size_t intervals,
+             double step, double inv_step, double dx, bool shared) {
+      const double x = shared ? dx * inv_step : dx / step;
+      const auto i = std::min(intervals-1, static_cast<std::size_t>(x));
+      const double u = x-static_cast<double>(i), w = 1-u;
+      kind = Interpolate;
+      pitch = width;
+      a = start+i*2*width;
+      av = (1+2*u)*w*w; ad = step*u*w*w;
+      bv = u*u*(3-2*u); bd = -step*u*u*w;
+      dv = shared ? 6*u*w*inv_step : 6*u*w/step;
+      da = w*(1-3*u); db = u*(3*u-2);
     }
-    for (int p = cnt; p < 8; ++p) { st_kind[p] = 0; a_ptr[p] = nullptr; }
+  };
 
-    auto prefetch_edge = [&](const double* ap) {
-      if (!ap) return;
-      const std::size_t nlines = std::min<std::size_t>((stride * 2 + 7) >> 3, 40);
-      for (std::size_t c = 0; c < nlines; ++c) fast_ops::prefetch_t0(ap + c * 8);
-    };
-    if (cnt > 0 && st_kind[0] == 1) prefetch_edge(a_ptr[0]);
-
-    alignas(64) double tv[8][128];
-    alignas(64) double td[8][128];
-    std::size_t hit_edges = 0;
-    for (int p = 0; p < cnt; ++p) {
-      if (p + 1 < cnt && st_kind[p + 1] == 1) prefetch_edge(a_ptr[p + 1]);
-      if (st_kind[p] != 1) {
-        for (int j = 0; j < width; ++j) { tv[p][j] = 0.0; if (deriv) td[p][j] = 0.0; }
-        continue;
-      }
-      const double* __restrict a = a_ptr[p];
-      const double* __restrict ad_p = a + width;
-      const double* __restrict b = a + stride;
-      const double* __restrict bd_p = b + width;
-      const double av = av_w[p], ad = ad_w[p], bv = bv_w[p], bd = bd_w[p];
-      double* __restrict vp = tv[p];
-      if (deriv) {
-        const double dv = dv_w[p], da = da_w[p], db = db_w[p];
-        double* __restrict dp = td[p];
-        #pragma omp simd
-        for (int j = 0; j < width; ++j) {
-          const double aj = a[j], bj = b[j], adj = ad_p[j], bdj = bd_p[j];
-          vp[j] = av * aj + ad * adj + bv * bj + bd * bdj;
-          dp[j] = dv * (bj - aj) + da * adj + db * bdj;
+  template<bool Deriv>
+  static void interpolate_tile(const CurveSlot slots[8], int cnt, int width,
+                               double* __restrict v, double* __restrict d) {
+    // A wide table can have thousands of columns. Transpose cache-sized
+    // column panels, independent of the model dimensions and the MPI size.
+    constexpr int panel=64;
+    alignas(64) double tv[8][panel], td[8][panel];
+    const double *vr[8], *dr[8];
+    for(int p=0;p<8;++p){vr[p]=tv[p];dr[p]=td[p];}
+    for(int first=0;first<width;first+=panel) {
+      const int size=std::min(panel,width-first);
+      for(int p=0;p<cnt;++p) {
+        const auto& l=slots[p];
+        if(l.kind==CurveSlot::Direct) {
+          // This lane already came from the analytic vector kernel.
+          for(int j=0;j<size;++j) {
+            tv[p][j]=v[8*(first+j)+p];
+            if(Deriv)td[p][j]=d[8*(first+j)+p];
+          }
+        } else if(l.kind==CurveSlot::Zero) {
+          std::fill_n(tv[p],size,0.);
+          if(Deriv)std::fill_n(td[p],size,0.);
+        } else {
+          const double* __restrict a=l.a+first;
+          const double* __restrict ad=a+l.pitch;
+          const double* __restrict b=ad+l.pitch;
+          const double* __restrict bd=b+l.pitch;
+          #pragma omp simd
+          for(int j=0;j<size;++j) {
+            tv[p][j]=l.av*a[j]+l.ad*ad[j]+l.bv*b[j]+l.bd*bd[j];
+            if(Deriv)td[p][j]=l.dv*(b[j]-a[j])+l.da*ad[j]+l.db*bd[j];
+          }
         }
+      }
+      fast_ops::transpose_8xN_to_Nx8(vr,cnt,size,reinterpret_cast<double (*)[8]>(v+8*first));
+      if(Deriv)fast_ops::transpose_8xN_to_Nx8(dr,cnt,size,reinterpret_cast<double (*)[8]>(d+8*first));
+    }
+  }
+
+  template<bool Gate>
+  bool evaluate_table_lane8(const double r[8],const int ti[8],const int tj[8],int cnt,
+                            bool deriv,double* __restrict v,double* __restrict d,
+                            unsigned long long& hits) {
+    if(!is_table_mode() || !fast_cheb_sss_)return false;
+    const double lo=model_.min_dist;
+    const int w0=rows(Gate,0), width=total_rows(Gate), shells=L_>1?2:1;
+    const auto C=static_cast<std::size_t>(model_.species_count);
+    CurveSlot slots[2][8];
+    bool local=false;
+    for(int p=0;p<cnt;++p) {
+      const auto pair=ti[p]*C+tj[p];
+      const auto& t=shared_merged_[2*pair+int(Gate)];
+      auto& s=slots[0][p];
+      if(r[p]>=model_.max_dist)s.kind=CurveSlot::Zero;
+      else if(t.state==1 && r[p]>=lo) {
+        s.set(t.knots,width,t.intervals,t.step,t.inv_step,r[p]-lo,true);
+        hits+=shells;
       } else {
-        #pragma omp simd
-        for (int j = 0; j < width; ++j) {
-          vp[j] = av * a[j] + ad * ad_p[j] + bv * b[j] + bd * bd_p[j];
+        s.kind=CurveSlot::Direct; // Resolve local tables in first-use order below.
+        local=true;
+      }
+    }
+    if(!local) {
+      if(deriv)interpolate_tile<true>(slots[0],cnt,width,v,d);
+      else interpolate_tile<false>(slots[0],cnt,width,v,d);
+      return true;
+    }
+    // Only the lazy build, memory accounting and lookup of local slots
+    // require exclusion. Published knots are immutable for this step.
+    int direct[2]={0,0};
+    #pragma omp critical(sus2_mix_fb)
+    {
+      for(int p=0;p<cnt;++p) {
+        if(slots[0][p].kind!=CurveSlot::Direct) {
+          if(shells==2) {
+            slots[1][p].kind=slots[0][p].kind;
+            if(slots[0][p].kind==CurveSlot::Interpolate) {
+              slots[1][p]=slots[0][p];
+              slots[1][p].a+=w0;
+            }
+          }
+          continue;
+        }
+        const auto pair=ti[p]*C+tj[p];
+        for(int s=0;s<shells;++s) {
+          auto& row=slots[s][p];
+          if(r[p]>=cutoff(s)){row.kind=CurveSlot::Zero;continue;}
+          if(r[p]>=lo) {
+            auto& t=flat_tables_[4*pair+2*int(Gate)+s];
+            if(!t.state)build(t,ti[p],tj[p],Gate,s);
+            if(t.state==1) {
+              row.set(t.knots.data(),rows(Gate,s),t.intervals,t.step,0.,r[p]-lo,false);
+              ++hits;
+              continue;
+            }
+            if(t.state==2)++stats_.memory_fallbacks;
+            else ++stats_.invalid_fallbacks;
+          } else ++stats_.domain_fallbacks;
+          row.kind=CurveSlot::Direct;
+          ++direct[s]; ++stats_.direct_fallbacks;
         }
       }
-      ++hit_edges;
     }
-    const double* tv_rows[8] = { tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7] };
-    fast_ops::transpose_8xN_to_Nx8(tv_rows, cnt, width, reinterpret_cast<double (*)[8]>(dst_v));
-    if (deriv) {
-      const double* td_rows[8] = { td[0], td[1], td[2], td[3], td[4], td[5], td[6], td[7] };
-      fast_ops::transpose_8xN_to_Nx8(td_rows, cnt, width, reinterpret_cast<double (*)[8]>(dst_d));
+    if(direct[0] || direct[1]) {
+      if(deriv)evaluate_direct_merged_lane8<Gate,true>(r,ti,tj,cnt,v,d);
+      else evaluate_direct_merged_lane8<Gate,false>(r,ti,tj,cnt,v,d);
     }
-    const unsigned long long h = static_cast<unsigned long long>(hit_edges * ((L_ > 1) ? 2 : 1));
-    if (hits_out) *hits_out += h;
-    else stats_.hits += h;
+    for(int s=0;s<shells;++s) {
+      if(direct[s]==8)continue;
+      const int off=s?8*w0:0;
+      if(deriv)interpolate_tile<true>(slots[s],cnt,rows(Gate,s),v+off,d+off);
+      else interpolate_tile<false>(slots[s],cnt,rows(Gate,s),v+off,nullptr);
+    }
+    return true;
+  }
+  // Reuse an entire row directly for the projection on outer channels.
+  // Do not emit partial rows if an unseen pair takes the on-demand path.
+  bool evaluate_outer_rows(const double r[8],const int ti[8],const int tj[8],int cnt,
+                           double* __restrict v,double* __restrict d,
+                           unsigned long long& hits)const {
+    const int width=total_rows(false);
+    if(!fast_cheb_sss_ || !single_cutoff() || shared_merged_.empty())return false;
+    const auto C=static_cast<std::size_t>(model_.species_count);
+    for(int p=0;p<cnt;++p){
+      if(!(r[p]>=model_.min_dist && r[p]<model_.max_dist &&
+          shared_merged_[2*(ti[p]*C+tj[p])].state==1))return false;
+    }
+    for(int p=0;p<cnt;++p){
+      const auto& st=shared_merged_[2*(ti[p]*C+tj[p])];
+      CurveSlot s;
+      s.set(st.knots,width,st.intervals,st.step,st.inv_step,r[p]-model_.min_dist,true);
+      const double* __restrict a=s.a;
+      const double* __restrict ad=a+width;
+      const double* __restrict b=ad+width;
+      const double* __restrict bd=b+width;
+      double* __restrict val=v+p*width;
+      double* __restrict der=d+p*width;
+      #pragma omp simd
+      for(int j=0;j<width;++j){
+         val[j]=s.av*a[j]+s.ad*ad[j]+s.bv*b[j]+s.bd*bd[j];
+         der[j]=s.dv*(b[j]-a[j])+s.da*ad[j]+s.db*bd[j];
+      }
+    }
+    hits+=cnt*(L_>1?2:1);
     return true;
   }
   void add_shared_hits(unsigned long long hits) { stats_.hits += hits; }
