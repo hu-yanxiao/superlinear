@@ -81,6 +81,10 @@ double vec_at(const std::vector<double>& v, int i, double fallback = 0.0) {
 
 struct CudaHostStaging {
   SUS2SL::CudaColumns columns;
+  std::vector<SUS2SL::CudaWBNRow> wbn_rows;
+  std::vector<SUS2SL::CudaWBNTerm> wbn_terms;
+  std::vector<int> wbn_offset;
+  std::vector<double> wbn_weights;
   std::vector<double> scal_coeffs, gate_scal_coeffs;
   std::vector<double> outer_rad_c, gate_rad_c, gate_fused_rad_c, static_fused_rad_c;
   std::vector<double> effect_outer_type, effect_gate_type, effect_gate_add;
@@ -202,6 +206,13 @@ bool build_cuda_model_desc(const SUS2SL::Model& m, CudaHostStaging& st,
   }
 
   d = SUS2SL::CudaModelDesc{};
+  if(m.wbn()){
+    SUS2SL::SiteBilinear(m).pack(st.wbn_rows,st.wbn_terms,st.wbn_offset,st.wbn_weights);
+    d.wbn={int(st.wbn_rows.size()),m.wbn_cross(),st.wbn_rows.data(),st.wbn_terms.data(),
+           st.wbn_offset.data(),st.wbn_weights.data()};
+    d.wbn_weights=st.wbn_weights.size();
+    d.wbn_terms=st.wbn_terms.size();
+  }
   d.species_count = C;
   d.lmax = lmax;
   d.kmax = K;
@@ -684,8 +695,6 @@ void PairSUS2Embedded::coeff(int narg,char** arg)
       }
     }
 
-    if(model.wbn() && effective_device!="cpu")
-      throw std::runtime_error("WBN and WBN-Cross require CPU sus2/embedded");
 #ifdef SUS2_SL_USE_CUDA
     if (embedded_->cuda_ctx) {
       SUS2SL::cuda_destroy(embedded_->cuda_ctx);

@@ -23,7 +23,7 @@ def read_frame(cfg):
     return cell, xyz, np.zeros_like(xyz), arr[:, keys.index("type")].astype(int)+1
 
 
-def assess(folder, exe, model, cfg, reference, ranks):
+def assess(folder, exe, model, cfg, reference, ranks, backend):
     frame = read_frame(cfg)
     cell, xyz, v, types = frame
     # Shift the cloud across both the x processor boundary and a periodic face.
@@ -32,10 +32,18 @@ def assess(folder, exe, model, cfg, reference, ranks):
     ref = json.loads(reference.read_text()) if reference.exists() else None
     results = []
     baseline = None
-    for fast, nr, request in [(1, 1, "none"), (0, 1, "none"), (1, ranks, "both")]:
+    routes = [(1, 1, "none"), (0, 1, "none"), (1, ranks, "both")]
+    if backend != "cpu":
+        routes = [(1, 1, "none")]
+    for fast, nr, request in routes:
         tag = f"fast{fast}-mpi{nr}-{request}"
         env = dict(os.environ, SUS2_SL_CPU_FAST=str(fast))
         got = audit.predict(folder/tag, exe, model, frame, "direct", nr, request, env)
+        (folder/tag/"screen").write_text(got["screen"])
+        if backend != "cpu":
+            marker = "SUS2_KOKKOS_NATIVE CUDA" if backend == "kk" else "SUS2 embedded CUDA:"
+            if marker not in got["screen"] or "direct_fp64" not in got["screen"]:
+                raise RuntimeError("Expected CUDA FP64 backend was not used")
         if baseline is None:
             baseline = got
         values = {key: baseline[key] for key in ("energy", "force", "pressure", "e")}
@@ -63,7 +71,14 @@ def main():
     ap.add_argument("--cfg", type=Path)
     ap.add_argument("--ref", type=Path)
     ap.add_argument("--ranks", type=int, default=2)
+    ap.add_argument("--backend", choices=("cpu", "gpu", "kk"), default="cpu")
     args = ap.parse_args()
+    if args.backend != "cpu":
+        inputs = audit.inputs
+        def gpu_inputs(*a, **kw):
+            return [s.replace("pair_style sus2/embedded ", "pair_style sus2/embedded/"+args.backend+" ")
+                    for s in inputs(*a, **kw)]
+        audit.inputs = gpu_inputs
     if args.model:
         if not args.cfg:
             ap.error("--cfg required with --model")
@@ -78,7 +93,7 @@ def main():
         if not args.model or args.ref:
             assert ref.is_file(), ref
         results.extend(assess(args.out/model.stem, args.exe.resolve(), model.resolve(),
-                              cfg, ref, args.ranks))
+                              cfg, ref, args.ranks, args.backend))
     (args.out/"summary.json").write_text(json.dumps(results, indent=2)+"\n")
     print(f"Passed {len(results)} checks")
 

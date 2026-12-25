@@ -79,7 +79,6 @@ template<class DeviceType>
 void PairSUS2EmbeddedKokkos<DeviceType>::coeff(int narg,char** arg)
 {
   PairSUS2Embedded::coeff(narg,arg);
-  if(model_data().wbn())error->all(FLERR,"WBN and WBN-Cross require CPU sus2/embedded");
   try {
     auto next=std::make_unique<DeviceState>();
 #ifdef KOKKOS_ENABLE_CUDA
@@ -90,7 +89,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::coeff(int narg,char** arg)
       const bool split=!mix && m.lmax>0 && m.angular_max_dist!=m.max_dist;
       // These layouts have no portable Kokkos radial evaluator. Keep the
       // existing lookup-table backend for every layout it already supports.
-      if(m.has("directional_gate_l_max") || split ||
+      if(m.wbn() || m.has("directional_gate_l_max") || split ||
          m.text("radial_basis_type")=="RBChebyshev_sss_asym") {
         int gpu=-1;
         if(cudaGetDevice(&gpu)!=cudaSuccess)throw std::runtime_error("cannot query Kokkos CUDA device");
@@ -100,6 +99,7 @@ void PairSUS2EmbeddedKokkos<DeviceType>::coeff(int narg,char** arg)
     }
 #endif
     if(!next->uses_native_cuda()) {
+      if(model_data().wbn())throw std::runtime_error("WBN requires Kokkos CUDA or CPU sus2/embedded");
       next->kernel=std::make_unique<typename DeviceState::Engine>(model_data());
       comm_forward=comm_reverse=next->kernel->communication_width();
     }

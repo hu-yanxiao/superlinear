@@ -49,7 +49,20 @@ struct CudaMixPlan {
   std::size_t amp_count;
 };
 
+struct CudaWBNRow { int physical,z,b,l; };
+struct CudaWBNTerm { int a,b,w; double c; };
+struct CudaWBN {
+  int n=0;
+  bool cross=false;
+  CudaWBNRow* rows=nullptr;
+  CudaWBNTerm* terms=nullptr;
+  int* offset=nullptr;
+  double* weights=nullptr;
+};
+
 struct CudaModelDesc {
+  CudaWBN wbn;
+  std::size_t wbn_weights=0,wbn_terms=0;
   CudaMixPlan mix{};
 
   // Core dimensions

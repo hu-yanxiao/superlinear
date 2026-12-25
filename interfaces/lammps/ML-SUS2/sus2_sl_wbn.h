@@ -5,6 +5,7 @@
 #include "sus2_sl_model.h"
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <complex>
 #include <stdexcept>
 namespace LAMMPS_NS { namespace SUS2SL {
@@ -254,6 +255,36 @@ class SiteBilinear {
         dx[physical[l*O+o]+m]=s.b[k]+s.inv[l]*(s.du[k]-dot*s.u[k]);
       }
     }
+  }
+  // Device CSR rows are indexed by m then channel. A forward term shares
+  // its input pair across O coefficient columns. Two transposed terms route
+  // the two legs back to their own inputs, including a == b.
+  template<class Row,class TermType>
+  void pack(std::vector<Row>& rows,std::vector<TermType>& terms,std::vector<int>& offset,
+            std::vector<double>& w) const {
+    rows.resize(N);
+    std::vector<int> to_device(N);
+    for(int l=0;l<L;++l)for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m){
+      const int k=(l*l+m)*O+o;
+      to_device[id(l,o)+m]=k;
+      const int z=graph[l*O+o]+m;
+      rows[k]={physical[l*O+o]+m,z,z-(cross?2*l+1:0),l};
+    }
+    std::vector<std::vector<TermType>> table(L*L+N);
+    for(const auto& block:blocks)for(const auto& p:block.pairs)for(const auto& t:block.terms){
+      const int a=to_device[p.a+t.a],b=to_device[p.b+t.b],m=block.d*block.d+t.m;
+      if(p.weight>std::size_t(INT_MAX-O))throw std::overflow_error("CUDA WBN coefficient index");
+      table[m].push_back({a,b,int(p.weight),t.c});
+      table[L*L+a].push_back({b,m*O,int(p.weight),t.c});
+      table[L*L+b].push_back({a,m*O,int(p.weight),t.c});
+    }
+    offset.push_back(0);
+    for(const auto& r:table){
+      if(terms.size()+r.size()>std::size_t(INT_MAX))throw std::overflow_error("CUDA WBN term count");
+      terms.insert(terms.end(),r.begin(),r.end());
+      offset.push_back(int(terms.size()));
+    }
+    w=weights;
   }
   std::size_t bytes() const {
     std::size_t n=sizeof(*this)+weights.capacity()*sizeof(double)+
