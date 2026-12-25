@@ -18,7 +18,7 @@ def run(work, *cmd, reject=False):
     return r.stdout
 
 
-def test(bin_dir, work, degree, rank, readout, directional, scaling):
+def test(bin_dir, work, degree, rank, readout, directional, scaling, packed=False):
     work.mkdir(parents=True)
     exe = bin_dir / "mlp-sus2"
     cfg = work / "check.cfg"
@@ -34,7 +34,7 @@ def test(bin_dir, work, degree, rank, readout, directional, scaling):
             "--two-layer-gate", "--two-layer-gate-mode=mu-scalar-full",
             "--two-layer-gate-radial-mode=shared-radial", "--two-layer-gate-k-rank=2",
             "--two-layer-gate-body-order=3", "--two-layer-gate-factor-pruning=q-total",
-            "--outer-k-rank=" + str(rank), "--body-order=3", "--sh-factor-pruning=same-k"]
+            "--outer-k-rank=" + str(rank), "--body-order=" + ("4" if packed else "3"), "--sh-factor-pruning=same-k"]
     if directional:
         opts.extend(["--directional-limits=" + directional, "--directional-channels=cross"])
     if scaling == "K":
@@ -50,7 +50,11 @@ def test(bin_dir, work, degree, rank, readout, directional, scaling):
     a = fields(start.read_text().splitlines())
     assert a["version"] == ("D4A1.wbncross" if directional else "D4A1.wbncross_plain")
     assert int(a["outer_k_rank1_basic_count"]) == 2*rank*(degree+1)**2
-    assert int(a["alpha_scalar_moments"]) == rank*(2+3*(degree+1))
+    if packed:
+        products = int(a["sh_product_count"]) - int(a["outer_k_rank1_product_begin"])
+        assert products >= 64*rank and products % rank == 0
+    else:
+        assert int(a["alpha_scalar_moments"]) == rank*(2+3*(degree+1))
     assert "outer_channel_block_size" not in a
     opts = ["--freeze-radial-shifts=true", "--skip-preinit", "--no-do-lin", "--optimizer=bfgs",
             "--optimizer-line-search=wolfe", "--optimizer-conv-tol=0",
@@ -66,6 +70,8 @@ def test(bin_dir, work, degree, rank, readout, directional, scaling):
     assert all(map(math.isfinite, weights)) and any(weights)
     result = run(work, bin_dir / "finite", trained, cfg)
     print(result.strip(), flush=True)
+    if packed:
+        print(run(work, bin_dir / "wbn_cross_packed", trained, cfg, "1", "2").strip(), flush=True)
     # All-zero site and directional weights may use the scalar linear-solve shortcut.
     z = re.sub(r"(?m)^((?:sl_attention_weights|directional_gate_weights) = )\{(.*)\}$",
                lambda m: m[1] + "{" + ", ".join(["0"] * (1+m[2].count(","))) + "}", saved)
@@ -95,8 +101,15 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("bin", type=Path, help="directory containing mlp-sus2, finite and columns")
     cli.add_argument("out", type=Path, help="fresh scratch directory")
+    cli.add_argument("--packed", action="store_true", help="run the optional two/four lane graph checks")
     args = cli.parse_args()
     os.environ.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    if args.packed:
+        os.environ["SUS2_SL_WBNCROSS_PACK"] = "1"
+        for case in ((2, 2, "shared", "", "LK"), (3, 4, "species", "2,3,2", "K"),
+                     (4, 3, "shared", "4", "LK")):
+            test(args.bin.resolve(), args.out.resolve() / ("L%d" % case[0]), *case, packed=True)
+        raise SystemExit(0)
     for case in ((1, 1, "shared", "", "K"), (2, 2, "shared", "2", "LK"),
                  (3, 3, "species", "2,3,2", "K"), (4, 2, "species", "", "LK")):
         test(args.bin.resolve(), args.out.resolve() / ("L%d" % case[0]), *case)

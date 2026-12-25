@@ -21,3 +21,40 @@ python -B wbn_cross_init.py /path/to/bin/mlp-sus2 k4.sus2 cross.sus2 wbncross
 The initialization helper accepts untrained same-channel Effect templates. It verifies the gate graph before transferring the new outer graph, retaining common coefficients, cutoffs, and species. The check covers L=1–4, K and LK maps, ordinary and asymmetric directional limits, shared and species readouts, single and dual cutoffs, two-step activation and continuation, zero and nonzero component columns, malformed group boundaries and independent finite differences.
 
 For throughput use `wbn_cross_bench trained-wbn.sus2 trained-cross.sus2 val.cfg 32 8`. The final arguments select the maximum frame count and timed passes. Two warmups precede alternating order. The output fields are BENCH, mode, pass, order, frames, atoms, seconds, atoms/s, parameters, scalar count, site weights, nonzero site weights and a finite-value checksum. Timing covers native EFS on prebuilt neighborhoods. It excludes integrator and neighbor-list construction.
+
+## Optional CPU packing
+
+Set `SUS2_SL_WBNCROSS_PACK=1` to share one validated product template across
+physical output channels in prediction and analytic mixed differentiation.
+The default is off. The grouped graph checks on load already guarantee the
+same products, coefficients and readout ordering in each group. The packed
+path gathers Z and B, uses the first group's node numbers for each lane,
+then scatters only the scalar results. Its reverse pass gathers their seeds
+and scatters the basic adjoints. Each lane keeps the original term order
+including both updates for a squared operand. The original RMS, bilinear
+contraction, readout coefficients, on-disk model and initialization are unchanged.
+
+Packing requires WBN-Cross, no joint readout, even O, at least 64 product
+terms per group and at most 8 MiB of additional workspace per invocation.
+Use four lanes when O is divisible by four and two otherwise. Other cases
+use the original graph. The workspace size is O times the index just after
+the last node of group zero, multiplied by the scalar size and doubled for
+derivatives. It is independent of the number of atoms. Compiler vectorization
+and cache pressure affect speed, so measure on the target CPU before use.
+
+Link `wbn_cross_packed.cpp` like `finite.cpp`. Run the extra suite separately
+in a fresh directory. It trains tiny two- and four-lane cases and an odd O
+fallback. It includes component columns, finite differences and continuation.
+
+```sh
+python -B wbn_cross_check.py /path/to/bin /fresh/packed/test --packed
+/path/to/bin/wbn_cross_packed fitted.sus2 val.cfg 128 8
+```
+
+The probe needs labeled frames and nonzero WBN weights. It alternates the
+two settings after two warmup passes on identical prebuilt neighborhoods.
+PACK_TIME gives zero-based pass, order, requested packing, frames, atoms,
+seconds, WBN width, nonzero count and scalar count. PACK_DIFF gives absolute
+and normalized maxima for total energy, site energy, forces, virial and the
+objective with its full gradient. The gradient uses the first two frames
+(or one if only one is present). The guard is 5e-9 for |x-y|/(1+|x|+|y|).

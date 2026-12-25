@@ -478,6 +478,9 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const int zwidth=G*H,hidden=zwidth+P;
     const size_t width=hidden+(bottleneck ? K : 0);
     std::vector<Dual> state(size_t(atoms)*width),adj(state.size());
+    CrossPack<Dual> packed_outer(WBNCross() && !JointReadoutEnabled(),O,L,
+        outer_k_rank1_basic_begin_+outer_k_rank1_basic_count_,alpha_moments_count,
+        alpha_scalar_moments,alpha_moment_mapping,outer.data(),int(sh_products_.size())-outer_start,true);
     std::vector<Dual> x(alpha_moments_count),dx(x.size()),y(H),v(L*G),dv(L*G);
     std::vector<Dual> qvalue(Q),dq(Q);
     ProjectionBatch gate_batch(bottleneck ? 0 : 2*size_t(atoms),P,Q,coeff+projection);
@@ -633,7 +636,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     }
 
     auto readout=[&](int i,int a) {
-        evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
+        if (packed_outer.lanes) packed_outer.apply<false>(sh_products_,outer_start,x.data());
+        else evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
         std::fill(dx.begin(),dx.end(),Dual{});
         const int center=linear+a;
         const Dual loss{1.,(*request.energy_weights)[i]};
@@ -649,7 +653,8 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             grad[w]+=scale*value;
             dx[id]+=coeff[w]*(scale*seed);
         }
-        reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
+        if (packed_outer.lanes) packed_outer.apply<true>(sh_products_,outer_start,dx.data());
+        else reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
     };
 
     // Only the current center stores edge primals. Retain the two

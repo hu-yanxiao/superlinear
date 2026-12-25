@@ -118,6 +118,68 @@ void reverse_graph(const std::vector<Term>& terms,int first,int end,const Scalar
         d[t.left]+=d[t.target]*(t.coeff*x[t.right]);
     }
 }
+// Loader verifies equal products, coefficients, scalar order and disjoint
+// groups in every WBN-Cross graph. Reuse group zero's native node ids.
+// This workspace lives only within one EFS or mixed-derivative call.
+template<class S>
+struct CrossPack {
+    int O=0,lanes=0,L=0,stride=0,nq=0;
+    const int *outer=nullptr,*ids=nullptr;
+    std::vector<S> data;
+    CrossPack(bool cross,int channels,int levels,int end,int nodes,
+              int count,const int* mapping,const int* offsets,int products,bool derive) {
+        if (!cross || channels%2 || channels<2 || nodes<=end || (nodes-end)%channels ||
+            count%channels || products%channels || products/channels<64) return;
+        const char* opt=std::getenv("SUS2_SL_WBNCROSS_PACK");
+        if (!opt || std::strcmp(opt,"1")) return;
+        const int W=channels%4 ? 2 : 4;
+        const int slots=end+(nodes-end)/channels;
+        if(size_t(slots)>(8u<<20)/(sizeof(S)*(1+derive)*size_t(channels)))return;
+        O=channels; lanes=W; L=levels; stride=slots; nq=count/O; ids=mapping; outer=offsets;
+        data.resize(size_t(stride)*O*(1+derive));
+    }
+    template<int W,bool Back>
+    void run(const std::vector<SHProduct>& terms,int first,S* x) {
+        const int last=first+(int(terms.size())-first)/O;
+        for(int g=0;g<O;g+=W) {
+            S* p=data.data()+stride*g;
+            S* d=Back ? p+stride*O : p;
+            std::fill(d,d+stride*W,S{});
+            // Basic scalar seeds are included in the readout, so the
+            // primitive pullback overwrites its native slot exactly once.
+            if(Back) {
+                for(int j=0;j<nq;++j)for(int k=0;k<W;++k)
+                    d[ids[j]*W+k]=x[ids[(g+k)*nq+j]];
+                for(int t=last;t-->first;) {
+                    const auto& v=terms[t];
+                    // Update right before left, including equal operands.
+                    for(int k=0;k<W;++k)
+                        d[v.right*W+k]+=d[v.target*W+k]*(v.coeff*p[v.left*W+k]);
+                    for(int k=0;k<W;++k)
+                        d[v.left*W+k]+=d[v.target*W+k]*(v.coeff*p[v.right*W+k]);
+                }
+            }
+            for(int l=0;l<L;++l)for(int m=-(2*l+1);m<=2*l;++m)
+                for(int k=0;k<W;++k) {
+                    const int at=(outer[l*O]+m)*W+k,id=outer[l*O+g+k]+m;
+                    if(Back)x[id]=d[at]; else p[at]=x[id];
+                }
+            if(!Back) {
+                for(int t=first;t<last;++t) {
+                    const auto& v=terms[t];
+                    for(int k=0;k<W;++k)
+                        p[v.target*W+k]+=v.coeff*p[v.left*W+k]*p[v.right*W+k];
+                }
+                for(int j=0;j<nq;++j)for(int k=0;k<W;++k)
+                    x[ids[(g+k)*nq+j]]=p[ids[j]*W+k];
+            }
+        }
+    }
+    template<bool Back> void apply(const std::vector<SHProduct>& terms,int first,S* x) {
+        if(lanes==4)run<4,Back>(terms,first,x);
+        else run<2,Back>(terms,first,x);
+    }
+};
 // Only exactly opposite images with transposed ordered types can share
 // a bilateral calculation. Positive keys are visited before negative keys.
 // Incomplete lists, periodic self images and unmatched duplicates work
@@ -490,6 +552,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const size_t width=size_t(G)*H+P+(bottleneck ? K : 0)+(inner_readout ? Q : 0);
     std::vector<double> state(size_t(atoms)*width),adj(derive ? state.size() : 0);
     const int signal_begin=G*H,hidden_begin=G*H+P,q_begin=hidden_begin+(bottleneck ? K : 0);
+    CrossPack<double> packed_outer(WBNCross() && !JointReadoutEnabled(),O,L,
+        outer_k_rank1_basic_begin_+outer_k_rank1_basic_count_,alpha_moments_count,
+        alpha_scalar_moments,alpha_moment_mapping,outer.data(),int(sh_products_.size())-outer_start,derive);
     std::vector<double> x(alpha_moments_count),dx(x.size()),v(L*G),dv(L*G),y(H),dy(3*H);
     const int g0=two_layer_gate_k_rank_product_begin_, g1=two_layer_gate_k_rank_product_end_;
     ProjectionBatch gate_batch((cross_channels || !J) && !bottleneck && !tanh_projection ? atoms : 0,P,Q,projection);
@@ -770,7 +835,8 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         if (lab.wbn) bilinear.forward(x.data());
         if (lab.gram_heads) gram.forward(x.data());
         if (lab.rms_size) rms.forward(x.data());
-        evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
+        if (packed_outer.lanes) packed_outer.apply<false>(sh_products_,outer_start,x.data());
+        else evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
         if (derive) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
         double head=0;
@@ -833,7 +899,8 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         cfg.energy+=cfg.cal_se[i];
         if (!derive) continue;
 
-        reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
+        if (packed_outer.lanes) packed_outer.apply<true>(sh_products_,outer_start,dx.data());
+        else reverse_graph(sh_products_,outer_start,int(sh_products_.size()),x.data(),dx.data());
         if (lab.rms_size) rms.reverse(dx.data(),nullptr);
         if (lab.coupling) cg.reverse(local_adj,dx.data(),nullptr);
         if (lab.wbn) bilinear.reverse(dx.data(),nullptr);
