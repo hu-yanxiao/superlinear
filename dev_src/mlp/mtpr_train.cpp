@@ -3049,7 +3049,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	trainer.force_log_cosh_scale = force_log_cosh_scale;
 
 	if (prank == 0)
-		std::cout << "SUS2.superlinear (2026-10-18)"
+		std::cout << "SUS2.superlinear (2026-12-25)"
 		          << " | potential from " << args[0]
 		          << ", database: " << args[1] << std::endl;
 	if (prank == 0 && inline_sh_model)

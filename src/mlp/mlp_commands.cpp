@@ -23,7 +23,7 @@
 #include "../../src/mlp/train.h"
 #include "../../src/mlp/calc_errors.h"
 
-const char version_str[] = "SUS2.superlinear (2026-10-18)";
+const char version_str[] = "SUS2.superlinear (2026-12-25)";
 
 using namespace std;
 

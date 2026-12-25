@@ -21,15 +21,15 @@ CPP
 "$tmp_dir/banner_check" > "$tmp_dir/banner.out"
 
 grep -Fxq "SUS2.superlinear" "$tmp_dir/banner.out"
-grep -Fxq "Branch: main" "$tmp_dir/banner.out"
-grep -Fxq "Version: 2026-10-18" "$tmp_dir/banner.out"
+grep -Fxq "Branch: codex/sl-wbn-standalone-20261224" "$tmp_dir/banner.out"
+grep -Fxq "Version: 2026-12-25" "$tmp_dir/banner.out"
 grep -Fxq "Mode: MPI (4 ranks)" "$tmp_dir/banner.out"
 
 grep -Fq \
-	'const char version_str[] = "SUS2.superlinear (2026-10-18)";' \
+	'const char version_str[] = "SUS2.superlinear (2026-12-25)";' \
 	"$repo_dir/src/mlp/mlp_commands.cpp"
 grep -Fq \
-	'std::cout << "SUS2.superlinear (2026-10-18)"' \
+	'std::cout << "SUS2.superlinear (2026-12-25)"' \
 	"$repo_dir/dev_src/mlp/mtpr_train.cpp"
 
 if grep -En \
