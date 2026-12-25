@@ -764,7 +764,8 @@ void Kernel::outer_blocked(){const Model&m=model_;int M=m.moments,F=m.radial_fun
       std::size_t(&e-edges_.data())<step_fixed_ready_.size()/2?step_adaptive_radial_.data()+std::size_t(&e-edges_.data())*step_adaptive_width_:nullptr,false);for(std::size_t b=0;b<v.size();++b)outer_moments_[e.i*M+outer_begin_+b]+=v[b];}
  stage(1);
  const int outer_nprod = int(fast_products_.size()) - outer_product_;
- if(outer_energy_fused_){
+ if(site_)outer_rows(0,owned_);
+ else if(outer_energy_fused_){
   graph_batch8_outer_fwd_rev(primitive_width(m,outer_rank_), owned_);
  } else {
   if(!fast_products_.empty() && outer_nprod>=150 && owned_>=2 && M<=4096) graph_batch8_fwd(outer_moments_.data(), M, owned_, false);

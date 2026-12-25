@@ -79,6 +79,7 @@ template<class DeviceType>
 void PairSUS2EmbeddedKokkos<DeviceType>::coeff(int narg,char** arg)
 {
   PairSUS2Embedded::coeff(narg,arg);
+  if(model_data().wbn())error->all(FLERR,"WBN and WBN-Cross require CPU sus2/embedded");
   try {
     auto next=std::make_unique<DeviceState>();
 #ifdef KOKKOS_ENABLE_CUDA

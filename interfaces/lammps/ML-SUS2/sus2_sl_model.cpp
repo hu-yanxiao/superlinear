@@ -229,6 +229,11 @@ void Model::load(const std::string &path) {
         require(previous==(directional_channels_cross() ? "directional_gate_limits" : "directional_gate_l_max"),"misplaced "+key);
       if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
     }
+    if(key.compare(0,13,"sl_attention_")==0) {
+      require(wbn() && key=="sl_attention_weights" && depth==0 &&
+              previous==(directional_channels_cross()?"directional_gate_weights":"two_layer_gate_radial_mixing_coeffs"),
+              "unexpected or misplaced "+key);
+    }
     zbl_order.key(key);
     previous=key;
     while(depth>0 && std::getline(in,line)) {
@@ -309,7 +314,8 @@ sus2::directional::Limits Model::directional_limits() const {
 
 void Model::validate() const {
   validate_index_capacity(*this);
-  const auto ver=text("version");
+  const auto ver=base_version();
+  require(wbn()==has("sl_attention_weights"),"inconsistent WBN header and weights");
   const bool transverse=directional_transverse();
   const bool directional=transverse || ver=="1.14.0" || ver=="1.15.0";
   std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
@@ -444,12 +450,25 @@ void Model::validate() const {
   if(boolean("outer_k_rank1_enabled")) {
     const int ro=integer("outer_k_rank",1), begin=integer("outer_k_rank1_basic_begin"), n=integer("outer_k_rank1_basic_count"), p=integer("outer_k_rank1_product_begin");
     require(ro>0 && (outer!="legacy-plus-mixer" || ro<=kmax),"invalid outer rank");
-    require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
+    require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1)*(wbn_cross()?2:1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
+    if(wbn()) {
+      require(lmax>=1 && lmax<=4 && !boolean("joint_readout_enabled"),"unsupported WBN angular order or joint readout");
+      if(wbn_cross())require(channel=="same-channel" && !has("outer_channel_block_size"),
+                             "WBN-Cross requires independent physical channels");
+      const auto count_w=numbers("sl_attention_weights").size();
+      std::size_t remaining=count_w;
+      for(int j=0;j<=lmax;++j)for(int h=0;h<=j;++h)for(int d=j-h;d<=lmax && d<=j+h;d+=2){
+        const size_t pairs=j==h?size_t(ro)*(ro+1)/2:size_t(ro)*ro;
+        require(pairs<=remaining/ro,"missing WBN weights");
+        remaining-=pairs*ro;
+      }
+      require(remaining==0,"extra WBN weights");
+    }
     const size_t nw=numbers("outer_k_rank1_weights").size();
     require(nw==0 || nw==static_cast<size_t>(lmax+1)*ro*kmax,"invalid outer contraction weights");
   } else require(outer=="legacy-plus-mixer","outer radial mode requires ranked graph");
-  if(channel=="grouped-cross") {
-    const int rank=integer("outer_k_rank",1), width=integer("outer_channel_block_size"), H=(lmax+1)*(lmax+1);
+  if(channel=="grouped-cross" || wbn_cross()) {
+    const int rank=integer("outer_k_rank",1)*(wbn_cross()?2:1), width=wbn_cross()?2:integer("outer_channel_block_size"), H=(lmax+1)*(lmax+1);
     const int begin=integer("outer_k_rank1_basic_begin"), first=integer("outer_k_rank1_product_begin"), end=begin+rank*H;
     std::vector<int> group(moments,-1);
     for(int l=0;l<=lmax;++l) for(int o=0;o<rank;++o) for(int m=-l;m<=l;++m)
