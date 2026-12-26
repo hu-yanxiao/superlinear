@@ -99,6 +99,8 @@ public:
 	double InnerCutoff() const;
 	double OuterCutoff() const;
 	double MaxOuterCutoff() const;
+    // A complete physical bond, using the very same precomputed pair table as EFS.
+    double PairEnergy(int i, int j, double distance) const;
 	bool TypewiseCutoffEnabled() const;
 	double TypewiseCutoffFactor() const;
 	ZBLRadiusTable RadiusTable() const { return radius_table_; }

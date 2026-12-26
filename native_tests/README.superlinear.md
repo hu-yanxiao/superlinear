@@ -39,8 +39,24 @@ link_probe "$candidate" "$new_obj" directional_regularized_fit "$scratch/reg"
 link_probe "$candidate" "$new_obj" directional_linear_components "$scratch/linear"
 link_probe "$candidate" "$new_obj" zbl_evaluation_check "$scratch/zbl-eval"
 link_probe "$candidate" "$new_obj" two_cutoff_predict "$scratch/predict"
+link_probe "$candidate" "$new_obj" effective_pairs "$scratch/ep"
 cli="$candidate/bin/mlp-sus2"
 ```
+
+## Effective pairs
+
+```bash
+python dev_test/effective_pairs_check.py "$cli" --reference "$reference/bin/mlp-sus2"
+"$scratch/ep" model.sus2 frames.cfg 3
+```
+
+The Python test runs on generated Static and Effect models with populated
+coefficients. Pass a pre-projection executable for the optional four-column
+q0 comparison. The test also runs without `--reference`. The C++ probe
+accepts any supported potential and a CFG, compares each site's partition
+with a separate native evaluation, and checks for changed inputs or forces
+after analysis. The optional positive repeat count prints milliseconds per
+call with an existing neighbor list. See [the format](../docs/effective-pairs.md).
 
 ## Prediction and training
 

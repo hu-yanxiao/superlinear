@@ -95,7 +95,7 @@ template<class T> class Bilinear {
     // Mix the raw Z channels before contracting with B. Each B and all
     // of Z are snapshots, so the cubic output cannot feed another path.
     // For reverse, x still holds the unmodified incoming adjoint.
-    template<bool backward> void third_pass(T* x,double* grad) {
+    template<bool backward, bool Partition=false> void third_pass(T* x,double* grad) {
         int offset=plan.block;
         if(backward)std::fill(doriginal.begin(),doriginal.end(),T(0.));
         for(const auto& row:plan.third)for(int o=0;o<O;++o) {
@@ -113,8 +113,9 @@ template<class T> class Bilinear {
                 T* db=&dinc[id(row.J,o,O)];
                 for(const auto& t:row.terms) {
                     const T seed=t.c*y[t.d];
-                    db[t.j]+=seed*mix[t.h];
-                    dmix[t.h]+=seed*b[t.j];
+                    // A cubic term assigns one third to each of its Z legs.
+                    db[t.j]+=(Partition ? (2./3.)*seed : seed)*mix[t.h];
+                    dmix[t.h]+=(Partition ? (1./3.)*seed : seed)*b[t.j];
                 }
                 for(int c=start;c<stop;++c) {
                     const int k=offset+c-start;
@@ -195,7 +196,10 @@ public:
     void finish(double* grad) {
         if(chi && !deffective.empty())fold<true>(grad);
     }
-    void reverse(T* dx,double* grad) {
+    void reverse(T* dx,double* grad) { propagate<false>(dx,grad); }
+    void project_pairs(T* dx) { propagate<true>(dx,nullptr); }
+private:
+    template<bool Partition> void propagate(T* dx,double* grad) {
         if(chi && grad) {
             if(deffective.empty())deffective.resize(plan.block);
             grad=deffective.data();
@@ -211,12 +215,12 @@ public:
             if(gate)dg[o]+=seed*inc[k];
         }
         if(!plan.third.empty()) {
-            third_pass<true>(dx,grad);
+            third_pass<true,Partition>(dx,grad);
             // The third leg bypasses the WBN RMS normalization.
             for(int j=0;j<L;++j)for(int o=0;o<O;++o)for(int m=0;m<=2*j;++m)
                 dx[output[j*O+o]+m]+=doriginal[id(j,o,O)+m];
         }
-        if(gate)for(int o=0;o<O;++o) {
+        if(!Partition && gate)for(int o=0;o<O;++o) {
             const T dt=invO*dg[o]*g[o]*(T(2.)-g[o]);
             for(int b=0;b<O;++b) {
                 const int k=plan.block+o*O+b;
@@ -245,6 +249,13 @@ public:
             }
         }
         for(int j=0;j<L;++j) {
+            // Keep the measured normalization and gates fixed. Each
+            // bilinear term has two incidences and the residual has one.
+            if (Partition) {
+                for(int o=0;o<O;++o)for(int m=0;m<=2*j;++m)
+                    dx[output[j*O+o]+m]+=.5*inv[j]*du[id(j,o,O)+m];
+                continue;
+            }
             T s=0.;
             for(int r=j*j*O;r<(j+1)*(j+1)*O;++r)s+=du[r]*u[r];
             s=(1./(O*(2*j+1)))*s;

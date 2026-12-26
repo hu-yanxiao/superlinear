@@ -12,6 +12,7 @@
 #include <complex>
 #include <cstdlib>
 #include <cctype>
+#include <climits>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -7353,183 +7354,7 @@ void MLMTPR::CalcpartialE(Configuration& cfg, ofstream& ofs)
 	}
 }
 
-void MLMTPR::CalcEij(Configuration& cfg, ofstream& ofs)
-{
- if (TwoLayerGateReadoutIncludesConstant()) ERROR("calc-eij is not qualified for inner readout with a constant; use calc-efs");
-	if (UsesSpeciesReadout())
-		ERROR("calc-eij is not qualified for species readout; use calc-efs for total predictions");
-	if (!is_sh_potential_)
-		ERROR("calc-eij currently supports SUS2-SH models only");
-	if (OuterUsesPureRadialMatrix() || OuterUsesAdaptiveRadialCoefficients())
-		ERROR("calc-eij does not yet support distance-matrix or adaptive radial models; use calc-efs for their physical energies and forces");
-	if (!has_sh_scalar_info_)
-		ERROR("calc-eij requires sh_scalar_info metadata; initialize or rewrite the model with --write-sh-scalar-info");
-	if (TwoLayerResidualEnabled())
-		ERROR("calc-eij does not support two-layer residual models");
-	ofs.setf(ios::scientific);
-	ofs.precision(15);
-
-	struct DirectedPair {
-		int center = -1;
-		int neighbor = -1;
-		int type_center = -1;
-		int type_neighbor = -1;
-		Vector3 vec;
-		double dist = 0.0;
-		double energy = 0.0;
-	};
-
-	Neighborhoods neighborhoods(cfg, CutOff());
-	PrepareEvalCaches();
-
-	const bool use_two_layer_gate = RequiresTwoLayerGateEvaluation();
-	if (!use_two_layer_gate) {
-		two_layer_full_edge_cache_for_next_calc_ = false;
-		two_layer_reuse_full_edge_cache_once_ = false;
-		two_layer_forward_final_moment_cache_ready_ = false;
-		active_two_layer_gate_values_ = nullptr;
-		active_two_layer_gate_adjoints_ = nullptr;
-		active_two_layer_edge_cache_atom_index_ = -1;
-	} else {
-		two_layer_full_edge_cache_for_next_calc_ = false;
-		two_layer_reuse_full_edge_cache_once_ = false;
-		two_layer_forward_final_moment_cache_ready_ = false;
-		BuildTwoLayerEdgePrimitiveCache(neighborhoods, false, false);
-		PrepareTwoLayerGateValues(cfg, neighborhoods);
-		active_two_layer_gate_values_ = &two_layer_gate_values_;
-		active_two_layer_gate_adjoints_ = nullptr;
-	}
-
-	std::vector<DirectedPair> directed_pairs;
-	std::vector<double> edge_basic_values;
-	std::vector<double> edge_basic_weights;
-	std::vector<double> readout_edge_basic_values;
-	std::vector<double> readout_edge_basic_weights;
-	std::vector<double> readout_scalar_coeffs;
-	const bool use_fast_projection = UseFastCalcEijProjection();
-	for (int ind = 0; ind < cfg.size(); ++ind) {
-		if (use_two_layer_gate)
-			active_two_layer_edge_cache_atom_index_ = ind;
-		const Neighborhood& nbh = neighborhoods[ind];
-		CalcSHMomentValuesOnly(nbh);
-		if (use_fast_projection)
-			CalcSHDirectedEffectivePairWeights(nbh, edge_basic_weights);
-		const size_t pair_offset = directed_pairs.size();
-		for (int j = 0; j < nbh.count; ++j) {
-			DirectedPair pair;
-			pair.center = ind;
-			pair.neighbor = nbh.inds[j];
-			pair.type_center = nbh.my_type;
-			pair.type_neighbor = nbh.types[j];
-			pair.vec = nbh.vecs[j];
-			pair.dist = nbh.dists[j];
-			pair.energy = use_fast_projection
-				? CalcSHDirectedEffectivePairEnergyFromWeights(
-					nbh, j, edge_basic_values, edge_basic_weights)
-				: CalcSHDirectedEffectivePairEnergy(
-					nbh, j, edge_basic_values);
-				directed_pairs.push_back(pair);
-		}
-
-		if (TwoLayerGateReadoutEnabled()) {
-			const int gate_count = TwoLayerGateScalarCount();
-			readout_scalar_coeffs.resize(gate_count);
-			const double center_linear = linear_coeffs[nbh.my_type];
-			bool has_nonzero_readout = false;
-			for (int q = 0; q < gate_count; ++q) {
-				readout_scalar_coeffs[q] =
-					center_linear * TwoLayerGateReadoutCoeff(q + InnerReadoutScalarOffset());
-				has_nonzero_readout = has_nonzero_readout
-					|| readout_scalar_coeffs[q] != 0.0;
-			}
-			if (has_nonzero_readout) {
-				bool loaded_gate_moments = false;
-				const int cached_moment_count = static_cast<int>(
-					two_layer_gate_required_moment_indices_.size());
-				const size_t moment_offset =
-					static_cast<size_t>(ind) * cached_moment_count;
-				if (cached_moment_count > 0
-				    && moment_offset + cached_moment_count
-				        <= two_layer_gate_moment_values_cache_.size()) {
-					const double* cached_moments =
-						two_layer_gate_moment_values_cache_.data() + moment_offset;
-					for (int m = 0; m < cached_moment_count; ++m)
-						moment_vals[two_layer_gate_required_moment_indices_[m]] =
-							cached_moments[m];
-					loaded_gate_moments = true;
-				}
-				if (!loaded_gate_moments)
-					CalcTwoLayerGateScalarValuesOnly(
-						nbh, sh_gate_scalar_values_, ind);
-				CalcSHDirectedEffectivePairWeights(
-					nbh,
-					readout_edge_basic_weights,
-					&two_layer_gate_scalar_indices_,
-					&readout_scalar_coeffs);
-				for (int j = 0; j < nbh.count; ++j) {
-					CalcTwoLayerGateEdgeBasicValues(
-						nbh, j, ind, readout_edge_basic_values);
-					double readout_pair_energy = 0.0;
-					for (int basic = 0; basic < alpha_index_basic_count; ++basic)
-						readout_pair_energy +=
-							readout_edge_basic_weights[basic]
-							* readout_edge_basic_values[basic];
-					directed_pairs[pair_offset + static_cast<size_t>(j)].energy +=
-						readout_pair_energy;
-				}
-			}
-		}
-	}
-
-	active_two_layer_edge_cache_atom_index_ = -1;
-	if (use_two_layer_gate)
-		active_two_layer_gate_values_ = nullptr;
-	active_two_layer_gate_adjoints_ = nullptr;
-
-	std::vector<char> used(directed_pairs.size(), 0);
-	const double base_tol = 1.0e-8;
-	for (size_t i = 0; i < directed_pairs.size(); ++i) {
-		if (used[i])
-			continue;
-		used[i] = 1;
-		const DirectedPair& first = directed_pairs[i];
-		double pair_energy = first.energy;
-
-		if (first.center != first.neighbor) {
-			int reverse_index = -1;
-			for (size_t k = i + 1; k < directed_pairs.size(); ++k) {
-				if (used[k])
-					continue;
-				const DirectedPair& candidate = directed_pairs[k];
-				if (candidate.center != first.neighbor
-				    || candidate.neighbor != first.center)
-					continue;
-				const double dist_tol =
-					base_tol * std::max(1.0, std::max(first.dist, candidate.dist));
-				if (std::abs(candidate.dist - first.dist) > dist_tol)
-					continue;
-				double vec_err = 0.0;
-				for (int a = 0; a < 3; ++a) {
-					const double sum = candidate.vec[a] + first.vec[a];
-					vec_err += sum * sum;
-				}
-				if (std::sqrt(vec_err) > dist_tol)
-					continue;
-				reverse_index = static_cast<int>(k);
-				break;
-			}
-			if (reverse_index >= 0) {
-				used[reverse_index] = 1;
-				pair_energy += directed_pairs[reverse_index].energy;
-			}
-		}
-
-		const int type0 = std::min(first.type_center, first.type_neighbor);
-		const int type1 = std::max(first.type_center, first.type_neighbor);
-		ofs << type0 << ' ' << type1 << ' '
-		    << first.dist << ' ' << pair_energy << '\n';
-	}
-}
+#include "mtpr_effective_pairs.inc"
 
 
 
@@ -12474,6 +12299,12 @@ void MLMTPR::CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals)
 		CalcSHBasisFuncs(Neighborhood, bf_vals);
 		return;
 	}
+    CartesianMomentRows<false>(Neighborhood, bf_vals, nullptr);
+}
+
+template<bool Pairs>
+void MLMTPR::CartesianMomentRows(const Neighborhood& Neighborhood, double* bf_vals, double* rows)
+{
 	int C = species_count;						//number of different species in current potential
 	int R = p_RadialBasis->rb_size;				//number of Chebyshev polynomials constituting one radial function
 
@@ -12541,6 +12372,7 @@ void MLMTPR::CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals)
 			double mult0 = pow0*pow1*pow2;
 
 			moment_vals[i] += val * mult0;
+            if (Pairs) rows[size_t(j)*alpha_index_basic_count+i] = val * mult0;
 		}
 	}
 

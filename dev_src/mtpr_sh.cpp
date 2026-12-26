@@ -208,179 +208,6 @@ double RealSHDer(const double* ders, int l, int m, int a)
 	return ders[3 * SHFlatIndex(l, m) + a];
 }
 
-double SHCGFactorial(int n)
-{
-	if (n < 0)
-		return 0.0;
-	double value = 1.0;
-	for (int i = 2; i <= n; ++i)
-		value *= static_cast<double>(i);
-	return value;
-}
-
-bool SHTriangle(int l1, int l2, int l3)
-{
-	return std::abs(l1 - l2) <= l3 && l3 <= l1 + l2;
-}
-
-double SHClebschGordan(int j1, int m1, int j2, int m2, int j, int m)
-{
-	if (m != m1 + m2)
-		return 0.0;
-	if (!SHTriangle(j1, j2, j))
-		return 0.0;
-	if (std::abs(m1) > j1 || std::abs(m2) > j2 || std::abs(m) > j)
-		return 0.0;
-
-	const double pref1 = std::sqrt((2.0 * j + 1.0)
-		* SHCGFactorial(j1 + j2 - j)
-		* SHCGFactorial(j1 - j2 + j)
-		* SHCGFactorial(-j1 + j2 + j)
-		/ SHCGFactorial(j1 + j2 + j + 1));
-	const double pref2 = std::sqrt(SHCGFactorial(j1 + m1)
-		* SHCGFactorial(j1 - m1)
-		* SHCGFactorial(j2 + m2)
-		* SHCGFactorial(j2 - m2)
-		* SHCGFactorial(j + m)
-		* SHCGFactorial(j - m));
-
-	double sum = 0.0;
-	for (int k = 0; k <= 64; ++k) {
-		const int a = j1 + j2 - j - k;
-		const int b = j1 - m1 - k;
-		const int c = j2 + m2 - k;
-		const int d = j - j2 + m1 + k;
-		const int e = j - j1 - m2 + k;
-		if (a < 0 || b < 0 || c < 0 || d < 0 || e < 0)
-			continue;
-		const double term = ((k % 2) ? -1.0 : 1.0)
-			/ (SHCGFactorial(k) * SHCGFactorial(a)
-			   * SHCGFactorial(b) * SHCGFactorial(c)
-			   * SHCGFactorial(d) * SHCGFactorial(e));
-		sum += term;
-	}
-	return pref1 * pref2 * sum;
-}
-
-std::complex<double> SHRealFromComplexCoeff(int real_m, int complex_m)
-{
-	const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
-	if (real_m == 0)
-		return complex_m == 0 ? std::complex<double>(1.0, 0.0)
-		                      : std::complex<double>(0.0, 0.0);
-	const int a = std::abs(real_m);
-	if (std::abs(complex_m) != a)
-		return std::complex<double>(0.0, 0.0);
-	if (real_m > 0) {
-		if (complex_m == a)
-			return inv_sqrt2 * ParitySign(a);
-		return inv_sqrt2;
-	}
-	if (complex_m == a)
-		return std::complex<double>(0.0, -inv_sqrt2 * ParitySign(a));
-	return std::complex<double>(0.0, inv_sqrt2);
-}
-
-std::complex<double> SHRealCouplingPhase(int l1, int l2, int L)
-{
-	switch ((l1 + l2 - L) & 3) {
-	case 0:
-		return std::complex<double>(1.0, 0.0);
-	case 1:
-		return std::complex<double>(0.0, 1.0);
-	case 2:
-		return std::complex<double>(-1.0, 0.0);
-	default:
-		return std::complex<double>(0.0, -1.0);
-	}
-}
-
-double SHRealCouplingCoeff(int l1, int rm1, int l2, int rm2, int L, int rM)
-{
-	std::complex<double> sum(0.0, 0.0);
-	for (int M = -L; M <= L; ++M) {
-		const std::complex<double> out_u =
-			std::conj(SHRealFromComplexCoeff(rM, M));
-		if (std::abs(out_u) == 0.0)
-			continue;
-		for (int m1 = -l1; m1 <= l1; ++m1) {
-			const std::complex<double> in1 = SHRealFromComplexCoeff(rm1, m1);
-			if (std::abs(in1) == 0.0)
-				continue;
-			for (int m2 = -l2; m2 <= l2; ++m2) {
-				const std::complex<double> in2 =
-					SHRealFromComplexCoeff(rm2, m2);
-				if (std::abs(in2) == 0.0)
-					continue;
-				const double cg = SHClebschGordan(l1, m1, l2, m2, L, M);
-				if (std::abs(cg) < 1.0e-14)
-					continue;
-				sum += out_u * cg * in1 * in2;
-			}
-		}
-	}
-	sum *= SHRealCouplingPhase(l1, l2, L);
-	if (std::abs(sum.imag()) > 1.0e-10)
-		ERROR("SUS2-SH effective-pair CG transform produced a non-real coefficient.");
-	return sum.real();
-}
-
-std::vector<double> CoupleSHTensors(const std::vector<double>& left,
-                                    int l_left,
-                                    const std::vector<double>& right,
-                                    int l_right,
-                                    int l_out)
-{
-	std::vector<double> out(2 * l_out + 1, 0.0);
-	for (int m_left = -l_left; m_left <= l_left; ++m_left) {
-		const double left_value = left[m_left + l_left];
-		if (left_value == 0.0)
-			continue;
-		for (int m_right = -l_right; m_right <= l_right; ++m_right) {
-			const double right_value = right[m_right + l_right];
-			if (right_value == 0.0)
-				continue;
-			const double product = left_value * right_value;
-			for (int m_out = -l_out; m_out <= l_out; ++m_out) {
-				const double coeff = SHRealCouplingCoeff(
-					l_left, m_left, l_right, m_right, l_out, m_out);
-				if (std::abs(coeff) < 1.0e-12)
-					continue;
-				out[m_out + l_out] += coeff * product;
-			}
-		}
-	}
-	return out;
-}
-
-void CoupleSHTensorArrays(const double* left,
-                          int l_left,
-                          const double* right,
-                          int l_right,
-                          int l_out,
-                          double* out)
-{
-	std::fill(out, out + 2 * l_out + 1, 0.0);
-	for (int m_left = -l_left; m_left <= l_left; ++m_left) {
-		const double left_value = left[m_left + l_left];
-		if (left_value == 0.0)
-			continue;
-		for (int m_right = -l_right; m_right <= l_right; ++m_right) {
-			const double right_value = right[m_right + l_right];
-			if (right_value == 0.0)
-				continue;
-			const double product = left_value * right_value;
-			for (int m_out = -l_out; m_out <= l_out; ++m_out) {
-				const double coeff = SHRealCouplingCoeff(
-					l_left, m_left, l_right, m_right, l_out, m_out);
-				if (std::abs(coeff) < 1.0e-12)
-					continue;
-				out[m_out + l_out] += coeff * product;
-			}
-		}
-	}
-}
-
 bool SHUsesPrecomputedLmpTable(AnyRadialBasis* radial_basis)
 {
 	if (radial_basis == nullptr)
@@ -3753,7 +3580,25 @@ void MLMTPR::CalcSHMomentValuesOnly(const Neighborhood& nbh)
 	CalcSHMomentValuesOnlyLegacy(nbh);
 }
 
+// Store only one center's primitive rows, never a graph or a full
+// descriptor vector per edge. The ordinary prediction instantiations
+// have no stores, allocations or branches for effective pairs.
+void MLMTPR::SHMomentRows(const Neighborhood& nbh, double* raw, double* mixed)
+{
+    if (TwoLayerGateRadialMixingEnabled()) MixedMomentRows<true>(nbh, raw, mixed);
+    else {
+        two_layer_gate_radial_mixing_active_eval_ = false;
+        LegacyMomentRows<true>(nbh, raw);
+    }
+}
+
 void MLMTPR::CalcSHMomentValuesOnlyLegacy(const Neighborhood& nbh)
+{
+    LegacyMomentRows<false>(nbh, nullptr);
+}
+
+template<bool Pairs>
+void MLMTPR::LegacyMomentRows(const Neighborhood& nbh, double* rows)
 {
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	if (sh_l_max_ < 0 || sh_l_max_ > kMaxSHL)
@@ -3899,8 +3744,9 @@ void MLMTPR::CalcSHMomentValuesOnlyLegacy(const Neighborhood& nbh)
 						for (int cursor = begin; cursor < end; ++cursor) {
 							const int i = basic_indices_by_mu_[cursor];
 							const int sh_index = basic_sh_index_cache_[i];
-							moment_vals[i] +=
-								scaled_radial * sh_values_use[sh_index];
+							const double term = scaled_radial * sh_values_use[sh_index];
+							moment_vals[i] += term;
+							if (Pairs) rows[size_t(j)*alpha_index_basic_count+i] = term;
 						}
 					}
 				} else {
@@ -3913,8 +3759,9 @@ void MLMTPR::CalcSHMomentValuesOnlyLegacy(const Neighborhood& nbh)
 					for (int i = 0; i < alpha_index_basic_count; ++i) {
 						const int mu = basic_mu_cache_[i];
 						const int sh_index = basic_sh_index_cache_[i];
-						moment_vals[i] +=
-							gate_scaled_radial_by_mu[mu] * sh_values_use[sh_index];
+						const double term = gate_scaled_radial_by_mu[mu] * sh_values_use[sh_index];
+						moment_vals[i] += term;
+						if (Pairs) rows[size_t(j)*alpha_index_basic_count+i] = term;
 					}
 				}
 		}
@@ -3939,7 +3786,13 @@ void MLMTPR::CalcSHMomentValuesOnlyLegacy(const Neighborhood& nbh)
 
 void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 {
-	if (pure_w_execution_.basis && HasTwoLayerEdgePrimitiveCache(-1, false, false)) {
+    MixedMomentRows<false>(nbh, nullptr, nullptr);
+}
+
+template<bool Pairs>
+void MLMTPR::MixedMomentRows(const Neighborhood& nbh, double* rows, double* mixed)
+{
+	if (!Pairs && pure_w_execution_.basis && HasTwoLayerEdgePrimitiveCache(-1, false, false)) {
 		CalcPureWBasisFirstMoments(nbh);
 		return;
 	}
@@ -4022,8 +3875,8 @@ void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 			const size_t edge = TwoLayerEdgePrimitiveOffset(-1, j);
 			sh_values_use =
 				two_layer_edge_sh_values_cache_.data() + edge * sh_count;
-			radial_values_use =
-				two_layer_edge_mu_vals_cache_.data() + edge * mu_stride;
+			if (!Pairs || !OuterUsesPureRadialMatrix())
+				radial_values_use = two_layer_edge_mu_vals_cache_.data() + edge * mu_stride;
 			if (radial_mixing_active) {
 				const size_t radial_val_stride =
 					static_cast<size_t>(two_layer_edge_cache_eval_block_count_) * R;
@@ -4128,18 +3981,20 @@ void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 						two_layer_gate_type_scale_mu_buffer_.data();
 				}
 				const double* cached_mixing_kernels =
-					use_edge_cache && radial_mixing_active
+					use_edge_cache && radial_mixing_active && !pure_w_execution_.basis
 					? two_layer_edge_radial_mixing_kernel_cache_.data()
 						+ TwoLayerEdgePrimitiveOffset(-1, j)
 							* radial_mixing_kernel_stride
 					: nullptr;
-				if (radial_mixing_active)
-					AccumulateTwoLayerGateRadialMixingForwardEdge(
-						gate_type_scale_by_mu,
-						radial_mixing_rb_vals,
-						sh_values_use,
-						radial_mixing_outer_delta.data(),
-						cached_mixing_kernels);
+				if (radial_mixing_active) {
+                    const size_t width = size_t(outer_k_rank_) * sh_count;
+                    double* delta = Pairs ? mixed + size_t(j)*width : radial_mixing_outer_delta.data();
+                    AccumulateTwoLayerGateRadialMixingForwardEdge(
+                        gate_type_scale_by_mu, radial_mixing_rb_vals, sh_values_use,
+                        delta, cached_mixing_kernels);
+                    if (Pairs)
+                        for (size_t k=0; k<width; ++k) radial_mixing_outer_delta[k] += delta[k];
+                }
 				if (OuterUsesPureRadialMatrix())
 					continue;
 				if (use_basic_mu_groups) {
@@ -4153,8 +4008,9 @@ void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 						for (int cursor = begin; cursor < end; ++cursor) {
 							const int i = basic_indices_by_mu_[cursor];
 							const int sh_index = basic_sh_index_cache_[i];
-							moment_vals[i] +=
-								scaled_radial * sh_values_use[sh_index];
+							const double term = scaled_radial * sh_values_use[sh_index];
+							moment_vals[i] += term;
+							if (Pairs) rows[size_t(j)*alpha_index_basic_count+i] = term;
 						}
 					}
 				} else {
@@ -4167,8 +4023,9 @@ void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 					for (int i = 0; i < alpha_index_basic_count; ++i) {
 						const int mu = basic_mu_cache_[i];
 						const int sh_index = basic_sh_index_cache_[i];
-						moment_vals[i] +=
-							gate_scaled_radial_by_mu[mu] * sh_values_use[sh_index];
+						const double term = gate_scaled_radial_by_mu[mu] * sh_values_use[sh_index];
+						moment_vals[i] += term;
+						if (Pairs) rows[size_t(j)*alpha_index_basic_count+i] = term;
 					}
 				}
 		}
@@ -4200,143 +4057,6 @@ void MLMTPR::CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh)
 		basis_vals[1 + i] = moment_vals[alpha_moment_mapping[i]];
 }
 
-void MLMTPR::CalcSHEdgeBasicValues(const Neighborhood& nbh,
-                                   int neighbor_index,
-                                   std::vector<double>& edge_basic_values)
-{
-	if (!is_sh_potential_)
-		ERROR("calc-eij currently supports SUS2-SH models only");
-	if (neighbor_index < 0 || neighbor_index >= nbh.count)
-		ERROR("calc-eij neighbor index is out of range");
-	if (sh_l_max_ < 0 || sh_l_max_ > kMaxSHL)
-		ERROR("SUS2-SH evaluator currently supports sh_l_max in [0,6].");
-
-	edge_basic_values.assign(alpha_moments_count, 0.0);
-
-	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
-	const int C = species_count;
-	const int R = p_RadialBasis->rb_size;
-	const int type_central = nbh.my_type;
-	if (type_central >= species_count)
-		throw MlipException("Too few species count in the MTP potential!");
-
-	const Vector3& rvec = nbh.vecs[neighbor_index];
-	const double r = nbh.dists[neighbor_index];
-	const int type_outer = nbh.types[neighbor_index];
-	double sh_values[kMaxSHComponents];
-	std::vector<double>& rb_vals = radial_vals_buffer_;
-	std::vector<double>& radial_values = grad_mu_contract_vals_;
-	const int sh_count = (sh_l_max_ + 1) * (sh_l_max_ + 1);
-	const int mu_stride = radial_func_count;
-	const int radial_coeff_base = C + 2 * C * C * K_;
-
-	const double* sh_values_use = sh_values;
-	const double* radial_values_use = radial_values.data();
-	if (HasTwoLayerEdgePrimitiveCache(-1, false, false)) {
-		const size_t edge = TwoLayerEdgePrimitiveOffset(-1, neighbor_index);
-		sh_values_use =
-			two_layer_edge_sh_values_cache_.data() + edge * sh_count;
-		radial_values_use =
-			two_layer_edge_mu_vals_cache_.data() + edge * mu_stride;
-	} else {
-		EvalRealSHValuesOnlyCutoff(rvec, r, sh_l_max_, sh_values, AngularCutoffActive());
-
-		if (use_lmp_table) {
-			InterpolateSHLmpMuTable(radial_list,
-			                         radial_der_list,
-			                         inv_dr,
-			                         C,
-			                         type_central,
-			                         type_outer,
-			                         r,
-			                         radial_func_count,
-			                         radial_values.data(),
-			                         nullptr);
-		} else {
-			for (int eval_block = 0;
-			     eval_block < static_cast<int>(radial_eval_to_scaling_block_.size());
-			     ++eval_block) {
-				const int scaling_block = radial_eval_to_scaling_block_[eval_block];
-				const int basis_k = radial_eval_to_basis_k_[eval_block];
-				p_RadialBasis->RB_CalcForCutoff(
-					r,
-					regression_coeffs[C + 2 * scaling_block * C * C
-					                  + C * type_central + type_outer],
-					regression_coeffs[C + 2 * scaling_block * C * C
-					                  + C * C + C * type_central + type_outer],
-					basis_k, RadialCutoffForEval(eval_block), 0);
-				for (int xi = 0; xi < R; ++xi)
-					rb_vals[eval_block * R + xi] =
-						p_RadialBasis->rb_vals[xi] * scaling;
-			}
-			for (int mu = 0; mu < radial_func_count; ++mu) {
-				const int radial_base = mu_to_radial_eval_block_[mu] * R;
-				const int radial_offset = radial_coeff_base + mu * (R + C);
-				double radial_value = 0.0;
-				for (int xi = 0; xi < R; ++xi)
-					radial_value +=
-						regression_coeffs[radial_offset + xi]
-						* rb_vals[radial_base + xi];
-				radial_values[mu] = radial_value;
-			}
-		}
-	}
-
-	const double* active_gate_values_data =
-		active_two_layer_gate_values_ == nullptr
-			? nullptr
-			: active_two_layer_gate_values_->data();
-	const int gate_center_atom_index = active_two_layer_edge_cache_atom_index_;
-	const int gate_neighbor_atom_index = nbh.inds[neighbor_index];
-	const double* base_gate_signal_by_mu =
-		active_gate_values_data == nullptr
-			? nullptr
-			: active_gate_values_data
-				+ static_cast<size_t>(gate_neighbor_atom_index) * radial_func_count;
-	int gate_neighbor_atom_index_for_tanh = gate_neighbor_atom_index;
-	const double* gate_signal_by_mu =
-		PrepareTwoLayerGateEdgeL1NeighborSignals(
-			nbh, neighbor_index, base_gate_signal_by_mu, sh_values_use,
-			gate_neighbor_atom_index_for_tanh);
-	const double* center_gate_signal_by_mu =
-		(active_gate_values_data == nullptr || gate_center_atom_index < 0)
-			? nullptr
-			: active_gate_values_data
-				+ static_cast<size_t>(gate_center_atom_index) * radial_func_count;
-	PrepareTwoLayerGatePairMuBuffers(
-		type_central, type_outer,
-		center_gate_signal_by_mu, gate_center_atom_index,
-		gate_signal_by_mu, gate_neighbor_atom_index_for_tanh,
-		kGateMuBufferTypeScale);
-
-	const double* gate_type_scale_by_mu =
-		two_layer_gate_type_scale_mu_buffer_.data();
-	const bool use_basic_mu_groups =
-		static_cast<int>(basic_mu_offsets_.size()) == radial_func_count + 1
-		&& static_cast<int>(basic_indices_by_mu_.size()) == alpha_index_basic_count;
-	if (use_basic_mu_groups) {
-		for (int mu = 0; mu < radial_func_count; ++mu) {
-			const double scaled_radial =
-				gate_type_scale_by_mu[mu] * radial_values_use[mu];
-			for (int cursor = basic_mu_offsets_[mu];
-			     cursor < basic_mu_offsets_[mu + 1];
-			     ++cursor) {
-				const int i = basic_indices_by_mu_[cursor];
-				edge_basic_values[i] =
-					scaled_radial * sh_values_use[basic_sh_index_cache_[i]];
-			}
-		}
-	} else {
-		for (int i = 0; i < alpha_index_basic_count; ++i) {
-			const int mu = basic_mu_cache_[i];
-			const int sh_index = basic_sh_index_cache_[i];
-			edge_basic_values[i] = gate_type_scale_by_mu[mu]
-				* radial_values_use[mu] * sh_values_use[sh_index];
-		}
-	}
-	ContractOuterKRank1Values(edge_basic_values.data());
-}
-
 void MLMTPR::CalcTwoLayerGateEdgeBasicValues(
 	const Neighborhood& nbh,
 	int neighbor_index,
@@ -4353,7 +4073,9 @@ void MLMTPR::CalcTwoLayerGateEdgeBasicValues(
 	    || two_layer_gate_required_moment_indices_.empty())
 		BuildTwoLayerGateProductProgram();
 
-	edge_basic_values.assign(alpha_moments_count, 0.0);
+	edge_basic_values.assign(alpha_index_basic_count, 0.0);
+    const double* second = multi_layer_gate_enabled_ ?
+        SecondLayerGateNeighborSignals(nbh, neighbor_index) : nullptr;
 
 	const bool use_lmp_table = SHUsesPrecomputedLmpTable(p_RadialBasis);
 	const bool use_gate_radial = TwoLayerGateUsesSharedRadial();
@@ -4433,358 +4155,12 @@ void MLMTPR::CalcTwoLayerGateEdgeBasicValues(
 			? two_layer_gate_required_basic_dense_mu_indices_[bi]
 			: mu;
 		const int sh_index = basic_sh_index_cache_[basic_index];
-		const double type_scale =
-			TwoLayerGateTypeCoeff(type_central, mu)
-			* TwoLayerGateTypeCoeff(type_outer, mu);
+        const double type_scale = TwoLayerGateTypeCoeff(type_central, mu)
+            * (TwoLayerGateTypeCoeff(type_outer, mu) +
+               (second ? SecondLayerGateAdditiveCoeff(type_outer, mu)*second[mu] : 0.));
 		edge_basic_values[basic_index] =
 			type_scale * radial_values_use[mu_index] * sh_values_use[sh_index];
 	}
-}
-
-double MLMTPR::CalcSHScalarFirstFactorProjection(
-	const SHScalarInfo& scalar_info,
-	const std::vector<double>& edge_basic_values) const
-{
-	const int required_edge_size = outer_k_rank1_enabled_
-		? alpha_moments_count
-		: alpha_index_basic_count;
-	if (edge_basic_values.size() < static_cast<size_t>(required_edge_size))
-		ERROR("calc-eij internal edge basic buffer is too small");
-	if (scalar_info.body_order < 2 || scalar_info.body_order > 6)
-		ERROR("calc-eij found an invalid SH scalar body order");
-
-	auto q_index_to_l_mu = [&](int q_index, int& l, int& mu) {
-		if (OuterKRankEnabled()) {
-			if (q_index < 0
-			    || q_index >= outer_k_rank_ * (sh_l_max_ + 1))
-				ERROR("calc-eij found an invalid outer K-rank scalar q index");
-			l = sh_l_max_ - q_index / outer_k_rank_;
-			mu = outer_k_rank_ - 1 - q_index % outer_k_rank_;
-			return;
-		}
-		if (q_index < 0 || q_index >= sh_k_max_ * (sh_l_max_ + 1))
-			ERROR("calc-eij found an invalid SH scalar q index");
-		int cursor = 0;
-		for (int l_iter = sh_l_max_; l_iter >= 0; --l_iter) {
-			for (int k_iter = sh_k_max_ - 1; k_iter >= 0; --k_iter) {
-				if (cursor == q_index) {
-					l = l_iter;
-					mu = k_iter * (sh_l_max_ + 1) + l_iter;
-					return;
-				}
-				++cursor;
-			}
-		}
-		ERROR("calc-eij failed to map SH scalar q index");
-	};
-
-	auto tensor_values = [&](int q_index, bool edge) {
-		int l = 0;
-		int mu = 0;
-		q_index_to_l_mu(q_index, l, mu);
-		std::vector<double> values(2 * l + 1, 0.0);
-		for (int m = -l; m <= l; ++m) {
-			int node = OuterKRankEnabled()
-				? OuterKRank1OuterBasicIndex(mu, l, m)
-				: -1;
-			if (!OuterKRankEnabled()) {
-				for (int i = 0; i < alpha_index_basic_count; ++i) {
-					if (alpha_index_basic_.comp0[i] == mu
-					    && alpha_index_basic_.comp1[i] == l
-					    && alpha_index_basic_.comp2[i] == m) {
-						node = i;
-						break;
-					}
-				}
-			}
-			if (node < 0)
-				ERROR("calc-eij could not find a required SH basic tensor component");
-			values[m + l] = edge ? edge_basic_values[node] : moment_vals[node];
-		}
-		return values;
-	};
-
-	auto q_l = [&](int q_index) {
-		int l = 0;
-		int mu = 0;
-		q_index_to_l_mu(q_index, l, mu);
-		return l;
-	};
-
-	const int q0 = scalar_info.q[0];
-	const int l0 = q_l(q0);
-	const std::vector<double> t0_edge = tensor_values(q0, true);
-	if (scalar_info.body_order == 2)
-		return t0_edge[0];
-
-	const int q1 = scalar_info.q[1];
-	const int l1 = q_l(q1);
-	const std::vector<double> t1_full = tensor_values(q1, false);
-	if (scalar_info.body_order == 3) {
-		const std::vector<double> scalar =
-			CoupleSHTensors(t0_edge, l0, t1_full, l1, 0);
-		return scalar[0];
-	}
-
-	const int q2 = scalar_info.q[2];
-	const int l2 = q_l(q2);
-	const std::vector<double> t2_full = tensor_values(q2, false);
-	const int intermediate_l = scalar_info.intermediate_l;
-	if (intermediate_l < 0 || intermediate_l > 2 * sh_l_max_)
-		ERROR("calc-eij found an invalid SH intermediate l");
-
-	const std::vector<double> left =
-		CoupleSHTensors(t0_edge, l0, t1_full, l1, intermediate_l);
-	if (scalar_info.body_order == 4) {
-		const std::vector<double> scalar =
-			CoupleSHTensors(left, intermediate_l, t2_full, l2, 0);
-		return scalar[0];
-	}
-
-	const int q3 = scalar_info.q[3];
-	const int l3 = q_l(q3);
-	const std::vector<double> t3_full = tensor_values(q3, false);
-	const std::vector<double> right_pair =
-		CoupleSHTensors(t2_full, l2, t3_full, l3, intermediate_l);
-	if (scalar_info.body_order == 5) {
-		const std::vector<double> scalar =
-			CoupleSHTensors(left, intermediate_l, right_pair, intermediate_l, 0);
-		return scalar[0];
-	}
-
-	const int q4 = scalar_info.q[4];
-	const int l4 = q_l(q4);
-	const std::vector<double> t4_full = tensor_values(q4, false);
-	const std::vector<double> right =
-		CoupleSHTensors(right_pair, intermediate_l, t4_full, l4, intermediate_l);
-	const std::vector<double> scalar =
-		CoupleSHTensors(left, intermediate_l, right, intermediate_l, 0);
-	return scalar[0];
-}
-
-bool MLMTPR::UseFastCalcEijProjection() const
-{
-	if (outer_k_rank1_enabled_)
-		return false;
-	const char* env = std::getenv("SUS2_SH_CALC_EIJ_FAST");
-	return env == nullptr || std::strcmp(env, "0") != 0;
-}
-
-void MLMTPR::CalcSHDirectedEffectivePairWeights(
-	const Neighborhood& nbh,
-	std::vector<double>& edge_basic_weights,
-	const std::vector<int>* scalar_indices,
-	const std::vector<double>* scalar_coeffs) const
-{
-	if (UsesSpeciesReadout())
-		ERROR("calc-eij is not qualified for species readout; use calc-efs for total predictions");
-	if (!is_sh_potential_)
-		ERROR("calc-eij currently supports SUS2-SH models only");
-	if (!has_sh_scalar_info_)
-		ERROR("calc-eij requires sh_scalar_info metadata; initialize or rewrite the model with --write-sh-scalar-info");
-	if (TwoLayerResidualEnabled())
-		ERROR("calc-eij does not support two-layer residual models");
-	if ((scalar_indices == nullptr) != (scalar_coeffs == nullptr))
-		ERROR("calc-eij scalar index and coefficient lists must be provided together");
-	if (scalar_indices != nullptr
-	    && scalar_indices->size() != scalar_coeffs->size())
-		ERROR("calc-eij scalar index and coefficient lists have inconsistent sizes");
-
-	edge_basic_weights.assign(alpha_index_basic_count, 0.0);
-
-	const int q_count = sh_k_max_ * (sh_l_max_ + 1);
-	std::vector<int> q_l(q_count, 0);
-	std::vector<int> q_nodes(static_cast<size_t>(q_count) * kMaxSHComponents, -1);
-
-	int cursor = 0;
-	for (int l_iter = sh_l_max_; l_iter >= 0; --l_iter) {
-		for (int k_iter = sh_k_max_ - 1; k_iter >= 0; --k_iter) {
-			const int q_index = cursor++;
-			const int mu = k_iter * (sh_l_max_ + 1) + l_iter;
-			q_l[q_index] = l_iter;
-			for (int m = -l_iter; m <= l_iter; ++m) {
-				int node = -1;
-				for (int i = 0; i < alpha_index_basic_count; ++i) {
-					if (alpha_index_basic_.comp0[i] == mu
-					    && alpha_index_basic_.comp1[i] == l_iter
-					    && alpha_index_basic_.comp2[i] == m) {
-						node = i;
-						break;
-					}
-				}
-				if (node < 0)
-					ERROR("calc-eij could not find a required SH basic tensor component");
-				q_nodes[static_cast<size_t>(q_index) * kMaxSHComponents
-					+ static_cast<size_t>(m + l_iter)] = node;
-			}
-		}
-	}
-
-	auto require_q = [&](int q_index) {
-		if (q_index < 0 || q_index >= q_count)
-			ERROR("calc-eij found an invalid SH scalar q index");
-		return q_index;
-	};
-
-	auto load_center_tensor = [&](int q_index, double* tensor) {
-		std::fill(tensor, tensor + kMaxSHComponents, 0.0);
-		const int l = q_l[q_index];
-		for (int m = -l; m <= l; ++m) {
-			const int node = q_nodes[static_cast<size_t>(q_index) * kMaxSHComponents
-				+ static_cast<size_t>(m + l)];
-			tensor[m + l] = moment_vals[node];
-		}
-	};
-
-	const double center_linear = UsesSpeciesReadout() ? 1.0 : linear_coeffs[nbh.my_type];
-	double t0[kMaxSHComponents];
-	double t1[kMaxSHComponents];
-	double t2[kMaxSHComponents];
-	double t3[kMaxSHComponents];
-	double t4[kMaxSHComponents];
-	double left[kMaxSHComponents];
-	double right_pair[kMaxSHComponents];
-	double right[kMaxSHComponents];
-	double scalar[kMaxSHComponents];
-
-	const int selected_scalar_count = scalar_indices == nullptr
-		? alpha_scalar_moments
-		: static_cast<int>(scalar_indices->size());
-	for (int selected = 0; selected < selected_scalar_count; ++selected) {
-		const int scalar_index = scalar_indices == nullptr
-			? selected
-			: (*scalar_indices)[selected];
-		if (scalar_index < 0 || scalar_index >= alpha_scalar_moments)
-			ERROR("calc-eij found an invalid selected SH scalar index");
-		const SHScalarInfo& scalar_info = sh_scalar_info_[scalar_index];
-		if (scalar_info.body_order < 2 || scalar_info.body_order > 6)
-			ERROR("calc-eij found an invalid SH scalar body order");
-		const double scalar_coeff = scalar_coeffs == nullptr
-			? center_linear
-				* linear_coeffs[species_count + scalar_index]
-				* linear_mults[scalar_index]
-			: (*scalar_coeffs)[selected];
-		if (scalar_coeff == 0.0)
-			continue;
-
-		const int q0 = require_q(scalar_info.q[0]);
-		const int l0 = q_l[q0];
-		int q1 = -1;
-		int q2 = -1;
-		int q3 = -1;
-		int q4 = -1;
-		int l1 = 0;
-		int l2 = 0;
-		int l3 = 0;
-		int l4 = 0;
-		int intermediate_l = 0;
-		if (scalar_info.body_order >= 3) {
-			q1 = require_q(scalar_info.q[1]);
-			l1 = q_l[q1];
-			load_center_tensor(q1, t1);
-		}
-		if (scalar_info.body_order >= 4) {
-			q2 = require_q(scalar_info.q[2]);
-			l2 = q_l[q2];
-			load_center_tensor(q2, t2);
-			intermediate_l = scalar_info.intermediate_l;
-			if (intermediate_l < 0 || intermediate_l > 2 * sh_l_max_)
-				ERROR("calc-eij found an invalid SH intermediate l");
-		}
-		if (scalar_info.body_order >= 5) {
-			q3 = require_q(scalar_info.q[3]);
-			l3 = q_l[q3];
-			load_center_tensor(q3, t3);
-			CoupleSHTensorArrays(
-				t2, l2, t3, l3, intermediate_l, right_pair);
-		}
-		if (scalar_info.body_order >= 6) {
-			q4 = require_q(scalar_info.q[4]);
-			l4 = q_l[q4];
-			load_center_tensor(q4, t4);
-			CoupleSHTensorArrays(
-				right_pair, intermediate_l, t4, l4, intermediate_l, right);
-		}
-
-		for (int m0 = -l0; m0 <= l0; ++m0) {
-			const int node = q_nodes[static_cast<size_t>(q0) * kMaxSHComponents
-				+ static_cast<size_t>(m0 + l0)];
-			double projection = 0.0;
-			if (scalar_info.body_order == 2) {
-				projection = (m0 == -l0) ? 1.0 : 0.0;
-			} else if (scalar_info.body_order == 3) {
-				std::fill(t0, t0 + kMaxSHComponents, 0.0);
-				t0[m0 + l0] = 1.0;
-				CoupleSHTensorArrays(t0, l0, t1, l1, 0, scalar);
-				projection = scalar[0];
-			} else {
-				std::fill(t0, t0 + kMaxSHComponents, 0.0);
-				t0[m0 + l0] = 1.0;
-				CoupleSHTensorArrays(
-					t0, l0, t1, l1, intermediate_l, left);
-				if (scalar_info.body_order == 4) {
-					CoupleSHTensorArrays(
-						left, intermediate_l, t2, l2, 0, scalar);
-					projection = scalar[0];
-				} else if (scalar_info.body_order == 5) {
-					CoupleSHTensorArrays(
-						left, intermediate_l, right_pair, intermediate_l, 0, scalar);
-					projection = scalar[0];
-				} else {
-					CoupleSHTensorArrays(
-						left, intermediate_l, right, intermediate_l, 0, scalar);
-					projection = scalar[0];
-				}
-			}
-			edge_basic_weights[node] += scalar_coeff * projection;
-		}
-	}
-}
-
-double MLMTPR::CalcSHDirectedEffectivePairEnergyFromWeights(
-	const Neighborhood& nbh,
-	int neighbor_index,
-	std::vector<double>& edge_basic_values,
-	const std::vector<double>& edge_basic_weights)
-{
-	if (edge_basic_weights.size() < static_cast<size_t>(alpha_index_basic_count))
-		ERROR("calc-eij internal edge basic weight buffer is too small");
-
-	CalcSHEdgeBasicValues(nbh, neighbor_index, edge_basic_values);
-	double energy = 0.0;
-	for (int i = 0; i < alpha_index_basic_count; ++i)
-		energy += edge_basic_weights[i] * edge_basic_values[i];
-	return energy;
-}
-
-double MLMTPR::CalcSHDirectedEffectivePairEnergy(
-	const Neighborhood& nbh,
-	int neighbor_index,
-	std::vector<double>& edge_basic_values)
-{
-	if (UsesSpeciesReadout())
-		ERROR("calc-eij is not qualified for species readout; use calc-efs for total predictions");
-	if (!is_sh_potential_)
-		ERROR("calc-eij currently supports SUS2-SH models only");
-	if (!has_sh_scalar_info_)
-		ERROR("calc-eij requires sh_scalar_info metadata; initialize or rewrite the model with --write-sh-scalar-info");
-	if (TwoLayerResidualEnabled())
-		ERROR("calc-eij does not support two-layer residual models");
-
-	CalcSHEdgeBasicValues(nbh, neighbor_index, edge_basic_values);
-	const double center_linear = UsesSpeciesReadout() ? 1.0 : linear_coeffs[nbh.my_type];
-	double energy = 0.0;
-	const int readout_base = (alpha_scalar_moments ? ScalarReadoutCoeffIndex(nbh.my_type, 0) : 0) - LinearCoeffOffset();
-	for (int i = 0; i < alpha_scalar_moments; ++i) {
-		const double scalar_projection =
-			CalcSHScalarFirstFactorProjection(sh_scalar_info_[i],
-			                                  edge_basic_values);
-		energy += center_linear
-			* linear_coeffs[readout_base + i]
-			* linear_mults[i]
-			* scalar_projection;
-	}
-	return energy;
 }
 
 void MLMTPR::CalcSHMomentValuesWithSiteDerivativeCache(const Neighborhood& nbh)

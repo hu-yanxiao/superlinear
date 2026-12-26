@@ -203,6 +203,18 @@ ZBLEFS ZBLPotential::Compute(const Configuration& cfg, const Neighborhoods& neig
 	return zbl;
 }
 
+double ZBLPotential::PairEnergy(int i, int j, double distance) const
+{
+    if (!enabled_ || distance >= max_outer_cutoff_) return 0.;
+    const int n = static_cast<int>(atomic_numbers_.size());
+    if (i < 0 || i >= n || j < 0 || j >= n || !(distance > 0.))
+        ERROR("Invalid types or distance for a ZBL pair");
+    const size_t k = size_t(i) * n + j;
+    if (distance >= pair_outer_cutoffs_[k]) return 0.;
+    return ComputeZBLPairEnergyCached(pair_constants_[k], distance,
+                                      pair_inner_cutoffs_[k], pair_outer_cutoffs_[k]);
+}
+
 double ZBLPotential::ComputeEnergy(const Configuration& cfg) const
 {
 	Neighborhoods neighborhoods(cfg, max_outer_cutoff_);

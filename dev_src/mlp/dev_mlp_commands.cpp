@@ -16,6 +16,7 @@
 #include "../mtpr.h" 
 #include "../mtpr_trainer.h" 
 #include "../radial_weight_norm.h"
+#include "../optimizer_checkpoint.h"
 #include "../sh_model_init.h"
 #ifdef MLIP_MPI
 #include <mpi.h>
@@ -3067,34 +3068,34 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 
 	BEGIN_COMMAND("calc-eij",
 		"calculates effective-pair (EP) energies of configurations",
-		"mlp-sus2 calc-eij pot.sus2 in.cfg out.eij:\n"
-		"calculates effective-pair energies from in.cfg and writes rows\n"
-		"type_i type_j distance EP_energy to out.eij\n"
+		"mlp-sus2 calc-eij pot.sus2 in.cfg out.eij [--extended]\n"
+		"Write type_i type_j distance EP_energy (learned) to out.eij.\n"
+		"  --extended   one row per physical image pair, zero-based indices,\n"
+		"               lattice shifts, both directions, ZBL and site totals.\n"
 		) {
-
-		if (args.size() != 3) {
-			std::cout << "\tError: 3 arguments required\n";
-			return 1;
-		}
-
-		const string mtp_filename = args[0];
-		const string input_filename = args[1];
-		const string output_filename = args[2];
-
+		// The output is one ordered frame stream. Only one writer opens it.
+		if (mpi_rank != 0) return true;
+		if (args.size() != 3) ERROR("calc-eij requires a model, an input and an output");
+		const string& mtp_filename = args[0];
+		const string& input_filename = args[1];
+		const string& output_filename = args[2];
+		if (sus2::CheckpointDestinationsAlias(input_filename, output_filename) ||
+		    sus2::CheckpointDestinationsAlias(mtp_filename, output_filename))
+			ERROR("calc-eij requires a separate output file");
 		MLMTPR mtpr(mtp_filename);
-
 		ifstream ifs(input_filename, std::ios::binary);
+		if (!ifs) ERROR("calc-eij could not open input");
 		ofstream ofs(output_filename, std::ios::binary);
-		ofs.setf(std::ios::scientific);
-		ofs.precision(15);
+		if (!ofs) ERROR("calc-eij could not open output");
+		const bool extended = opts["extended"] != "";
+		size_t frame = 0;
 		Configuration cfg;
 		while (cfg.Load(ifs)) {
-			mtpr.CalcEij(cfg, ofs);
+			mtpr.CalcEij(cfg, ofs, extended, frame++);
+			if (!ofs) ERROR("calc-eij failed to write output");
 		}
-
-		ifs.close();
 		ofs.close();
-
+		if (!ofs) ERROR("calc-eij failed to close output");
 	} END_COMMAND;
 
 	BEGIN_COMMAND("calc-efs",

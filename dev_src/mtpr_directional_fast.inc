@@ -337,13 +337,13 @@ struct PackedEffect {
 
 } // namespace directional_gate
 
-template<bool Component>
+template<bool Component, bool Pairs>
 void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neighborhoods,
                                    bool forces,bool stress,DirectionalGateX* gate_x,
-                                   int column,bool fixed_center)
+                                   int column,bool fixed_center,PairProjection* ep)
 {
     using namespace directional_gate;
-    const bool derive=forces || stress;
+    const bool derive=!Pairs && (forces || stress);
     const bool adaptive=AdaptiveUsesMixBasis(), bottleneck=EffectGateTanhProjection();
     const bool tanh_projection=adaptive && AdaptiveRadialTanh();
     const bool species=UsesSpeciesReadout(), inner_readout=TwoLayerGateReadoutEnabled();
@@ -451,6 +451,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         }
     };
     const char* packed_env=std::getenv("SUS2_SL_PACK_ROWS");
+    const char* batch_env=Pairs ? std::getenv("SUS2_SL_CROSS_BATCH") : nullptr;
     const bool packed=!packed_env || std::strcmp(packed_env,"0");
     PackedEffect inner_rows(packed,L,K,N,G,in_mix),outer_rows(packed && !adaptive,L,K,N,O,out_mix);
     auto inner_radial = [&](int a,int b,double r,int begin,int end,double* v,double* d,double* shared) {
@@ -552,7 +553,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
     const size_t width=size_t(G)*H+P+(bottleneck ? K : 0)+(inner_readout ? Q : 0);
     std::vector<double> state(size_t(atoms)*width),adj(derive ? state.size() : 0);
     const int signal_begin=G*H,hidden_begin=G*H+P,q_begin=hidden_begin+(bottleneck ? K : 0);
-    CrossPack<double> packed_outer(WBNCross() && !JointReadoutEnabled(),O,L,
+    CrossPack<double> packed_outer(!Pairs && WBNCross() && !JointReadoutEnabled(),O,L,
         outer_k_rank1_basic_begin_+outer_k_rank1_basic_count_,alpha_moments_count,
         alpha_scalar_moments,alpha_moment_mapping,outer.data(),int(sh_products_.size())-outer_start,derive);
     std::vector<double> x(alpha_moments_count),dx(x.size()),v(L*G),dv(L*G),y(H),dy(3*H);
@@ -691,18 +692,48 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         const int a=nb.my_type;
         const double* local=state.data()+size_t(i)*width;
         double* local_adj=derive ? adj.data()+size_t(i)*width : nullptr;
-        scratch.resize(stride*(derive ? nb.count : 1));
+        if (Pairs) {
+            ep->allocate(nb.count);
+            std::fill(ep->gate.begin(),ep->gate.end(),0.);
+        }
+        const bool batch=Pairs && packed && !adaptive &&
+            (!batch_env || std::strcmp(batch_env,"0")) &&
+            ep->panel.allocate(nb.count,L,K,N,O,stride);
+        scratch.resize(stride*(derive || batch ? nb.count : 1));
         if(lab.sides)transverse.begin(derive ? nb.count : 0);
         if (attention) {
             att.begin(nb.count);
             for(int e=0;e<nb.count;++e) att.radius[e]=nb.dists[e];
             att.compute(i,nb);
         }
+        auto add_edge=[&](int e,const double* edge,const double* value) {
+            const double* src=state.data()+size_t(nb.inds[e])*width;
+            // For EP, direct the exact same transport and angular operations
+            // into one local edge row. Only the reduced moments feed the graph.
+            double* dest=Pairs ? ep->row(e) : x.data();
+            if(lab.sides)transverse.edge<false>(i,nb.inds[e],edge,value,dest,nullptr,nullptr,nullptr,e);
+            if (lab.focus) focus.forward(value);
+            for (int l=0;l<transverse.ordinary;++l) for (int o=0;o<O;++o) {
+                const int u=l*O+o;
+                const double total=lab.focus ? focus.v[u] : attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
+                for (int m=0;m<=2*l;++m) {
+                    double angle=edge[l*l+m];
+                    if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
+                        angle+=tensor[u*G+g]*src[inner[l*G+g]+m];
+                    dest[outer[u]+m]+=total*angle;
+                }
+            }
+            if (Pairs) {
+                double* sum=x.data()+ep->begin;
+                const double* row=dest+ep->begin;
+                for (int k=0;k<ep->width;++k) sum[k]+=row[k];
+            }
+        };
         std::fill(x.begin(),x.end(),0.);
         for (int e=0;e<nb.count;++e) {
             const double* src=state.data()+size_t(nb.inds[e])*width;
             const int b=nb.types[e];
-            double* edge=scratch.data()+(derive ? stride*e : 0);
+            double* edge=scratch.data()+(derive || batch ? stride*e : 0);
             double* value=edge+H;
             double* dvalue=derive ? value+L*O : nullptr;
             double* angular=derive ? dvalue+L*O : nullptr;
@@ -781,6 +812,10 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 }
                 factors[t]=center*neighbor;
             }
+            if (batch) {
+                ep->panel.add(e,nb.count,L,K,N,basis_offset.data(),factors.data(),raw);
+                continue;
+            }
             if (!outer_rows.w.empty()) {
                 if (derive) outer_rows.apply<true,true>(0,L,basis_offset.data(),factors.data(),raw,draw,
                                                         value,dvalue,couplings.data(),jac);
@@ -817,27 +852,23 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 value[u]=total;
                 if (derive) dvalue[u]=dr;
             }
-            if(lab.sides)transverse.edge<false>(i,nb.inds[e],edge,value,x.data(),nullptr,nullptr,nullptr,e);
-            if (lab.focus) focus.forward(value);
-            for (int l=0;l<transverse.ordinary;++l) for (int o=0;o<O;++o) {
-                const int u=l*O+o;
-                const double total=lab.focus ? focus.v[u] : attention ? value[u]*att.scale[att.index(e,l,o)] : value[u];
-                for (int m=0;m<=2*l;++m) {
-                    double angle=edge[l*l+m];
-                    if (l && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
-                        angle+=tensor[u*G+g]*src[inner[l*G+g]+m];
-                    x[outer[u]+m]+=total*angle;
-                }
-            }
+            add_edge(e,edge,value);
         }
 
+        if (batch) {
+            ep->panel.project(nb.count,L,K,N,O,out_mix,scratch.data()+H,stride);
+            for (int e=0;e<nb.count;++e) {
+                const double* edge=scratch.data()+stride*e;
+                add_edge(e,edge,edge+H);
+            }
+        }
         if (lab.coupling) cg.forward(local,x.data());
         if (lab.wbn) bilinear.forward(x.data());
         if (lab.gram_heads) gram.forward(x.data());
         if (lab.rms_size) rms.forward(x.data());
         if (packed_outer.lanes) packed_outer.apply<false>(sh_products_,outer_start,x.data());
         else evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
-        if (derive) std::fill(dx.begin(),dx.end(),0.);
+        if (derive || Pairs) std::fill(dx.begin(),dx.end(),0.);
         const double center=coeff[linear+a],factor=species ? 1. : center;
         double head=0;
         if (Component) {
@@ -853,9 +884,9 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
         } else for (int q=0;q<alpha_scalar_moments;++q) {
             const int id=alpha_moment_mapping[q];
             const double w=coeff[linear+species_count+(species ? a*alpha_scalar_moments : 0)+q];
-            max_linear[q]=std::max(max_linear[q],std::abs(w*x[id]));
+            if (!Pairs) max_linear[q]=std::max(max_linear[q],std::abs(w*x[id]));
             head+=factor*(linear_mults[q]*w*x[id]);
-            if (derive) dx[id]+=factor*(linear_mults[q]*w);
+            if (derive || Pairs) dx[id]+=factor*(linear_mults[q]*w);
         }
         if (JointReadoutEnabled()) {
             const auto& graph=joint_readout_graph_;
@@ -874,16 +905,21 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 const int id=graph.scalar_mapping[q];
                 const double w=coeff[JointReadoutCoeffIndex(a,q)];
                 head+=factor*(w*joint[id]);
-                if (derive) djoint[id]+=factor*w;
+                if (derive || Pairs) djoint[id]+=factor*w;
             }
-            if (derive) {
-                reverse_graph(graph.products,0,int(graph.products.size()),joint.data(),djoint.data());
+            if (derive || Pairs) {
+                if (Pairs) ep->joint.apply(joint.data(),djoint.data());
+                else reverse_graph(graph.products,0,int(graph.products.size()),joint.data(),djoint.data());
                 for (size_t s=0;s<graph.basic.size();++s) {
                     const auto& spec=graph.basic[s];
                     const int l=spec[1],m=l+spec[2];
                     const double seed_value=djoint[s]*(1./(spec[0] ? G : O));
                     if (!spec[0]) for (int o=0;o<O;++o) dx[outer[l*O+o]+m]+=seed_value;
-                    else for (int g=0;g<G;++g) local_adj[inner[l*G+g]+m]+=seed_value;
+                    else for (int g=0;g<G;++g) {
+                        const int b=inner[l*G+g]+m;
+                        if (Pairs) ep->gate[inner_start+b]+=seed_value;
+                        else local_adj[b]+=seed_value;
+                    }
                 }
             }
         }
@@ -893,6 +929,41 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
                 head+=center*(coeff[offset+q]*(q<start ? 1. : local[q_begin+q-start]));
                 if (derive && q>=start) local_adj[q_begin+q-start]+=center*coeff[offset+q];
             }
+        }
+        if (Pairs) {
+            ep->site[i]=center+coeff[a]+head;
+            ep->outer.apply(x.data(),dx.data());
+            if (lab.rms_size) rms.project_pairs(dx.data());
+            if (lab.gram_heads) gram.project_pairs(dx.data());
+            if (lab.wbn) bilinear.project_pairs(dx.data());
+            if (lab.coupling) cg.project_pairs(dx.data());
+            ep->reduce(i,nb,dx.data());
+            if (!ep->gate.empty()) {
+                if (inner_readout) {
+                    std::fill(x.begin(),x.end(),0.);
+                    std::copy_n(local,G*H,x.data()+inner_start);
+                    evaluate_graph(sh_products_,g0,g1,x.data());
+                    const int off=TwoLayerGateReadoutCoeffOffset()+InnerReadoutScalarOffset();
+                    for (int q=0;q<Q;++q) ep->gate[scalar[q]]+=center*coeff[off+q];
+                    ep->inner.apply(x.data(),ep->gate.data());
+                }
+                for (int e=0;e<nb.count;++e) {
+                    harmonics(i,nb,e,y.data(),nullptr,false);
+                    const double* values=cached(i,e);
+                    if (!values) {
+                        inner_radial(a,nb.types[e],nb.dists[e],0,L,v.data(),nullptr,nullptr);
+                        values=v.data();
+                    }
+                    double sum=0.;
+                    for (int l=0;l<L;++l) for (int g=0;g<G;++g) {
+                        const int u=l*G+g;
+                        sum+=values[u]*effective_pair_detail::contract(
+                            y.data()+l*l,ep->gate.data()+inner_start+inner[u],2*l+1);
+                    }
+                    ep->directed[ep->start[i]+e]+=sum;
+                }
+            }
+            continue;
         }
         cfg.cal_se0[i]=head;
         cfg.cal_se[i]=Component ? head : center+coeff[a]+head;

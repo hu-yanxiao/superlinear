@@ -152,7 +152,9 @@ bash dev_test/sh_pure_w_linear_components_check.sh
 
 The model-contract C++ harness links existing serial objects. Other checks use the CLI only. Test artifacts are generated outside tracked source paths or under `.local_tmp/`.
 
-`calc-eij` is explicitly rejected for pure models until a compatible edge-energy decomposition is implemented. `calc-efs`, training, linear E/F/stress components and their gradients are the supported paths; separate GPU/GPUMD/LAMMPS ports are not included in this change.
+Pure models support [effective pairs](effective-pairs.md), `calc-efs`,
+training, linear E/F/stress components and their gradients. GPU, GPUMD and
+LAMMPS ports have separate compatibility requirements.
 
 ## Migration and compatibility boundaries
 

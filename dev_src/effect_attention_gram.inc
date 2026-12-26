@@ -48,6 +48,10 @@ public:
         for(int j=0;j<levels;++j)for(int p=0;p<O;++p)for(int m=0;m<=2*j;++m)
             x[out[j*O+p]+m]=g[head(j,p)]*z[index(j,p)+m];
     }
+    void project_pairs(T* dx) const {
+        for(int j=0;j<levels;++j)for(int p=0;p<O;++p)for(int m=0;m<=2*j;++m)
+            dx[out[j*O+p]+m]*=g[head(j,p)];
+    }
     void reverse(T* dx,double* grad) {
         std::fill(dv.begin(),dv.end(),T());
         std::fill(dc.begin(),dc.end(),T());

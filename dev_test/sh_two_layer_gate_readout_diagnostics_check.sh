@@ -113,8 +113,7 @@ PY
 "$BIN" calc-eij "$MODEL_ZERO" "$ONE_CFG" "$WORKDIR/eij_zero.txt" >/dev/null
 "$BIN" calc-eij "$MODEL_DISABLED" "$ONE_CFG" "$WORKDIR/eij_disabled.txt" >/dev/null
 "$BIN" calc-eij "$MODEL_ON" "$ONE_CFG" "$WORKDIR/eij_on.txt" >/dev/null
-SUS2_SH_CALC_EIJ_FAST=0 \
-  "$BIN" calc-eij "$MODEL_ON" "$ONE_CFG" "$WORKDIR/eij_on_slow.txt" >/dev/null
+"$BIN" calc-eij "$MODEL_ON" "$ONE_CFG" "$WORKDIR/eij_on_extended.txt" --extended >/dev/null
 SUS2_SH_DISABLE_TWO_LAYER_EDGE_CACHE=1 \
   "$BIN" calc-eij "$MODEL_ON" "$ONE_CFG" "$WORKDIR/eij_on_no_cache.txt" >/dev/null
 "$BIN" calc-eij "$MODEL_LMP_ZERO" "$ONE_CFG" "$WORKDIR/eij_lmp_zero.txt" >/dev/null
@@ -140,7 +139,7 @@ python3 - \
   "$WORKDIR/eij_zero.txt" \
   "$WORKDIR/eij_disabled.txt" \
   "$WORKDIR/eij_on.txt" \
-  "$WORKDIR/eij_on_slow.txt" \
+  "$WORKDIR/eij_on_extended.txt" \
   "$WORKDIR/eij_on_no_cache.txt" \
   "$WORKDIR/eij_lmp_zero.txt" \
   "$WORKDIR/eij_lmp_on.txt" \
@@ -166,7 +165,7 @@ import sys
     eij_zero_path,
     eij_disabled_path,
     eij_on_path,
-    eij_slow_path,
+    eij_extended_path,
     eij_no_cache_path,
     eij_lmp_zero_path,
     eij_lmp_on_path,
@@ -245,7 +244,17 @@ def eij_rows(path):
 eij_zero = eij_rows(eij_zero_path)
 eij_disabled = eij_rows(eij_disabled_path)
 eij_on = eij_rows(eij_on_path)
-eij_slow = eij_rows(eij_slow_path)
+# This 7.12 A cell has no self-images inside the 5 A cutoff.
+eij_extended = []
+for line in open(eij_extended_path, encoding="utf-8"):
+    if line.startswith("#"):
+        continue
+    columns = line.split()
+    assert len(columns) == 16 and columns[0] != columns[1]
+    a, b = sorted(map(int, columns[2:4]))
+    value = float(columns[11]) + float(columns[12])
+    assert abs(value - float(columns[13])) < 2.e-12 * max(1., abs(value))
+    eij_extended.append((a, b, float(columns[10]), value))
 eij_no_cache = eij_rows(eij_no_cache_path)
 eij_lmp_zero = eij_rows(eij_lmp_zero_path)
 eij_lmp_on = eij_rows(eij_lmp_on_path)
@@ -260,15 +269,15 @@ for zero, disabled in zip(eij_zero, eij_disabled):
             "zero-readout and disabled-readout calc-eij mismatch: "
             f"{zero[3]:.16e} vs {disabled[3]:.16e}"
         )
-if len(eij_on) != len(eij_slow):
-    raise SystemExit("fast and slow calc-eij row counts differ")
-for fast, slow in zip(eij_on, eij_slow):
-    if fast[:2] != slow[:2] or abs(fast[2] - slow[2]) > 1.0e-12:
-        raise SystemExit("fast and slow calc-eij pair metadata differ")
-    tol = 2.0e-10 * max(1.0, abs(fast[3]), abs(slow[3]))
-    if abs(fast[3] - slow[3]) > tol:
+if len(eij_on) != len(eij_extended):
+    raise SystemExit("legacy and extended calc-eij row counts differ")
+for legacy, extended in zip(eij_on, eij_extended):
+    if legacy[:2] != extended[:2] or abs(legacy[2] - extended[2]) > 1.0e-12:
+        raise SystemExit("legacy and extended calc-eij pair metadata differ")
+    tol = 2.0e-10 * max(1.0, abs(legacy[3]), abs(extended[3]))
+    if abs(legacy[3] - extended[3]) > tol:
         raise SystemExit(
-            f"fast/slow calc-eij mismatch: {fast[3]:.16e} vs {slow[3]:.16e}"
+            f"legacy/extended calc-eij mismatch: {legacy[3]:.16e} vs {extended[3]:.16e}"
         )
 if len(eij_on) != len(eij_no_cache):
     raise SystemExit("cached and no-cache calc-eij row counts differ")
