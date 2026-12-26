@@ -22,11 +22,14 @@ The initialization helper accepts untrained same-channel Effect templates. It ve
 
 For throughput use `wbn_cross_bench trained-wbn.sus2 trained-cross.sus2 val.cfg 32 8`. The final arguments select the maximum frame count and timed passes. Two warmups precede alternating order. The output fields are BENCH, mode, pass, order, frames, atoms, seconds, atoms/s, parameters, scalar count, site weights, nonzero site weights and a finite-value checksum. Timing covers native EFS on prebuilt neighborhoods. It excludes integrator and neighbor-list construction.
 
-## Optional CPU packing
+## CPU packing
 
-Set `SUS2_SL_WBNCROSS_PACK=1` to share one validated product template across
+Wide WBN-Cross graphs with O divisible by four and at least 4096 outer
+products per channel can share one validated product template across
 physical output channels in prediction and analytic mixed differentiation.
-The default is off. The grouped graph checks on load already guarantee the
+The mixed derivative packs tangent and value rows separately. Use
+`SUS2_SL_WBNCROSS_PACK=0` to bypass packing or `1` to request it on smaller
+compatible graphs as well. The grouped graph checks on load already guarantee the
 same products, coefficients and readout ordering in each group. The packed
 path gathers Z and B, uses the first group's node numbers for each lane,
 then scatters only the scalar results. Its reverse pass gathers their seeds

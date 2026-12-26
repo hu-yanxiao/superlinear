@@ -335,8 +335,6 @@ private:
 	std::vector<double> distributed_local_buffer_;
 	std::vector<int> distributed_row_counts_;
 	std::vector<int> distributed_row_displs_;
-	std::vector<int> distributed_elem_counts_;
-	std::vector<int> distributed_elem_displs_;
 	bool use_distributed_dense_ = false;
 	bool armijo_value_only_trial_ready_ = false;
 	int distributed_rank_ = 0;
@@ -373,6 +371,9 @@ protected:
 	inline void Resize(int _size);						//! resize all vectors and matrices, sets inv_hess to the identity matrix
 
 public:
+	// Largest per-rank block, excluding O(n) vectors and model scratch.
+	static std::size_t MaxDenseBytes(int dimension, int ranks);
+	std::size_t CheckDenseAllocation(int dimension) const;
 	Array2D inv_hess;
 	double lr = 100;
 	int iter_step = 0;
@@ -425,6 +426,11 @@ inline void BFGS::SetStart(double f, const Array1D& g) {
 
 inline void BFGS::Resize(int _size) {
 	if (size == _size) return;
+	CheckDenseAllocation(_size);
+	// A layout change resets the Hessian. Drop the old storage before
+	// allocating the new rows, including serial <-> distributed transitions.
+	inv_hess.release();
+	std::vector<double>().swap(distributed_inv_hess_rows_);
 	size = _size;
 	x_.resize(size);
 	x_start.resize(size);
@@ -435,11 +441,9 @@ inline void BFGS::Resize(int _size) {
 	mask_workspace_.assign(size, 0);
 	if (use_distributed_dense_) {
 		UpdateDistributedLayout();
-		inv_hess.resize(0, 0);
 	}
 	else {
-		inv_hess.resize(size, size);
-		inv_hess.set(0.0);
+		inv_hess.resize(size, size); // freshly value-initialized
 		for (int i=0; i<size; i++)
 			inv_hess(i, i) = 1.0;
 	}

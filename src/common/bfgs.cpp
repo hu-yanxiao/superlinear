@@ -7,6 +7,9 @@
  */
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <string>
 #include <iostream>
 #include "bfgs.h"
@@ -44,7 +47,48 @@ bool BFGSShouldBacktrackNonFinite(bool is_in_linesearch, const Linesearch& lines
 	return linesearch.x() != 0.0;
 }
 
+// A BLAS call with LP64 arguments may use signed 32-bit products internally.
+// Split only oversized matrices. MPI gathers vector rows, never matrix offsets.
+void DenseRowsMatVec(const double* matrix, int rows, int cols, const double* v, double* out)
+{
+	for (int i = 0; i < rows; ) {
+		const int batch = std::min(rows-i, INT_MAX/cols);
+		cblas_dgemv(CblasRowMajor, CblasNoTrans, batch, cols, 1.0,
+		            matrix + static_cast<std::size_t>(i)*cols, cols, v, 1, 0.0, out+i, 1);
+		i += batch;
+	}
+}
+
 } // namespace
+
+std::size_t BFGS::MaxDenseBytes(int dimension, int ranks)
+{
+	if (dimension < 0 || ranks <= 0)
+		ERROR("Invalid dense BFGS dimensions");
+	const std::size_t n = dimension, rows = n/ranks + (n%ranks != 0);
+	if (rows && n > std::vector<double>().max_size()/rows)
+		ERROR("Dense BFGS inverse Hessian exceeds the local addressable vector size");
+	return rows*n*sizeof(double);
+}
+
+std::size_t BFGS::CheckDenseAllocation(int dimension) const
+{
+	const std::size_t bytes = MaxDenseBytes(dimension, distributed_size_);
+	const char* text = std::getenv("SUS2_SL_BFGS_MAX_MB");
+	if (!text) return bytes;
+	char* end = nullptr;
+	errno = 0;
+	const auto limit = std::strtoull(text, &end, 10);
+	if (errno || !end || *end || *text < '0' || *text > '9')
+		ERROR("SUS2_SL_BFGS_MAX_MB must be a nonnegative integer in MiB");
+	const std::size_t mib = 1024u*1024;
+	if (bytes/mib + (bytes%mib != 0) > limit)
+		ERROR("Dense BFGS inverse Hessian requires up to " + std::to_string(bytes)
+		      + " bytes per rank for " + std::to_string(dimension) + " coordinates on "
+		      + std::to_string(distributed_size_) + " rank(s), exceeding SUS2_SL_BFGS_MAX_MB="
+		      + std::string(text) + ". Increase the budget or distribute over more ranks.");
+	return bytes;
+}
 
 void BFGS::UseDistributedDense(int rank, int size
 #ifdef MLIP_MPI
@@ -57,6 +101,8 @@ void BFGS::UseDistributedDense(int rank, int size
 		ERROR("Distributed dense BFGS requires MPI support.");
 #endif
 
+	if (size > 1 && (rank < 0 || rank >= size))
+		ERROR("Invalid distributed BFGS rank");
 	const bool new_use_distributed = (size > 1);
 	const bool layout_changed = use_distributed_dense_ != new_use_distributed
 		|| distributed_rank_ != rank
@@ -83,31 +129,25 @@ void BFGS::UpdateDistributedLayout()
 
 	distributed_row_counts_.assign(distributed_size_, 0);
 	distributed_row_displs_.assign(distributed_size_, 0);
-	distributed_elem_counts_.assign(distributed_size_, 0);
-	distributed_elem_displs_.assign(distributed_size_, 0);
 
 	const int base_row_count = size / distributed_size_;
 	const int remainder = size % distributed_size_;
 	int row_displ = 0;
-	int elem_displ = 0;
 	for (int rank = 0; rank < distributed_size_; ++rank) {
 		const int row_count = base_row_count + (rank < remainder ? 1 : 0);
 		distributed_row_counts_[rank] = row_count;
 		distributed_row_displs_[rank] = row_displ;
-		distributed_elem_counts_[rank] = row_count * size;
-		distributed_elem_displs_[rank] = elem_displ;
 		row_displ += row_count;
-		elem_displ += row_count * size;
 	}
 
 	distributed_row_start_ = distributed_row_displs_[distributed_rank_];
 	distributed_row_count_ = distributed_row_counts_[distributed_rank_];
-	distributed_inv_hess_rows_.assign(distributed_row_count_ * size, 0.0);
+	distributed_inv_hess_rows_.assign(static_cast<std::size_t>(distributed_row_count_) * size, 0.0);
 	distributed_local_buffer_.assign(distributed_row_count_, 0.0);
 
 	for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
 		const int global_row = distributed_row_start_ + local_row;
-		distributed_inv_hess_rows_[local_row * size + global_row] = 1.0;
+		distributed_inv_hess_rows_[static_cast<std::size_t>(local_row) * size + global_row] = 1.0;
 	}
 }
 
@@ -116,7 +156,12 @@ void BFGS::DenseMatVec(const Array1D& v, Array1D& out)
 	if ((int)out.size() != size)
 		out.resize(size);
 
+	if (!size) return;
 	if (!use_distributed_dense_) {
+		if (size > INT_MAX/size) {
+			DenseRowsMatVec(&inv_hess(0, 0), size, size, v.data(), out.data());
+			return;
+		}
 #ifdef MLIP_INTEL_MKL
 		cblas_dsymv(CBLAS_ORDER::CblasRowMajor,
 					CBLAS_UPLO::CblasUpper,
@@ -142,16 +187,8 @@ void BFGS::DenseMatVec(const Array1D& v, Array1D& out)
 #ifndef MLIP_MPI
 	ERROR("Distributed dense BFGS requires MPI support.");
 #else
-	if (distributed_row_count_ > 0) {
-		cblas_dgemv(CBLAS_ORDER::CblasRowMajor,
-					CBLAS_TRANSPOSE::CblasNoTrans,
-					distributed_row_count_, size,
-					1.0,
-					distributed_inv_hess_rows_.data(), size,
-					&v[0], 1,
-					0.0,
-					distributed_local_buffer_.data(), 1);
-	}
+	DenseRowsMatVec(distributed_inv_hess_rows_.data(), distributed_row_count_, size,
+	                v.data(), distributed_local_buffer_.data());
 
 	MPI_Allgatherv(distributed_row_count_ > 0 ? distributed_local_buffer_.data() : nullptr,
 				   distributed_row_count_,
@@ -194,7 +231,7 @@ void BFGS::SetInvHessDiagonal(const Array1D& diag)
 	std::fill(distributed_inv_hess_rows_.begin(), distributed_inv_hess_rows_.end(), 0.0);
 	for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
 		const int global_row = distributed_row_start_ + local_row;
-		distributed_inv_hess_rows_[local_row * size + global_row] = diag[global_row];
+		distributed_inv_hess_rows_[static_cast<std::size_t>(local_row) * size + global_row] = diag[global_row];
 	}
 }
 
@@ -224,7 +261,7 @@ void BFGS::MaskCoordinates(const std::vector<int>& indices)
 	} else {
 		for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
 			const int global_row = distributed_row_start_ + local_row;
-			double* row = distributed_inv_hess_rows_.data() + local_row * size;
+			double* row = distributed_inv_hess_rows_.data() + static_cast<std::size_t>(local_row) * size;
 			if (mask_workspace_[global_row]) {
 				std::fill(row, row + size, 0.0);
 				row[global_row] = 1.0;
@@ -427,6 +464,7 @@ const Array1D& BFGS::ReduceStep(double _coeff) {
 
 void BFGS::UpdateInvHess(const Array1D& g)
 {
+	if (!size) return;
 	for (int i = 0; i<size; i++)
 		delta_grad[i] = g[i] - g_start[i];
 
@@ -452,7 +490,7 @@ void BFGS::UpdateInvHess(const Array1D& g)
 	if (!std::isfinite(foo))
 		return;
 
-	if (!use_distributed_dense_) {
+	if (!use_distributed_dense_ && size > 0 && size <= INT_MAX/size) {
 #ifdef MLIP_INTEL_MKL
 		cblas_dsyr(CBLAS_ORDER::CblasRowMajor,
 				   CBLAS_UPLO::CblasUpper,
@@ -495,9 +533,12 @@ void BFGS::UpdateInvHess(const Array1D& g)
 	const double neg_alpha_over_py = -alpha / py;
 	const double* __restrict p_ptr = &p[0];
 	const double* __restrict yC_ptr = &yC[0];
-	for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
-		const int global_row = distributed_row_start_ + local_row;
-		double* __restrict row = distributed_inv_hess_rows_.data() + static_cast<std::size_t>(local_row) * size;
+	const int rows = use_distributed_dense_ ? distributed_row_count_ : size;
+	const int start = use_distributed_dense_ ? distributed_row_start_ : 0;
+	double* matrix = use_distributed_dense_ ? distributed_inv_hess_rows_.data() : &inv_hess(0, 0);
+	for (int local_row = 0; local_row < rows; ++local_row) {
+		const int global_row = start + local_row;
+		double* __restrict row = matrix + static_cast<std::size_t>(local_row) * size;
 		const double p_coeff = alpha_sq_foo * p_ptr[global_row] + neg_alpha_over_py * yC_ptr[global_row];
 		const double y_coeff = neg_alpha_over_py * p_ptr[global_row];
 #if defined(__INTEL_COMPILER)
@@ -530,7 +571,7 @@ void BFGS::ResetTransientIterationState()
 
 void BFGS::Set_x(const double * x, int _size) {
 	Resize(_size);
-	memcpy(&x_[0], &x[0], _size * sizeof(double));
+	if (_size) memcpy(x_.data(), x, _size * sizeof(double));
 	ResetTransientIterationState();
 }
 
@@ -544,7 +585,7 @@ void BFGS::Restart() {
 		std::fill(distributed_inv_hess_rows_.begin(), distributed_inv_hess_rows_.end(), 0.0);
 		for (int local_row = 0; local_row < distributed_row_count_; ++local_row) {
 			const int global_row = distributed_row_start_ + local_row;
-			distributed_inv_hess_rows_[local_row * size + global_row] = 1.0;
+			distributed_inv_hess_rows_[static_cast<std::size_t>(local_row) * size + global_row] = 1.0;
 		}
 	}
 	ResetTransientIterationState();

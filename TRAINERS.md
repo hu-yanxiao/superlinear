@@ -25,3 +25,39 @@ WBN couples the normalized outer moments from all allowed input channel pairs. T
 - **Format.** Plain WBN uses `D4A1.wbn_plain`. Its one `sl_attention_weights` row follows `two_layer_gate_radial_mixing_coeffs`. The directional extensions use `D4A1.<mode>` with that row immediately after `directional_gate_weights`. Segments appear in the order transport, bilinear, third factor, omitting absent blocks. Preserve both the order and the count.
 
 This release covers the two training and prediction programs. Check support for the exported header separately in each molecular dynamics interface. Use the same structure with energy, force and virial labels to verify a model exchange before running dynamics.
+
+## Native CPU training resources
+
+The native trainer selects the ordinary and directional gate penalty
+paths, fixed-head derivatives and WBN projections automatically.
+[Training controls and reference paths](docs/directional-gate.md#fixed-linear-heads)
+describe their scopes. They preserve serialized coefficients and objective
+terms. Floating-point reduction order can change a long BFGS trajectory.
+
+The optimizer startup line reports `active_coordinates` and
+`dense_hessian_max_rank_bytes`. With n active coordinates and p ranks
+storing the inverse Hessian, the largest block takes
+`8 * n * ceil(n/p)` bytes in double precision. A root-only or serial
+optimizer uses p = 1. L-BFGS uses no dense matrix. Matrix sizes and
+offsets are checked before allocating the rows. For an optional hard
+limit on the largest block, set `SUS2_SL_BFGS_MAX_MB` in whole MiB on
+all ranks. Exceeding this limit stops the fit with a diagnostic.
+There is no default memory limit on the Hessian and no automatic
+change of optimizer.
+
+Budget separately for data, neighborhoods, the other optimizer arrays
+and the temporary derivative buffers. `SUS2_SL_TRAIN_CACHE_MB` defaults
+to 128 MiB per rank for the three large training edge buffers combined.
+For memory-constrained nodes, lower this value, for example to 64.
+Setting it to zero keeps the independent, uncached edge path.
+`SUS2_MTPR_OPTIMIZER_PERF_COUNTERS=1` reports the numbers of objective
+and gradient calls and accepted steps at the end of the fit.
+
+Linear initialization creates its dense normal matrix only on demand.
+An active linear solve with m columns takes 8 m² bytes per participating
+rank for this matrix alone. The MPI reduction packs its upper triangle
+in place. The root also needs solver workspace. The trainer releases the
+linear buffers before nonlinear optimization and after a linear refresh.
+Linear solves with m² exceeding the signed 32-bit solver indexing range
+fail before allocation. This bound applies to the linear system, separately
+from the number of nonlinear parameters.

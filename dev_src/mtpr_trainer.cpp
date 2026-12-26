@@ -113,31 +113,69 @@ double MedianPositive(std::vector<double> values)
 	return 0.5 * (values[middle - 1] + upper);
 }
 
-std::size_t UpperTrianglePackedSize(int n)
+// Dense linear heads use LP64 BLAS and int offsets in the solver and
+// diagnostics. Check before allocating, including the serial path. This
+// bound does not apply to the nonlinear optimizer or a diagonal chart.
+void CheckLinearMatrixSize(int n)
 {
-	return static_cast<std::size_t>(n) * static_cast<std::size_t>(n + 1) / 2;
+	if (n <= 0 || n > std::numeric_limits<int>::max() / n)
+		ERROR("Dense linear solve needs a positive dimension whose square fits "
+		      "in signed 32-bit indexing; requested " + std::to_string(n) + " columns");
 }
 
-void PackUpperTriangle(const double* matrix, int n, std::vector<double>& packed)
+void AddNormalRow(int n, double alpha, const double* row, double* matrix)
 {
-	packed.resize(UpperTrianglePackedSize(n));
+#if defined(MLIP_INTEL_MKL) || defined(OPENBLAS_VERSION)
+	cblas_dsyr(CblasRowMajor, CblasUpper, n, alpha, row, 1, matrix, n);
+#else
+	// The project's embedded CBLAS only supplies the general kernels.
+	for (int i = 0; i < n; ++i)
+		cblas_daxpy(n - i, alpha * row[i], row + i, 1,
+		            matrix + static_cast<std::size_t>(i) * n + i, 1);
+#endif
+}
+
+void AddNormalBlock(int n, int rows, double alpha, const double* block, double* matrix)
+{
+#if defined(MLIP_INTEL_MKL) || defined(OPENBLAS_VERSION)
+	cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans, n, rows, alpha,
+	            block, n, 1., matrix, n);
+#else
+	for (int r = 0; r < rows; ++r)
+		AddNormalRow(n, alpha, block + static_cast<std::size_t>(r) * n, matrix);
+#endif
+}
+
+#ifdef MLIP_MPI
+std::size_t UpperTrianglePackedSize(int n)
+{
+	return static_cast<std::size_t>(n) * (static_cast<std::size_t>(n) + 1) / 2;
+}
+
+// Only the upper triangle contains data. Each packed row starts at or
+// before its full row. Move forward to pack and backward to restore so
+// no row clobbers another row's source. The MPI element order is unchanged.
+void PackUpperTriangle(double* matrix, int n)
+{
 	std::size_t pos = 0;
 	for (int i = 0; i < n; ++i) {
 		const double* row = matrix + static_cast<std::size_t>(i) * n;
-		for (int j = i; j < n; ++j)
-			packed[pos++] = row[j];
+		std::memmove(matrix + pos, row + i, (n - i) * sizeof(double));
+		pos += n - i;
 	}
 }
 
-void UnpackUpperTriangle(const std::vector<double>& packed, int n, double* matrix)
+void UnpackUpperTriangle(double* matrix, int n)
 {
-	std::size_t pos = 0;
-	for (int i = 0; i < n; ++i) {
+	std::size_t pos = UpperTrianglePackedSize(n);
+	for (int i = n - 1; i >= 0; --i) {
 		double* row = matrix + static_cast<std::size_t>(i) * n;
-		for (int j = i; j < n; ++j)
-			row[j] = packed[pos++];
+		pos -= n - i;
+		std::memmove(row + i, matrix + pos, (n - i) * sizeof(double));
+		std::fill(row, row + i, 0.);
 	}
 }
+#endif
 
 double EstimateConfigurationVolume(const Configuration& cfg)
 {
@@ -944,11 +982,15 @@ void MTPR_trainer::ClearSLAE(bool readout_residual_only)
 	PrepareLinearSolveColumns(readout_residual_only);
 	int n = LinearSolveColumnCount();	// Active matrix size
 
+	CheckLinearMatrixSize(n);
 	if (quad_opt_allocated_n != n || quad_opt_vec == nullptr || quad_opt_matr == nullptr) {
 		delete[] quad_opt_vec;
 		delete[] quad_opt_matr;
+		quad_opt_vec = nullptr;
+		quad_opt_matr = nullptr;
+		quad_opt_allocated_n = 0;
 		quad_opt_vec = new double[n];
-		quad_opt_matr = new double[n*n];
+		quad_opt_matr = new double[static_cast<std::size_t>(n) * n];
 		quad_opt_allocated_n = n;
 	}
 
@@ -956,7 +998,7 @@ void MTPR_trainer::ClearSLAE(bool readout_residual_only)
 	quad_opt_scalar = 0.0;
 
 	memset(quad_opt_vec, 0, n * sizeof(double));
-	memset(quad_opt_matr, 0, n * n * sizeof(double));
+	memset(quad_opt_matr, 0, static_cast<std::size_t>(n) * n * sizeof(double));
 }
 
 MTPR_trainer::~MTPR_trainer()
@@ -965,8 +1007,17 @@ MTPR_trainer::~MTPR_trainer()
 	if (train_comm_owned_ && train_comm_ != MPI_COMM_NULL)
 		MPI_Comm_free(&train_comm_);
 #endif
+	ReleaseLinearWorkspace();
+}
+
+void MTPR_trainer::ReleaseLinearWorkspace()
+{
 	delete[] quad_opt_vec;
 	delete[] quad_opt_matr;
+	for (auto* block : {&lin_force_block_, &lin_force_rhs_, &lin_stress_block_,
+	                   &lin_stress_rhs_, &lin_energy_cmpnts_, &lin_projected_row_,
+	                   &lin_active_row_})
+		std::vector<double>().swap(*block);
 	quad_opt_vec = nullptr;
 	quad_opt_matr = nullptr;
 	quad_opt_allocated_n = 0;
@@ -974,6 +1025,8 @@ MTPR_trainer::~MTPR_trainer()
 
 void MTPR_trainer::SymmetrizeSLAE()
 {
+	if (!quad_opt_matr)
+		ClearSLAE();
 	int n = LinearSolveColumnCount();		// Active matrix size
 
 	for (int i = 0; i < n; i++)
@@ -1148,6 +1201,8 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 	if (cfg.size() == 0)				// 
 		return;
 
+	if (!quad_opt_matr)
+		ClearSLAE(readout_residual_only);
 	const int full_n = p_mlmtpr->LinearEquationCount();		// Full linear component count
 	const int n = LinearSolveColumnCount();		// Active matrix size
       //  {std::cout<<n<<" "<<std::endl;}
@@ -1178,21 +1233,8 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 		}
 	}
 
-	if (neighborhoods != nullptr) {
-		if (readout_residual_only)
-			p_mlmtpr->CalcEFSComponents(
-				cfg, *neighborhoods, need_forces, need_stress, true);
-		else
-			p_mlmtpr->CalcEFSComponents(
-				cfg, *neighborhoods, need_forces, need_stress);
-	} else {
-		if (readout_residual_only) {
-			Neighborhoods local_neighborhoods(cfg, p_mlmtpr->CutOff());
-			p_mlmtpr->CalcEFSComponents(
-				cfg, local_neighborhoods, need_forces, need_stress, true);
-		} else
-			p_mlmtpr->CalcEFSComponents(cfg, need_forces, need_stress);
-	}
+	p_mlmtpr->CalcNormalEquationComponents(
+		cfg, neighborhoods, need_forces, need_stress, readout_residual_only);
 	if (HasFixedAtomicEnergies())
 		ValidateFixedAtomicEnergies();
 //        int w=p_mlmtpr->energy_cmpnts.size();
@@ -1252,12 +1294,7 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 				energy_cmpnts, 1, energy_rhs, lin_active_row_.data());
 			energy_cmpnts = lin_active_row_.data();
 		}
-		cblas_dsyr(CBLAS_ORDER::CblasRowMajor,
-			CBLAS_UPLO::CblasUpper,
-			n,
-			alpha,
-			energy_cmpnts, 1,
-			quad_opt_matr, n);
+		AddNormalRow(n, alpha, energy_cmpnts, quad_opt_matr);
 		cblas_daxpy(n, alpha * energy_rhs, energy_cmpnts, 1, quad_opt_vec, 1);
 		quad_opt_scalar += alpha * energy_rhs * energy_rhs;
 
@@ -1294,14 +1331,7 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 					}
 				}
 			}
-			cblas_dsyrk(CBLAS_ORDER::CblasRowMajor,
-				CBLAS_UPLO::CblasUpper,
-				CBLAS_TRANSPOSE::CblasTrans,
-				n, force_rows,
-				alpha,
-				lin_force_block_.data(), n,
-				1.0,
-				quad_opt_matr, n);
+			AddNormalBlock(n, force_rows, alpha, lin_force_block_.data(), quad_opt_matr);
 			cblas_dgemv(CBLAS_ORDER::CblasRowMajor,
 				CBLAS_TRANSPOSE::CblasTrans,
 				force_rows, n,
@@ -1335,12 +1365,7 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 					}
 					const double* force_row = lin_projected_row_.data();
 					const int force_stride = 1;
-					cblas_dsyr(CBLAS_ORDER::CblasRowMajor,
-						CBLAS_UPLO::CblasUpper,
-						n,
-						alpha,
-						force_row, force_stride,
-						quad_opt_matr, n);
+					AddNormalRow(n, alpha, force_row, quad_opt_matr);
 					cblas_daxpy(n, alpha * force_rhs, force_row, force_stride, quad_opt_vec, 1);
 					force_rhs_sq_sum += force_rhs * force_rhs;
 				}
@@ -1383,14 +1408,7 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 					}
 					row++;
 				}
-			cblas_dsyrk(CBLAS_ORDER::CblasRowMajor,
-				CBLAS_UPLO::CblasUpper,
-				CBLAS_TRANSPOSE::CblasTrans,
-				n, stress_rows,
-				alpha,
-				lin_stress_block_.data(), n,
-				1.0,
-				quad_opt_matr, n);
+			AddNormalBlock(n, stress_rows, alpha, lin_stress_block_.data(), quad_opt_matr);
 			cblas_dgemv(CBLAS_ORDER::CblasRowMajor,
 				CBLAS_TRANSPOSE::CblasTrans,
 				stress_rows, n,
@@ -1421,12 +1439,7 @@ void MTPR_trainer::AddToSLAE(Configuration& cfg,
 					}
 					const double* stress_row = lin_projected_row_.data();
 					const int stress_stride = 1;
-					cblas_dsyr(CBLAS_ORDER::CblasRowMajor,
-						CBLAS_UPLO::CblasUpper,
-						n,
-						alpha,
-						stress_row, stress_stride,
-						quad_opt_matr, n);
+					AddNormalRow(n, alpha, stress_row, quad_opt_matr);
 					cblas_daxpy(n, alpha * stress_rhs, stress_row, stress_stride, quad_opt_vec, 1);
 					quad_opt_scalar += alpha * stress_rhs * stress_rhs;
 				}
@@ -1727,8 +1740,7 @@ void MTPR_trainer::TrainLinear(int prank,
 	const std::size_t packed_matrix_size = UpperTrianglePackedSize(n);
 	if (packed_matrix_size > static_cast<std::size_t>(std::numeric_limits<int>::max()))
 		ERROR(prefix + " normal matrix is too large for packed MPI reduction.");
-	std::vector<double> packed_upper_matrix;
-	PackUpperTriangle(quad_opt_matr, n, packed_upper_matrix);
+	PackUpperTriangle(quad_opt_matr, n);
 	if (mpi_rank == 0) {
 		std::cout << "[" << CurrentTimestamp() << "] TrainLinear build done"
 		          << " ctx=" << prefix
@@ -1744,13 +1756,13 @@ void MTPR_trainer::TrainLinear(int prank,
 	}
 	if (mpi_rank == 0) {
 		MPI_Reduce(MPI_IN_PLACE,
-		           packed_upper_matrix.data(),
+		           quad_opt_matr,
 		           static_cast<int>(packed_matrix_size),
 		           MPI_DOUBLE,
 		           MPI_SUM,
 		           0,
 		           train_comm);
-		UnpackUpperTriangle(packed_upper_matrix, n, quad_opt_matr);
+		UnpackUpperTriangle(quad_opt_matr, n);
 		MPI_Reduce(MPI_IN_PLACE, quad_opt_vec, n, MPI_DOUBLE, MPI_SUM, 0, train_comm);
 		MPI_Reduce(MPI_IN_PLACE, &quad_opt_scalar, 1, MPI_DOUBLE, MPI_SUM, 0, train_comm);
 		const double reduce_seconds = MPI_Wtime() - reduce_start;
@@ -1832,13 +1844,14 @@ void MTPR_trainer::TrainLinear(int prank,
 			          << " reason=" << linear_error << std::endl;
 		}
 	} else {
-		MPI_Reduce(packed_upper_matrix.data(),
-		           packed_upper_matrix.data(),
+		MPI_Reduce(quad_opt_matr,
+		           quad_opt_matr,
 		           static_cast<int>(packed_matrix_size),
 		           MPI_DOUBLE,
 		           MPI_SUM,
 		           0,
 		           train_comm);
+		UnpackUpperTriangle(quad_opt_matr, n);
 		MPI_Reduce(quad_opt_vec, quad_opt_vec, n, MPI_DOUBLE, MPI_SUM, 0, train_comm);
 		MPI_Reduce(&quad_opt_scalar, &quad_opt_scalar, 1, MPI_DOUBLE, MPI_SUM, 0, train_comm);
 	}
@@ -1936,6 +1949,7 @@ MTPR_trainer::ScalarHeadQuadratic MTPR_trainer::BuildScalarHeadQuadratic(
 	const int head_count = p_mlmtpr->alpha_scalar_moments;
 	if (head_count <= 0)
 		ERROR("Full scalar-head quadratic found no scalar heads");
+	CheckLinearMatrixSize(head_count);
 	const int linear_begin = p_mlmtpr->LinearCoeffOffset();
 	const int head_begin = linear_begin + p_mlmtpr->species_count;
 	if (head_begin < 0 || head_begin + head_count > p_mlmtpr->CoeffCount())
@@ -1990,14 +2004,7 @@ MTPR_trainer::ScalarHeadQuadratic MTPR_trainer::BuildScalarHeadQuadratic(
 		const double adjusted_target = reference - fixed_prediction;
 		if (!std::isfinite(adjusted_target))
 			ERROR("Full scalar-head quadratic encountered a non-finite adjusted target");
-		cblas_dsyr(CBLAS_ORDER::CblasRowMajor,
-		           CBLAS_UPLO::CblasUpper,
-		           head_count,
-		           weight,
-		           physical_row.data(),
-		           1,
-		           result.matrix.data(),
-		           head_count);
+		AddNormalRow(head_count, weight, physical_row.data(), result.matrix.data());
 		cblas_daxpy(head_count,
 		             weight * adjusted_target,
 		             physical_row.data(),
@@ -2027,12 +2034,8 @@ MTPR_trainer::ScalarHeadQuadratic MTPR_trainer::BuildScalarHeadQuadratic(
 		const bool need_stress =
 			wgt_eqtn_stress != 0.0 && original.has_stresses();
 		Configuration component_cfg = original;
-		if (cfg_neighborhoods != nullptr)
-			p_mlmtpr->CalcEFSComponents(
-				component_cfg, *cfg_neighborhoods, need_forces, need_stress);
-		else
-			p_mlmtpr->CalcEFSComponents(
-				component_cfg, need_forces, need_stress);
+		p_mlmtpr->CalcNormalEquationComponents(
+			component_cfg, cfg_neighborhoods, need_forces, need_stress);
 
 		double average_force_sq = 0.0;
 		if (original.has_forces())
@@ -2178,13 +2181,12 @@ MTPR_trainer::ScalarHeadQuadratic MTPR_trainer::BuildScalarHeadQuadratic(
 		}
 	}
 
-	std::vector<double> packed_matrix;
-	PackUpperTriangle(result.matrix.data(), head_count, packed_matrix);
 	long long global_config_count = local_config_count;
 #ifdef MLIP_MPI
+	PackUpperTriangle(result.matrix.data(), head_count);
 	MPI_Allreduce(MPI_IN_PLACE,
-	              packed_matrix.data(),
-	              static_cast<int>(packed_matrix.size()),
+	              result.matrix.data(),
+	              static_cast<int>(UpperTrianglePackedSize(head_count)),
 	              MPI_DOUBLE,
 	              MPI_SUM,
 	              train_comm_);
@@ -2206,10 +2208,10 @@ MTPR_trainer::ScalarHeadQuadratic MTPR_trainer::BuildScalarHeadQuadratic(
 	              MPI_LONG_LONG_INT,
 	              MPI_SUM,
 	              train_comm_);
+	UnpackUpperTriangle(result.matrix.data(), head_count);
 #endif
 	if (global_config_count <= 0)
 		ERROR("Full scalar-head quadratic requires a nonempty global training set");
-	UnpackUpperTriangle(packed_matrix, head_count, result.matrix.data());
 	// cblas_dsyr and the packed reduction deliberately accumulate only the
 	// upper triangle.  The dense solver/chart below require an explicitly
 	// symmetric matrix; leaving the lower triangle zero would halve every
@@ -2513,6 +2515,9 @@ void MTPR_trainer::random_sample(int prank, std::vector<Configuration>& training
 #ifndef ALGLIB
 void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapeev bfgs
 {
+	// The last linear fit is already in the physical coefficients. Do not
+	// keep its scratch matrix alive through the nonlinear optimizer.
+	ReleaseLinearWorkspace();
 	if (!curr_pot_name.empty())
 		sus2::ValidateModelOutputPath(curr_pot_name);
 	if (!best_pot_name.empty())
@@ -2700,6 +2705,9 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 	};
 	if (opt_n <= 0)
 		ERROR("MTPR_trainer::Train(): no active optimizer coordinates.");
+	// Root-only and distributed optimizers use different layouts. Check
+	// the largest block on every training rank before the readout metric.
+	const std::size_t dense_bytes = use_lbfgs_optimizer ? 0 : bfgs.CheckDenseAllocation(opt_n);
 	if (prank == 0) {
 		const char* execution_mode = use_lbfgs_optimizer
 			? "replicated-lbfgs"
@@ -2714,6 +2722,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 		          << (optimizer_replicated ? "true" : "false")
 		          << " train_ranks=" << psize
 		          << " active_coordinates=" << opt_n
+		          << " dense_hessian_max_rank_bytes=" << dense_bytes
 #ifdef MLIP_MPI
 		          << " train_comm_is_world="
 		          << (train_comm_is_world_ ? "true" : "false")
@@ -4095,6 +4104,7 @@ void MTPR_trainer::Train(std::vector<Configuration>& training_set) //with Shapee
 			training_set,
 			linear_neighborhoods,
 			"bfgs refresh step " + std::to_string(step));
+		ReleaseLinearWorkspace();
 		require_live_coeff_pointer("TrainLinear refresh");
 	};
 	const bool initial_train_linear_completed =

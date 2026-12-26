@@ -51,15 +51,17 @@ void exercise(const char* path,const char* file) {
     Configuration c;
     if (!c.Load(in) || c.size()==0) throw std::runtime_error("missing frame");
     double elapsed[2]={};
-    for (int grid:{1,7}) for (bool grad:{false,true}) {
+    for (int grid:{1,7,32}) for (bool grad:{false,true}) {
         const double start=grid==1?.17:0.;
         double target=start;
         Array1D g0(n,start);
         setenv("SUS2_SL_SMOOTH_REUSE","0",1);
+        setenv("SUS2_SL_SMOOTH_GRAM","0",1);
         auto t=std::chrono::steady_clock::now();
         m.AddRadialSmoothnessPenalty(.39,grid,target,grad?&g0:nullptr);
         elapsed[0]+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
         setenv("SUS2_SL_SMOOTH_REUSE","1",1);
+        unsetenv("SUS2_SL_SMOOTH_GRAM");
         for(int ranks:{0,1,3,11}) {
             double loss=start;
             Array1D g(n,start);
@@ -76,6 +78,18 @@ void exercise(const char* path,const char* file) {
     const auto bytes=Neighborhoods::GlobalSHGeomCachedBytes().load();
     {
         Neighborhoods nb(c,m.CutOff());
+        // Include a frame larger than the 1 MiB budget in this test.
+        // Compare capped, tiled and uncached paths on the same model as
+        // the allowed size both shrinks and grows.
+        setenv("SUS2_SL_TRAIN_CACHE_MB","0",1);
+        setenv("SUS2_SL_WBN_BATCH","0",1);
+        const auto oracle=force_grad(fresh,c,nb);
+        unsetenv("SUS2_SL_WBN_BATCH");
+        for (auto cap:{"1","128","0","8","320"}) {
+            setenv("SUS2_SL_TRAIN_CACHE_MB",cap,1);
+            cache.check(force_grad(m,c,nb),oracle,"budgeted mixed gradient");
+        }
+        unsetenv("SUS2_SL_TRAIN_CACHE_MB");
         m.RequestTwoLayerFullEdgeCacheForNextCalcEFS();
         predict(m,c,nb);
         Configuration d=c;

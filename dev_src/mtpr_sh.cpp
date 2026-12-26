@@ -5686,7 +5686,8 @@ void MLMTPR::AccumulateTwoLayerGateEdgeL1ForceChain(
 namespace {
 // The normalization counts directed neighbors grouped by sender species.
 // Paired edges, repeated images and periodic self images retain their weights.
-int CountGateSources(const Neighborhoods& neighborhoods, std::vector<size_t>& counts)
+int CountGateSources(const Neighborhoods& neighborhoods, std::vector<size_t>& counts,
+                     size_t* multiplicity = nullptr)
 {
 	int active = 0;
 	for (int i = 0; i < neighborhoods.size(); ++i) {
@@ -5695,6 +5696,12 @@ int CountGateSources(const Neighborhoods& neighborhoods, std::vector<size_t>& co
 			const int source = nb.types[e];
 			if (source >= static_cast<int>(counts.size()))
 				throw MlipException("Too few species count in the MTP potential!");
+			if (multiplicity) {
+				const int j = nb.inds[e];
+				if (j < 0 || j >= neighborhoods.size() || source != neighborhoods[j].my_type)
+					ERROR("Inconsistent neighbor in scalar gate regularization");
+				++multiplicity[j];
+			}
 			if (source >= 0 && counts[source]++ == 0) ++active;
 		}
 	}
@@ -5716,7 +5723,10 @@ bool MLMTPR::TryDirectionalGateFit(Configuration& cfg, const Neighborhoods* neig
                                   Array1D* gradient, const std::vector<double>* energy,
                                   const std::vector<Vector3>* forces, const Matrix3* stress)
 {
-	if (!(coeff > 0.) || !std::isfinite(coeff) || !UseAnalyticDirectionalGradient())
+	// Only the analytic cross path and the scalar Effect stream expose the
+	// same physical additive gate in both prediction and parameter fitting.
+	if (!(coeff > 0.) || !std::isfinite(coeff) ||
+	    (!UseAnalyticDirectionalGradient() && !UseStreamedMix(true)))
 		return false;
 	const char* fusion = std::getenv("SUS2_SL_GATE_X_FUSION");
 	const char* reference = std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
@@ -5730,9 +5740,13 @@ bool MLMTPR::TryDirectionalGateFit(Configuration& cfg, const Neighborhoods* neig
 		                             gradient, energy, forces, stress);
 	}
 	std::vector<size_t> counts(species_count, 0);
-	const int active = CountGateSources(*neighborhoods, counts);
+	// Count occurrences as a source, including periodic images. The number
+	// of neighbors of j need not equal its multiplicity in a partial list.
+	std::vector<size_t> multiplicity(DirectionalGateLMax() ? 0 : neighborhoods->size());
+	const int active = CountGateSources(*neighborhoods, counts,
+	                                    multiplicity.empty() ? nullptr : multiplicity.data());
 	const auto weights = DirectionalGateWeights(counts, active, radial_func_count, coeff);
-	DirectionalGateX regularizer(weights.data());
+	DirectionalGateX regularizer(weights.data(), multiplicity.data());
 	DirectionalRequest request;
 	request.fused_gate_x = &regularizer;
 	if (gradient) {
@@ -9725,6 +9739,26 @@ void MLMTPR::AccumulateSHBasisGateDers(
 		(linear_gate_fast_env == nullptr || EnvFlagEnabled("SUS2_SH_LINEAR_GATE_ADJOINT_FAST"))
 		&& !pure_matrix && !use_product_rows && !has_edge_l1
 		&& !MultiLayerGateEnabled() && nbh.count > 0 && linear_gate_scratch_fits;
+	// Matrix mixers have one gate tangent per (k,l). Traverse the same
+	// ordered product graph once per edge with contiguous tangent lanes,
+	// instead of replaying it for every mu. This path also covers the exact
+	// zero-update reduction of a fresh WBN or directional linear solve.
+	const char* matrix_env = std::getenv("SUS2_SL_LINEAR_GATE_BATCH");
+	const bool matrix_batch = pure_matrix && !use_product_rows && !has_edge_l1
+		&& !MultiLayerGateEnabled() && !use_lmp_table && use_edge_cache
+		&& !pure_w_execution_.basis && !two_layer_edge_radial_mixing_kernel_cache_.empty()
+		&& mu_stride >= 8 && nbh.count > 0
+		&& (!matrix_env || std::strcmp(matrix_env,"0"))
+		&& (!linear_gate_fast_env || EnvFlagEnabled("SUS2_SH_LINEAR_GATE_ADJOINT_FAST"))
+		&& static_cast<size_t>(moment_stride) <= 8u*1024*1024/sizeof(double)/mu_stride;
+	std::vector<double> matrix_ders;
+	std::vector<int> matrix_start;
+	if (matrix_batch) {
+		matrix_ders.resize(static_cast<size_t>(moment_stride)*mu_stride);
+		for (int l=0; l<=sh_l_max_; ++l)
+			for (int o=0; o<outer_k_rank_; ++o)
+				matrix_start.push_back(OuterKRank1OuterBasicIndex(o,l,-l));
+	}
 	std::vector<double> scalar_basic_jacobian;
 	if (use_linear_gate_fast) {
 		scalar_basic_jacobian.resize(
@@ -9844,6 +9878,40 @@ void MLMTPR::AccumulateSHBasisGateDers(
 			std::fill(sh_gate_edge_linear_adjoints_.begin(),
 			          sh_gate_edge_linear_adjoints_.end(),
 			          0.0);
+		if (matrix_batch) {
+			const int L=sh_l_max_+1;
+			const size_t stride=static_cast<size_t>(L)*outer_k_rank_*sh_k_max_;
+			const double* kernels=two_layer_edge_radial_mixing_kernel_cache_.data()
+				+ TwoLayerEdgePrimitiveOffset(-1,j)*stride;
+			std::fill(matrix_ders.begin(),matrix_ders.end(),0.);
+			auto row = [&](int i) { return matrix_ders.data()+static_cast<size_t>(i)*mu_stride; };
+			for (int mu=0; mu<mu_stride; ++mu) {
+				const int l=mu%L, k=mu/L;
+				const double weight=OuterTypeCoeffFast(regression_coeffs,center_type_coeff_offset,
+					center_type_coeff_stride,R,type_central,mu)*two_layer_gate_additive_mu_buffer_[mu];
+				for (int o=0; o<outer_k_rank_; ++o) {
+					const int lo=l*outer_k_rank_+o;
+					const double v=weight*kernels[lo*sh_k_max_+k];
+					for (int m=-l; m<=l; ++m)
+						row(matrix_start[lo]+m+l)[mu]=v*sh_values_use[SHFlatIndex(l,m)];
+				}
+			}
+			for (size_t p=OuterKRank1ProductStart(); p<sh_products_.size(); ++p) {
+				const auto& term=sh_products_[p];
+				const double *x=row(term.left), *y=row(term.right);
+				double* z=row(term.target);
+				const double a=moment_vals[term.left], b=moment_vals[term.right];
+				for (int mu=0; mu<mu_stride; ++mu)
+					z[mu]+=term.coeff*(x[mu]*b+a*y[mu]);
+			}
+			const size_t offset=UsesSpeciesReadout() ? size_t(type_central)*alpha_scalar_moments : 0;
+			for (int q=0; q<alpha_scalar_moments; ++q) {
+				const double* src=row(alpha_moment_mapping[q]);
+				double* dest=gate_adjoints+(offset+q)*mu_stride;
+				for (int mu=0; mu<mu_stride; ++mu) dest[mu]+=src[mu]*center_scale;
+			}
+			continue;
+		}
 		for (int mu = 0; mu < radial_func_count; ++mu) {
 			std::fill(sh_gate_moment_ders_.begin(),
 			          sh_gate_moment_ders_.end(),

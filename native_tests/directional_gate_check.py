@@ -89,6 +89,8 @@ def check(tmp, name, options, projection_width, order=2, transverse=False, jmax=
     old = re.sub(r"(?m)^directional_gate_.*\n", "", text)
     old = old.replace("version = "+version, "version = "+("1.13.0" if adaptive_mode else "1.12.0"))
     baseline.write_text(old)
+    if args.pullbacks:
+        invoke(args.pullbacks, model, tmp / "periodic.cfg")
     if args.probe and cross:
         invoke(args.probe, model, tmp / "periodic.cfg")
     ref = predict(baseline, tmp / "cluster.cfg")
@@ -243,6 +245,7 @@ parser.add_argument("seed", type=Path, help="compiled two_cutoff_seed_model.cpp"
 parser.add_argument("predict", type=Path, help="compiled two_cutoff_predict.cpp")
 parser.add_argument("--embedded", type=Path, help="optional embedded_efs.cpp domain check")
 parser.add_argument("--probe", type=Path, help="optional directional_prediction.cpp AD comparison")
+parser.add_argument("--pullbacks", type=Path, help="optional directional_pair_training.cpp mixed-gradient probe")
 parser.add_argument("--components", type=Path, help="optional directional_linear_components.cpp probe")
 args = parser.parse_args()
 adaptive = ["--superlinear-mode=radial-coefficient-gate"]

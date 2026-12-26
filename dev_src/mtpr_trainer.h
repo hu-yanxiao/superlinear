@@ -35,8 +35,8 @@ private:
 	//LINEAR REGRESSION
 	double* quad_opt_matr = nullptr;					// Pointer to "active" (either equals Mtrx1 or Mtrx2) SLAE matrix (which is modified and being solved) of least squres minimization problem A*A^T = b*A^T 
 	double* quad_opt_vec = nullptr;						// Pointer to "active" (either equals RightPart1 or RightPart2) SLAE right part (which is modified and being solved) of least squres minimization problem A*A^T = b*A^T 
-	double quad_opt_scalar;								// Scalar value in least squares minimization problem A*A^T = b*A^T (Not needed in most scenarios) 
-	int quad_opt_eqn_count;								// Number of equation in overdetermined system
+	double quad_opt_scalar = 0.;								// Scalar value in least squares minimization problem A*A^T = b*A^T (Not needed in most scenarios)
+	int quad_opt_eqn_count = 0;								// Number of equation in overdetermined system
 	int quad_opt_allocated_n = 0;
 		std::vector<double> lin_force_block_;
 		std::vector<double> lin_force_rhs_;
@@ -66,6 +66,7 @@ private:
 	double FixedAtomicEnergySum(const Configuration& cfg) const;
 		void ApplyFixedAtomicEnergyGauge(int n);
 		bool LinearColumnActiveForStage(int column) const;
+		void ReleaseLinearWorkspace();
 		void PrepareLinearSolveColumns(bool readout_residual_only = false);
 		int LinearSolveColumnCount() const;
 		int LinearSolveActiveIndex(int column) const;
@@ -170,7 +171,8 @@ public:
 							OptCnCoeff)
 	{
 		p_mlmtpr = _p_mlip;
-		ClearSLAE();
+		// A nonlinear continuation may never request a normal matrix.
+		PrepareLinearSolveColumns();
 		curr_pot_name = _curr_pot_name;
 		norm_by_forces = _norm_by_forces;
 		random_perturb = _random_perturb;

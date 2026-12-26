@@ -1,5 +1,5 @@
-// Link as for native_tests/directional_prediction.cpp. Supply an Effect
-// 1.24 model and a configuration with at least one bond between two atoms.
+// Link as for native_tests/directional_prediction.cpp. Supply a directional
+// Effect or Adaptive model and a configuration with at least one bond between two atoms.
 #include "../dev_src/mtpr.h"
 #include <algorithm>
 #include <cmath>
@@ -11,9 +11,10 @@
 
 static void configure(const std::string& mode) {
     for (auto flag: {"SUS2_SL_CROSS_TRAIN", "SUS2_SL_STEP_RADIAL_CACHE",
-                    "SUS2_SL_CROSS_BATCH", "SUS2_SL_DIRECTIONAL_REFERENCE",
+                    "SUS2_SL_CROSS_BATCH", "SUS2_SL_DIRECTIONAL_REFERENCE", "SUS2_SL_DIRECTIONAL_DENSE",
                     "SUS2_SL_CROSS_PAIR_CACHE_MB", "SUS2_SL_STEP_RADIAL_CACHE_MB"})
         unsetenv(flag);
+    if (mode=="off") setenv("SUS2_SL_DIRECTIONAL_DENSE","0",1);
     if (mode=="unpaired") setenv("SUS2_SL_CROSS_PAIR_CACHE_MB","0",1);
     else if (mode=="stream") setenv("SUS2_SL_CROSS_BATCH","0",1);
     else if (mode=="replay") setenv("SUS2_SL_STEP_RADIAL_CACHE","0",1);
@@ -36,7 +37,8 @@ int main(int argc, char** argv) {
     MLMTPR model(argv[1]);
     Configuration cfg;
     std::ifstream in(argv[2]);
-    if (!cfg.Load(in) || !model.DirectionalChannelsCross()) return 2;
+    const bool cross=model.DirectionalChannelsCross();
+    if (!cfg.Load(in) || (!cross && !model.DirectionalGateLMax())) return 2;
     std::vector<double> energy(cfg.size());
     std::vector<Vector3> force(cfg.size());
     Matrix3 stress;
@@ -70,6 +72,7 @@ int main(int argc, char** argv) {
         setenv("SUS2_SL_DIRECTIONAL_REFERENCE","1",1);
         const auto result=predict(model,cfg,nb);
         for (auto mode : {"default","unpaired","stream","replay","partial"}) {
+            if (!cross && std::string(mode)!="default") continue;
             configure(mode);
             const auto v=predict(model,cfg,nb);
             if (result.size()!=v.size()) return 5;
@@ -85,6 +88,7 @@ int main(int argc, char** argv) {
         for (bool mixed : {false,true}) {
             std::vector<double> ref(model.CoeffCount());
             for (auto mode : {"off","dense","pair","both","analytic","unpaired","stream","replay","partial","default"}) {
+                if (!cross && std::string(mode)!="off" && std::string(mode)!="default") continue;
                 configure(mode);
                 Array1D grad(model.CoeffCount());
                 std::fill(&grad[0],&grad[0]+model.CoeffCount(),.002);

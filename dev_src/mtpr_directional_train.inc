@@ -32,7 +32,13 @@ struct MixerBatch {
          limit(cache_bytes("SUS2_SL_MIX_BATCH_MB",4)/(2*sizeof(double)*L*(size_t(B)+outputs))) {}
     bool start(int edges,int rank,bool tied) {
         R=rank;
-        count=tied && edges>=8 && size_t(edges)<=limit && B*R>=192 ? edges : 0;
+        // With four output lanes and enough edges the 40-by-4 panel
+        // amortizes packing. A 32-by-4 panel can still be slower than the
+        // direct loop, even for dense neighborhoods. Use a conservative
+        // crossover for narrow gates and sparse edges.
+        const size_t work=size_t(B)*R;
+        const bool dense=work>=192 || (R>=4 && edges>=32 && work>=160);
+        count=tied && edges>=8 && size_t(edges)<=limit && dense ? edges : 0;
         if (!count) return false;
         const size_t rows=2*size_t(count)*L;
         if (x.size()<rows*B) std::vector<double>(rows*B).swap(x);
@@ -54,6 +60,54 @@ struct MixerBatch {
             cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,2*count,B,R,1.,
                         output(l,0),R,weights+start,B,0.,input(l,0),B);
         }
+    }
+};
+
+// One per-rank ceiling for the three large edge buffers in a mixed
+// derivative. The pair key map is charged as well. The two independent
+// type orders, unmatched images and out-of-budget edges are never dropped.
+struct TrainingCache {
+    size_t budget=0,radial=0,pair_limit=0,panel_tile=0,edges=0,setup=0;
+    TrainingCache(const Neighborhoods& nb,int P,int shared,size_t pair_bytes,bool tied,
+                  size_t warp_bytes) {
+        const size_t mib=1024u*1024;
+        const char* setting=std::getenv("SUS2_SL_TRAIN_CACHE_MB");
+        budget=128*mib;
+        if (setting) {
+            char* end=nullptr;
+            const auto limit=std::strtoull(setting,&end,10);
+            if (*setting<'0' || *setting>'9' || *end || limit>512)
+                ERROR("SUS2_SL_TRAIN_CACHE_MB must be an integer from 0 to 512 MiB");
+            budget=size_t(limit)*mib;
+        }
+        const char* flag=std::getenv("SUS2_SL_STEP_RADIAL_CACHE");
+        if (tied && (!flag || std::strcmp(flag,"0")))
+            radial=cache_bytes("SUS2_SL_STEP_RADIAL_CACHE_MB",budget/mib);
+        for (int i=0;i<nb.size();++i) edges+=nb[i].count;
+        if (!pair_bytes || !budget || edges<2) return;
+        const size_t cap=cache_bytes("SUS2_SL_CROSS_PAIR_CACHE_MB",budget/mib);
+        if (cap<pair_bytes) return;
+        const size_t meta=edges*sizeof(int)+(size_t(nb.size())+1)*sizeof(size_t);
+        // Leave room for the cheaper warp-only representation when it
+        // fits. Reserve at most one third. Return unused bytes to the
+        // ordered radial cache after certified reverse images are counted.
+        size_t reserve=std::min(radial,budget/3);
+        if (warp_bytes && warp_bytes<=reserve/edges) reserve=edges*warp_bytes;
+        const size_t available=budget-reserve;
+        if (available<=meta) return;
+        const size_t room=available-meta;
+        size_t count=std::min(edges/2,cap/pair_bytes);
+        if (ProjectionBatch::enabled(P,shared)) {
+            const size_t input=2*sizeof(double)*shared,output=2*sizeof(double)*P;
+            const size_t tile=std::max(size_t(1),4*mib/output);
+            panel_tile=2*tile; // rows come in value/tangent pairs
+            const size_t whole=room/(pair_bytes+input+output);
+            count=std::min(count,whole<=tile ? whole :
+                           (room-tile*output)/(pair_bytes+input));
+            setup=count*input+std::min(count,tile)*output;
+        } else count=std::min(count,room/pair_bytes);
+        if (count) setup+=meta;
+        pair_limit=count*pair_bytes;
     }
 };
 
@@ -210,7 +264,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     const int projection=TwoLayerGateWeightOffset(),linear=LinearCoeffOffset();
     const int dir=DirectionalGateWeightOffset();
     const double* coeff=regression_coeffs.data();
-    double* grad=request.gradient->data();
+    double* grad=request.components ? nullptr : request.gradient->data();
     const auto* fw=request.force_weights;
     const auto* sw=request.stress_weights;
     for (int i=0;i<atoms;++i)
@@ -267,29 +321,74 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         return Dual{r,dr};
     };
 
+    TangentResponse response(DirectionalGateLimits(),J,G,P,F,coeff+dir,grad ? grad+dir : nullptr,
+                             inner.data(),norm.data());
+    const int one=response.plan.one;
+    // The two radial primals are last read in the backward rotation.
+    // Its output exclusions can then reuse exactly those two slots.
+    const size_t pair_width=2*(size_t(P)+A),pair_bytes=pair_width*sizeof(Dual);
+    const bool tied=!TwoLayerGateUsesDecoupledScaling();
+    RadialMap map(p_RadialBasis,radial_eval_to_basis_k_);
+    const size_t warp_width=map.active && !request.components && N>=2 ? 2*size_t(blocks) : 0;
+    TrainingCache cache(neighborhoods,P,F-one,J ? pair_bytes : 0,tied,warp_width*sizeof(Dual));
+    // The previous frame's radial storage may still be alive when the
+    // reverse index and projection panels are constructed. Account for
+    // that overlap before allocating either, including on a budget change.
+    if (!directional_scratch_.unique()) directional_scratch_=std::make_shared<DirectionalScratch>();
+    auto& retained=directional_scratch_->tied;
+    if (retained.capacity()>(cache.budget-cache.setup)/sizeof(Dual))
+        std::vector<Dual>().swap(retained);
+    const size_t carry=retained.capacity()*sizeof(Dual);
+    ReverseIndex bonds(neighborhoods,pair_bytes,cache.pair_limit,true);
+    const size_t pair_cost=bonds.bytes()+size_t(bonds.count)*pair_bytes;
+    ProjectionBatch bilateral(2*size_t(bonds.count),P,F-one,coeff+dir+one,F,
+                              cache.budget-pair_cost,cache.panel_tile);
+    const size_t radial_limit=std::min(cache.radial,cache.budget-pair_cost-bilateral.bytes());
+
     // Only per-call, per-bank scratch. The slope and shift use the radial
     // basis's existing analytic mixed derivatives, including both cutoffs.
     // Tied scaling is an identity of parameter indices, not a numerical
     // coincidence. One ordered edge can reuse its basis in all four passes.
-    // The outer and inner input adjoints add before the warp pullback.
-    RadialMap map(p_RadialBasis,radial_eval_to_basis_k_);
+    // A full bank adds both input adjoints before the warp pullback.
     const double scale=scaling*p_RadialBasis->scaling;
-    // In the Chebyshev path store dB/dx once and the scalar dx/dz per
-    // block. This replaces both full-length parameter derivative rows.
+    // Recreate the Chebyshev derivative from the primal recurrence in
+    // registers at its only use. Keep x and dx/dz per block, instead of a
+    // full dB/dx row. The generic radial provider still owns its two jets.
     const size_t bank_size=size_t(blocks)*N;
-    const size_t bank_width=3*bank_size+(map.active ? blocks : bank_size);
-    const size_t capacity=TwoLayerGateUsesDecoupledScaling() || !bank_width ? 0 :
-                          radial_cache_budget()/(bank_width*sizeof(Dual));
+    const size_t jet=map.active ? size_t(blocks) : bank_size;
+    const size_t bank_width=request.components ? bank_size : 2*(bank_size+jet);
+    // Prefer a full bank. If the frame would overflow it, retain only
+    // (x, D_v x) and (x', D_v x') for each warp. Rebuild the polynomial
+    // rows locally and apply their linear pullbacks separately for the
+    // inner and outer passes. No cutoff, edge, basis or derivative is lost.
+    const size_t slots=radial_limit/sizeof(Dual);
+    const bool compact=warp_width && bank_width && cache.edges>slots/bank_width;
+    const size_t stored_width=compact ? warp_width : bank_width;
+    const size_t capacity=stored_width ? slots/stored_width : 0;
     std::vector<size_t> base(size_t(atoms)+1);
     for (int i=0;i<atoms;++i) base[i+1]=std::min(capacity,base[i]+neighborhoods[i].count);
-    if (!directional_scratch_.unique()) directional_scratch_=std::make_shared<DirectionalScratch>();
-    auto& tied_bank=directional_scratch_->tied;
-    const size_t required=base.back()*bank_width;
-    if (required>tied_bank.size() || tied_bank.size()>capacity*bank_width)
-        std::vector<Dual>(required).swap(tied_bank);
+    const size_t required=base.back()*stored_width;
+    // Reuse small and medium workspaces across frames on this rank. Drop
+    // them before growing, shrinking the budget or serving an outlier.
+    // Stored values are always rebuilt for the current objective seed.
+    std::vector<Dual> transient;
+    const bool large=required>64u*1024*1024/sizeof(Dual);
+    if (large || retained.size()<required || retained.capacity()>slots || !required)
+        std::vector<Dual>().swap(retained);
+    auto& tied_bank=large ? transient : retained;
+    if (tied_bank.size()<required) tied_bank.resize(required);
+    if (const char* report=std::getenv("SUS2_SL_TRAIN_CACHE_REPORT")) {
+        if (!std::strcmp(report,"1"))
+            std::fprintf(stderr,"SL_TRAIN_CACHE atoms=%d matched=%d projected=%d tile=%d "
+                "pairs=%zu panel=%zu radial=%zu budget=%zu edges=%zu cached=%zu compact=%d carry=%zu setup=%zu\n",
+                atoms,bonds.count,
+                bilateral.count/2,bilateral.step/2,pair_cost,bilateral.bytes(),
+                tied_bank.capacity()*sizeof(Dual),cache.budget,cache.edges,base.back(),int(compact),
+                carry,bonds.bytes()+bilateral.bytes());
+    }
     std::vector<Dual> scratch(bank_width);
     auto bank_for=[&](int i,int e) -> Dual* {
-        return base[i]+e<base[i+1] ? tied_bank.data()+(base[i]+e)*bank_width : nullptr;
+        return base[i]+e<base[i+1] ? tied_bank.data()+(base[i]+e)*stored_width : nullptr;
     };
     std::vector<int> slope(blocks),shift(blocks);
     std::vector<Dual> factor(K),dfactor(K),reduced(N);
@@ -305,55 +404,55 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     int panel_edge=0;
     auto radial=[&](int a,int b,bool gate,int begin,int end,Dual radius,
                     const Dual* signal,Dual* dsignal,Dual* value,const Dual* dvalue,Dual* saved) {
-        Dual* raw=saved ? saved : scratch.data();
-        Dual* dslope=raw+bank_size;
-        Dual* dshift=dslope+bank_size;
-        Dual* draw=dshift+(map.active ? blocks : bank_size);
+        const bool warp_only=compact && saved;
+        Dual* raw=saved && !warp_only ? saved : scratch.data();
+        Dual* dslope=request.components ? nullptr : (warp_only ? saved : raw+bank_size);
+        Dual* dshift=request.components ? nullptr : dslope+jet;
+        Dual* draw=request.components ? nullptr : raw+bank_size+2*jet;
         const bool back=dvalue!=nullptr;
         const int R=gate ? G : O,bank=gate ? in_mix : out_mix;
         const int* types=gate ? gate_type.data() : outer_type.data();
         // The inner reverse pass first re-packs only the primal rows,
         // after all force and exclusion adjoints have reached the center.
         const bool reuse=saved && (!gate || back || (!value && !back));
-        const bool warp_back=back && (!saved || gate);
+        const bool warp_back=back && (!saved || gate || warp_only);
         if(!reuse && map.active) {
             const auto& offsets=gate ? inner_warp : outer_warp;
             map.evaluate<2>(offsets,coeff+a*species_count+b,species_count*species_count,radius.value);
-            if(back || saved)std::fill_n(draw,bank_size,Dual());
         }
-        if (!reuse || warp_back) for (int block=0;block<blocks;++block) {
+        if (map.active && !request.components &&
+            (warp_only ? back : !reuse && (back || saved)))
+            std::fill_n(draw,bank_size,Dual());
+        if (!reuse || warp_back || warp_only) for (int block=0;block<blocks;++block) {
             const int s=slope[block]=(gate ? inner_warp : outer_warp)[block]+a*species_count+b;
             const int h=shift[block]=s+species_count*species_count;
-            if (reuse) continue;
+            if (reuse && !warp_only) continue;
             if(map.active) {
-                const auto& w=map.values[block];
-                const double dz=.5*coeff[s]*radius.dot;
-                const Dual x(w.x,w.first*dz);
+                Dual x;
+                if (reuse) x=dslope[block];
+                else {
+                    const auto& w=map.values[block];
+                    const double dz=.5*coeff[s]*radius.dot;
+                    x={w.x,w.first*dz};
+                    if (!request.components && (back || saved)) {
+                        dslope[block]=x;
+                        dshift[block]={w.first,w.second*dz};
+                    }
+                }
                 const double delta=std::min(0.,radius.value-cutoff[block]);
                 Dual* v=raw+block*N;
                 v[0]={scale*(delta*delta),scale*(2.*delta)*radius.dot};
                 if(N>1)v[1]=x*v[0];
-                if(back || saved) {
-                    Dual* u=dslope+block*N;
-                    dshift[block]={w.first,w.second*dz};
-                    u[0]={};
-                    if(N>1)u[1]=v[0];
-                    for(int n=2;n<N;++n) {
-                        u[n]=2.*(v[n-1]+x*u[n-1])-u[n-2];
-                        v[n]=2.*x*v[n-1]-v[n-2];
-                    }
-                } else {
-                    for(int n=2;n<N;++n)v[n]=2.*x*v[n-1]-v[n-2];
-                }
+                for (int n=2;n<N;++n) v[n]=2.*x*v[n-1]-v[n-2];
                 continue;
             }
             p_RadialBasis->RB_CalcForCutoff(radius.value,coeff[s],coeff[h],radial_eval_to_basis_k_[block],
-                                           cutoff[block],(saved || back) ? 2 : 1);
+                                           cutoff[block],(!request.components && (saved || back)) ? 2 : 1);
             const auto& d=p_RadialBasis->rb_ders;
             for (int n=0;n<N;++n) {
                 const int t=block*N+n;
                 raw[t]={scaling*p_RadialBasis->rb_vals[n],radius.dot*(scaling*d[n])};
-                if (back || saved) {
+                if (!request.components && (back || saved)) {
                     draw[t]={};
                     dslope[t]={scaling*d[N+n],radius.dot*scaling*d[2*N+n]};
                     dshift[t]={scaling*d[3*N+n],radius.dot*scaling*d[4*N+n]};
@@ -443,10 +542,15 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             if(map.active) {
                 // z = slope*(r-shift)/2. Reduce in x before applying the
                 // chain rule. Its tangent includes the force/stress seed.
-                Dual dx;
-                for(int n=1;n<N;++n) {
-                    const int t=block*N+n;
-                    dx+=draw[t]*dslope[t];
+                const int t=block*N;
+                const Dual x=dslope[block];
+                Dual dx,prev,cur=raw[t];
+                if (N>1) dx+=draw[t+1]*cur;
+                for (int n=2;n<N;++n) {
+                    const Dual next=2.*(raw[t+n-1]+x*cur)-prev;
+                    dx+=draw[t+n]*next;
+                    prev=cur;
+                    cur=next;
                 }
                 const Dual dz=dx*dshift[block];
                 const int s=slope[block],h=shift[block];
@@ -465,19 +569,13 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         }
     };
 
-    TangentResponse response(DirectionalGateLimits(),J,G,P,F,coeff+dir,grad+dir,inner.data(),norm.data());
-    // Each exact pair holds one reverse signal, the first signal adjoint,
-    // both ordered radial exclusions and their adjoints. A missing reverse
-    // uses independent evaluations. A frame over budget stays analytic.
-    const size_t pair_width=2*size_t(P)+4*size_t(A);
-    ReverseIndex bonds(neighborhoods,pair_width*sizeof(Dual),J ? pair_cache_budget() : 0);
     std::vector<Dual> pairs(size_t(bonds.count)*pair_width);
     auto pair_data=[&](int key) {
         return key ? pairs.data()+size_t(std::abs(key)-1)*pair_width : nullptr;
     };
     const int zwidth=G*H,hidden=zwidth+P;
     const size_t width=hidden+(bottleneck ? K : 0);
-    std::vector<Dual> state(size_t(atoms)*width),adj(state.size());
+    std::vector<Dual> state(size_t(atoms)*width),adj(request.components ? 0 : state.size());
     CrossPack<Dual> packed_outer(WBNCross() && !JointReadoutEnabled(),O,L,
         outer_k_rank1_basic_begin_+outer_k_rank1_basic_count_,alpha_moments_count,
         alpha_scalar_moments,alpha_moment_mapping,outer.data(),int(sh_products_.size())-outer_start,true);
@@ -487,7 +585,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
     auto gate=[&](int i,bool back) {
         const auto& nb=neighborhoods[i];
         Dual* local=state.data()+size_t(i)*width;
-        Dual* d=adj.data()+size_t(i)*width;
+        Dual* d=request.components ? nullptr : adj.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),Dual{});
         const bool batched=panel.start(nb.count,G,batch_inner &&
               base[i+1]-base[i]==size_t(nb.count) && angles.offset[i+1]-angles.offset[i]==size_t(nb.count));
@@ -570,7 +668,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         for (int e=0;e<nb.count;++e) {
             const Dual radius=geometry(i,nb,e,y.data(),false);
             const int key=bonds.key(i,e);
-            const Dual* exclusion=key ? pair_data(key)+2*P+2*A+(key>0 ? 0 : A) : nullptr;
+            const Dual* exclusion=key ? pair_data(key)+2*P+(key>0 ? 0 : A) : nullptr;
             for (int l=0;l<L;++l) for (int g=0;g<G;++g) {
                 const int u=l*G+g;
                 Dual seed=(exclusion && l>0 && l<=J) ? exclusion[u-G] : Dual{};
@@ -607,11 +705,26 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         }
     }
 
+    // For a scalar neighbor gate all incident edges see the same h_j.
+    // Add the exact multiplicity-weighted X penalty once per source. Only
+    // the primal slot is seeded, even in a force/stress fit.
+    if (request.fused_gate_x && !J) for (int i=0;i<atoms;++i) {
+        const size_t copies=request.fused_gate_x->multiplicity[i];
+        if (!copies) continue;
+        const int a=neighborhoods[i].my_type;
+        const Dual* h=state.data()+size_t(i)*width+zwidth;
+        Dual* dh=adj.data()+size_t(i)*width+zwidth;
+        for (int r=0;r<P;++r) {
+            const int index=additive[a*P+r],k=slot[r];
+            const double dx=request.fused_gate_x->Accumulate(a,coeff[index],h[k].value,copies);
+            grad[index]+=dx*h[k].value;
+            dh[k].dot+=dx*coeff[index];
+        }
+    }
+
     // For batches of certified pairs, project the common columns together.
     // The first two P slots store distinct single-end signals, then their
     // distinct adjoints. Only the shared columns receive the sum of seeds.
-    const int one=response.plan.one;
-    ProjectionBatch bilateral(2*size_t(bonds.count),P,F-one,coeff+dir+one,F);
     auto pair_pass=[&](bool back) {
         for (int i=0;i<atoms;++i) {
             const auto& nb=neighborhoods[i];
@@ -626,18 +739,42 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
                 if (!back) response.apply<false>(state.data()+center,state.data()+source,y.data(),r,r+A,p,p+P,
                     nullptr,nullptr,nullptr,nullptr,&bilateral,2*(key-1));
                 else response.apply<true>(state.data()+center,state.data()+source,y.data(),r,r+A,p,p+P,
-                    adj.data()+center,adj.data()+source,r+2*A,r+3*A,&bilateral,2*(key-1));
+                    adj.data()+center,adj.data()+source,r,r+A,&bilateral,2*(key-1));
             }
         }
     };
     if (bilateral.count) {
         pair_pass(false);
-        bilateral.forward();
+        // Fold each tile into the two live signal slots immediately. Only
+        // projection inputs must survive until the weight pullback.
+        for (int first=0;first<bilateral.count;first+=bilateral.step) {
+            bilateral.forward(first);
+            const int rows=std::min(bilateral.step,bilateral.count-first);
+            for (int k=0;k<rows;k+=2) {
+                Dual* p=pair_data(1+(first+k)/2);
+                const double* shared=bilateral.output(k);
+                for (int r=0;r<P;++r) {
+                    const Dual value{shared[r],shared[P+r]};
+                    p[r]+=value;
+                    p[P+r]+=value;
+                }
+            }
+        }
     }
 
     auto readout=[&](int i,int a) {
         if (packed_outer.lanes) packed_outer.apply<false>(sh_products_,outer_start,x.data());
         else evaluate_graph(sh_products_,outer_start,int(sh_products_.size()),x.data());
+        if (request.components) {
+            const int offset=species_count+(species ? a*alpha_scalar_moments : 0);
+            const double scale=request.fixed_center && !species ? coeff[linear+a] : 1.;
+            for(int q=0;q<alpha_scalar_moments;++q){
+                const Dual f=x[alpha_moment_mapping[q]];
+                request.component_row[offset+q]+=scale*f.dot;
+                if (request.component_energy) request.component_energy[offset+q]+=scale*f.value;
+            }
+            return;
+        }
         std::fill(dx.begin(),dx.end(),Dual{});
         const int center=linear+a;
         const Dual loss{1.,(*request.energy_weights)[i]};
@@ -680,7 +817,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         const auto& nb=neighborhoods[i];
         const int a=nb.my_type;
         const Dual* local=state.data()+size_t(i)*width;
-        Dual* d=adj.data()+size_t(i)*width;
+        Dual* d=request.components ? nullptr : adj.data()+size_t(i)*width;
         std::fill(x.begin(),x.end(),Dual{});
         edge.resize(stride*nb.count);
         if(lab.sides)transverse.begin(nb.count);
@@ -712,9 +849,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             const Dual radius=attention ? row[0] : (row[0]=geometry(i,nb,e,angle,false));
             if (!J) std::fill_n(signal,P,Dual{});
             else if (key && bilateral.count) {
-                const double* shared=bilateral.output(2*(std::abs(key)-1));
-                const Dual* direct=saved+(key>0 ? 0 : P);
-                for (int r=0;r<P;++r) signal[r]=direct[r]+Dual{shared[r],shared[P+r]};
+                std::copy_n(saved+(key>0 ? 0 : P),P,signal);
             } else if (key<0) std::copy_n(saved,P,signal);
             else {
                 Dual* rc=saved ? saved+2*P : val+L*O;
@@ -774,6 +909,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         if (lab.gram_heads) gram.forward(x.data());
         if (lab.rms_size) rms.forward(x.data());
         readout(i,a);
+        if(request.components) continue;
         if (lab.rms_size) rms.reverse(dx.data(),grad+AttentionWeightOffset()+lab.count()-lab.rms_size);
         if (lab.coupling) cg.reverse(d,dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
         if (lab.wbn) bilinear.reverse(dx.data(),grad+AttentionWeightOffset()+lab.node_offset());
@@ -853,7 +989,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             // Gate-X regularizes the primal x=a*s only. The reverse is
             // ordered (bar_ds, bar_s). Adding to the first slot here would
             // incorrectly differentiate the penalty with respect to geometry.
-            if (request.fused_gate_x) for (int r=0;r<P;++r) {
+            if (request.fused_gate_x && J) for (int r=0;r<P;++r) {
                 const int idx=additive[b*P+r];
                 const double dx=request.fused_gate_x->Accumulate(b,coeff[idx],signal[r].value);
                 grad[idx]+=dx*signal[r].value;
@@ -866,7 +1002,7 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
             else if (key<0) {
                 // Second visit, so the current center is the second radial.
                 Dual* r=saved+2*P;
-                response.apply<true>(local,source,angle,r+A,r,seed.data(),saved+P,d,ds,r+3*A,r+2*A);
+                response.apply<true>(local,source,angle,r+A,r,seed.data(),saved+P,d,ds,r+A,r);
             } else {
                 const Dual* r=val+L*O;
                 response.apply<true>(local,source,angle,r,r+A,seed.data(),nullptr,d,ds,drc.data(),drs.data());
@@ -876,20 +1012,24 @@ void MLMTPR::AccumulateDirectionalCrossGrad(const Neighborhoods& neighborhoods,
         }
         if (attention) att.reverse(i,nb,grad+AttentionWeightOffset());
     }
+    if(request.components) return;
     if (lab.hidden) bilinear.finish(grad+AttentionWeightOffset()+lab.node_offset());
     if (attention) att.finish(adj);
     if (lab.sides) transverse.finish(atoms,adj.data(),width);
     if (bilateral.count) {
-        for (int k=0;k<bonds.count;++k) {
-            const Dual* p=pair_data(k+1);
-            double* output=bilateral.output(2*k);
-            for (int r=0;r<P;++r) {
-                const Dual sum=p[r]+p[P+r];
-                output[r]=sum.dot;
-                output[P+r]=sum.value;
+        for (int first=0;first<bilateral.count;first+=bilateral.step) {
+            const int rows=std::min(bilateral.step,bilateral.count-first);
+            for (int k=0;k<rows;k+=2) {
+                const Dual* p=pair_data(1+(first+k)/2);
+                double* output=bilateral.output(k);
+                for (int r=0;r<P;++r) {
+                    const Dual sum=p[r]+p[P+r];
+                    output[r]=sum.dot;
+                    output[P+r]=sum.value;
+                }
             }
+            bilateral.reverse(grad+dir+one,first);
         }
-        bilateral.reverse(grad+dir+one);
         pair_pass(true);
     }
     if (gate_batch.count) {
@@ -934,6 +1074,14 @@ void MLMTPR::AddDirectionalMatrixSmoothness(double coeff,int grid_size,
             }
         }
     }
+    // Optional exact reordering for banks with many rows per radial jet.
+    // A = sum_i weight_i W_i W_i^T; D = sum_j d_j d_j^T over this MPI rank.
+    // Use the original accumulation for small groups and narrow maps.
+    const size_t sz=size_t(R)*R;
+    const char* flag=std::getenv("SUS2_SL_SMOOTH_GRAM");
+    const bool gram=C>=4 && R<=32 && grid_size>=2*R && (!flag || std::strcmp(flag,"0"))
+                    && groups.size()<=1024*1024/(2*sz*sizeof(double));
+    std::vector<std::vector<double>> A(gram ? groups.size() : 0),D(grad ? A.size() : 0);
     for (int center=0;center<C;++center) for (int neighbor=0;neighbor<C;++neighbor) {
         for (int block=0;block<static_cast<int>(groups.size());++block) {
             // Keep each group of rows on one rank so they share the same radial jet.
@@ -948,11 +1096,39 @@ void MLMTPR::AddDirectionalMatrixSmoothness(double coeff,int grid_size,
                                  :ScalingShiftOffset(warp,center,neighbor);
             const double cutoff=RadialCutoffForEval(b);
             const auto& rows=groups[block];
+            const bool use_gram=gram && rows.size()>=size_t(2*R);
+            // Lazily materialize only groups with a local MPI tile.
+            if (use_gram && A[block].empty()) {
+                A[block].resize(sz);
+                if (grad) D[block].resize(sz);
+                for (const auto& row:rows) {
+                    const double* w=regression_coeffs.data()+row.index;
+                    for (int i=0;i<R;++i) for (int j=0;j<R;++j)
+                        A[block][i*R+j]+=row.weight*(w[i]*scaling)*(w[j]*scaling);
+                }
+            }
             for (int q=0;q<grid_size;++q) {
                 const double r=cutoff*(q+.5)/grid_size;
                 p_RadialBasis->RB_CalcForCutoff(r,regression_coeffs[slope],regression_coeffs[shift],
                                                radial_eval_to_basis_k_[b],cutoff,grad?2:1);
                 const double* d=p_RadialBasis->rb_ders.data();
+                if (use_gram) {
+                    const double* a=A[block].data();
+                    double value=0.,ds=0.,dt=0.;
+                    for(int i=0;i<R;++i){
+                        double u=0.;
+                        for(int j=0;j<R;++j) u+=a[i*R+j]*d[j];
+                        value+=d[i]*u;
+                        if(grad){
+                            ds+=u*d[2*R+i];dt+=u*d[4*R+i];
+                            double* out=D[block].data()+R*i;
+                            for(int j=0;j<R;++j)out[j]+=d[i]*d[j];
+                        }
+                    }
+                    loss+=value;
+                    if(grad){(*grad)[slope]+=2.*ds;(*grad)[shift]+=2.*dt;}
+                    continue;
+                }
                 for (const auto& row:rows) {
                     const double* w=regression_coeffs.data()+row.index;
                     double der=0.,ds=0.,dt=0.;
@@ -968,6 +1144,17 @@ void MLMTPR::AddDirectionalMatrixSmoothness(double coeff,int grid_size,
                     (*grad)[slope]+=seed*ds;
                     (*grad)[shift]+=seed*dt;
                 }
+            }
+        }
+    }
+    for (size_t b=0;b<D.size();++b) {
+        if (D[b].empty()) continue;
+        for(const auto& row:groups[b]) {
+            const double* w=regression_coeffs.data()+row.index;
+            for(int i=0;i<R;++i) {
+                double v=0.;
+                for(int j=0;j<R;++j)v+=D[b][i*R+j]*(scaling*w[j]);
+                (*grad)[row.index+i]+=2.*row.weight*scaling*v;
             }
         }
     }

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <vector>
 
 static std::vector<double> columns(MLMTPR& m, Configuration cfg,
@@ -31,29 +32,44 @@ static std::vector<double> columns(MLMTPR& m, Configuration cfg,
 
 int main(int argc, char** argv)
 {
-    if (argc != 3) return 1;
+    // --fresh checks the batched matrix gate on the zero-update limit of
+    // ordinary, directional and WBN/WBN-Cross models, including J=0.
+    const bool fresh = argc == 4 && std::string(argv[3]) == "--fresh";
+    if (argc != 3 && !fresh) return 1;
     MLMTPR m(argv[1]);
     Configuration cfg;
     std::ifstream input(argv[2]);
-    if (!cfg.Load(input) || !m.DirectionalGateLMax()) return 2;
+    if (!cfg.Load(input) || (!fresh && !m.DirectionalGateLMax())) return 2;
     Neighborhoods nb(cfg, m.CutOff());
     unsetenv("SUS2_SL_DIRECTIONAL_REFERENCE");
-    const int begin = m.DirectionalGateWeightOffset(), n = m.DirectionalGateWeightCount();
-    if (!m.NeedsDirectionalLinearComponents() || n < 1) return 3;
-    std::fill_n(m.Coeff() + begin, n, -0.0);
-    if (m.NeedsDirectionalLinearComponents()) return 4;
-    // Reuse the same model across optimizer writes. No tolerance or stale flag.
-    for (int row : {0, n/2, n-1}) {
-        m.Coeff()[begin+row] = std::numeric_limits<double>::denorm_min();
-        if (!m.NeedsDirectionalLinearComponents()) return 5;
-        m.Coeff()[begin+row] = 0.0;
+    if (fresh) {
+        if (m.DirectionalGateLMax())
+            std::fill_n(m.Coeff()+m.DirectionalGateWeightOffset(), m.DirectionalGateWeightCount(), 0.);
+        if (m.AttentionLayout().count())
+            std::fill_n(m.Coeff()+m.AttentionWeightOffset(), m.AttentionLayout().count(), 0.);
+        if (m.NeedsDirectionalLinearComponents()) return 10;
+    } else {
+        const int begin = m.DirectionalGateWeightOffset(), n = m.DirectionalGateWeightCount();
+        if (!m.NeedsDirectionalLinearComponents() || n < 1) return 3;
+        std::fill_n(m.Coeff() + begin, n, -0.0);
+        if (m.NeedsDirectionalLinearComponents()) return 4;
+        // Reuse the same model across optimizer writes. No tolerance or stale flag.
+        for (int row : {0, n/2, n-1}) {
+            m.Coeff()[begin+row] = std::numeric_limits<double>::denorm_min();
+            if (!m.NeedsDirectionalLinearComponents()) return 5;
+            m.Coeff()[begin+row] = 0.0;
+        }
     }
     const auto coefficients = m.regression_coeffs;
     double worst = 0;
     for (int mask = 0; mask < 4; ++mask) for (bool fixed : {false,true}) {
-        setenv("SUS2_SL_DIRECTIONAL_REFERENCE","1",1);
-        if (!m.NeedsDirectionalLinearComponents()) return 6;
+        if (fresh) setenv("SUS2_SL_LINEAR_GATE_BATCH","0",1);
+        else {
+            setenv("SUS2_SL_DIRECTIONAL_REFERENCE","1",1);
+            if (!m.NeedsDirectionalLinearComponents()) return 6;
+        }
         const auto ref = columns(m,cfg,nb,mask,fixed);
+        unsetenv("SUS2_SL_LINEAR_GATE_BATCH");
         unsetenv("SUS2_SL_DIRECTIONAL_REFERENCE");
         if (m.NeedsDirectionalLinearComponents()) return 7;
         const auto actual = columns(m,cfg,nb,mask,fixed);

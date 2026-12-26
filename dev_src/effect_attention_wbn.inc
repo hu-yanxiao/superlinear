@@ -90,6 +90,89 @@ template<class T> class Bilinear {
     std::vector<T> u,du,inv,g,dg,inc,dinc;
     std::vector<T> original,doriginal;
     double invO;
+#ifdef SUS2_SL_NATIVE_WBN_BLAS
+    // Retain the complete CG product in physical channel-pair order.
+    // Only scratch owned by the current site computation, no cross-call state.
+    struct Block { int start,n,out,b; };
+    std::vector<Block> tiles;
+    std::vector<double> product,pull,workspace,swapped;
+    static constexpr int dim=std::is_same<T,double>::value?1:2;
+    static void save(double* p,double a) {p[0]=a;}
+    static void save(double* p,Dual a){p[0]=a.value;p[1]=a.dot;}
+    static void read(const double* p,double& a){a=p[0];}
+    static void read(const double* p,Dual& a){a={p[0],p[1]};}
+    void prepare(const Layout& cfg) {
+        // Narrow/dilute blocks are faster in the direct loop. Restrict the
+        // new dispatch to the native mixed derivative, leaving EFS, pair
+        // decomposition and standalone include users on their old paths.
+        const char* flag=std::getenv("SUS2_SL_WBN_BATCH");
+        if (!std::is_same<T,Dual>::value || cfg.diagonal || O<16 || O>32 ||
+            L>5 || (flag && !std::strcmp(flag,"0"))) return;
+        int height=0,maxn=0;
+        for(int i=0;i<int(plan.indices.size());) {
+            const int first=i,row=plan.indices[i].row;
+            while(i<int(plan.indices.size()) && plan.indices[i].row==row)++i;
+            const int count=i-first,d=plan.rows[row].D;
+            tiles.push_back({first,count,d,height});
+            height+=count*(2*d+1)*dim;
+            maxn=std::max(maxn,count*(2*d+1)*dim);
+        }
+        const size_t scratch=size_t(height)+maxn+2*dim*O*L*L;
+        if (scratch>2*1024*1024/sizeof(double)) {
+            tiles.clear();
+            return;
+        }
+        product.resize(height);
+        pull.resize(maxn);
+        workspace.resize(dim*O*L*L);
+    }
+    void batch_forward() {
+        std::fill(workspace.begin(),workspace.end(),0.);
+        for(const auto& block:tiles) {
+            const int q=block.start,d=block.out,n=dim*(2*d+1);
+            const auto& row=plan.rows[plan.indices[q].row];
+            for(int k=0;k<block.n;++k) {
+                const auto& p=plan.indices[q+k];
+                T z[13]={};
+                for(const auto& t:row.terms)z[t.d]+=t.c*u[p.start1+t.j]*u[p.start2+t.h];
+                double* data=product.data()+block.b+n*k;
+                for(int m=0;m<=2*d;++m)save(data+m*dim,z[m]);
+            }
+            cblas_dgemm(CblasRowMajor,CblasTrans,CblasNoTrans,O,n,block.n,
+                plan.factor[d],w+plan.indices[q].offset,O,product.data()+block.b,n,
+                1.,workspace.data()+dim*d*d*O,n);
+        }
+        for(int i=0;i<int(inc.size());++i)read(workspace.data()+dim*i,inc[i]);
+    }
+    void batch_reverse(double* grad){
+        // dinc=(bar_tangent,bar_value); the weight derivative needs opposite lanes.
+        for(int i=0;i<int(dinc.size());++i)save(workspace.data()+dim*i,dinc[i]);
+        const double* dst=workspace.data();
+        if(grad && dim==2){
+            swapped.resize(workspace.size());
+            for(size_t i=0;i<workspace.size();++i)swapped[i]=workspace[i^1];
+            dst=swapped.data();
+        }
+        for(const auto& block:tiles) {
+            const int q=block.start,d=block.out,n=dim*(2*d+1),start=plan.indices[q].offset;
+            const auto& row=plan.rows[plan.indices[q].row];
+            if(grad) cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasTrans,block.n,O,n,
+                plan.factor[d],product.data()+block.b,n,dst+dim*d*d*O,n,1.,grad+start,O);
+            cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,block.n,n,O,
+                plan.factor[d],w+start,O,workspace.data()+dim*d*d*O,n,0.,pull.data(),n);
+            for(int k=0;k<block.n;++k){
+                const auto& p=plan.indices[q+k];
+                const double* data=pull.data()+k*n;
+                for(const auto& t:row.terms) {
+                    T v; read(data+t.d*dim,v);
+                    const T dt=t.c*v;
+                    du[p.start1+t.j]+=dt*u[p.start2+t.h];
+                    du[p.start2+t.h]+=dt*u[p.start1+t.j];
+                }
+            }
+        }
+    }
+#endif
     static int id(int d,int o,int O){return d*d*O+(2*d+1)*o;}
 
     // Mix the raw Z channels before contracting with B. Each B and all
@@ -138,6 +221,9 @@ public:
         L(degrees),O(cfg.channels),gate(cfg.safety),separate(cfg.wbn_cross),output(out.data()),w(weights),
         plan(cfg,L,O),chi(cfg.hidden),span(chi?cfg.wbn_size/3:0),raw(weights),invO(O?1./std::sqrt(double(O)):0.) {
         if(!cfg.wbn)return;
+#ifdef SUS2_SL_NATIVE_WBN_BLAS
+        prepare(cfg);
+#endif
         if(chi) {
             effective.resize(plan.block);
             fold<false>(nullptr);
@@ -171,6 +257,10 @@ public:
             for(int b=0;b<O;++b)a+=w[plan.block+o*O+b]*u[b];
             g[o]=T(1.)+squash(invO*a);
         }
+#ifdef SUS2_SL_NATIVE_WBN_BLAS
+        if (!tiles.empty()) batch_forward();
+        else
+#endif
         for(const auto& p:plan.indices) {
             const auto& row=plan.rows[p.row];
             const int d=row.D;
@@ -228,6 +318,10 @@ private:
                 if(grad)grad[k]+=parameter(dt*u[b]);
             }
         }
+#ifdef SUS2_SL_NATIVE_WBN_BLAS
+        if (!tiles.empty()) batch_reverse(grad);
+        else
+#endif
         for(const auto& p:plan.indices) {
             const auto& row=plan.rows[p.row];
             const int d=row.D;

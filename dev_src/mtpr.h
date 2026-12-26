@@ -83,12 +83,15 @@ protected:
 	// Per-call loss only. Never store a request or its weights on the model.
 	struct DirectionalGateX {
 		const double* weight;
+		const size_t* multiplicity; // only for the neighbor-only (J=0) gate
 		double loss = 0.;
-		explicit DirectionalGateX(const double* w) : weight(w) {}
-		double Accumulate(int type, double additive, double signal) {
+		DirectionalGateX(const double* w, const size_t* counts)
+			: weight(w), multiplicity(counts) {}
+		double Accumulate(int type, double additive, double signal, size_t copies = 1) {
 			const double x = additive * signal;
-			loss += weight[type] * x * x;
-			return 2. * weight[type] * x;
+			const double w = weight[type] * copies;
+			loss += w * x * x;
+			return 2. * w * x;
 		}
 	};
 	struct DirectionalScratch;
@@ -97,6 +100,10 @@ protected:
 	struct DirectionalRequest {
 		bool forces = false, stress = false, components = false, fixed_center = false;
 		Array1D* gradient = nullptr;
+		bool normal_equations = false;
+		// A fixed-head tangent writes a row, never a parameter gradient.
+		double* component_row = nullptr;
+		double* component_energy = nullptr;
 		const std::vector<double>* energy_weights = nullptr;
 		const std::vector<Vector3>* force_weights = nullptr;
 		const Matrix3* stress_weights = nullptr;
@@ -106,6 +113,8 @@ protected:
 		const std::vector<double>* penalty_weights = nullptr;
 		DirectionalGateX* fused_gate_x = nullptr;
 	};
+	void CalcEFSComponentsImpl(Configuration& cfg, const Neighborhoods& neighborhoods,
+	                           bool forces, bool stress, bool fixed, bool normal_equations);
 	bool UseAnalyticDirectionalGradient() const;
 	bool UseStreamedMix(bool training) const;
 	void AddDirectionalMatrixSmoothness(double coeff, int grid_size, double& loss,
@@ -871,6 +880,9 @@ public:
 		void CalcBasisFuncs(const Neighborhood& Neighborhood, double* bf_vals); //Linear basic functions calculation
 		double CalcSiteEnergyValue(const Neighborhood& nbh, double* out_site_energy0);
 		void CalcBasisFuncsDers(const Neighborhood& Neighborhood);		//Linear basic functions and their derivatives calculation
+	// Dense normal equations preserve the reference column reduction.
+	void CalcNormalEquationComponents(Configuration& cfg, const Neighborhoods* neighborhoods,
+	                                  bool forces, bool stress, bool fixed = false);
 	void CalcEFSComponents(Configuration& cfg);						//Calculate the components for linear regression matrix
 	void CalcEFSComponents(Configuration& cfg, const Neighborhoods& neighborhoods);
 	void CalcEFSComponents(Configuration& cfg, bool need_forces, bool need_stress);

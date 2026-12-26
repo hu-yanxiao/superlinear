@@ -125,53 +125,78 @@ template<class S>
 struct CrossPack {
     int O=0,lanes=0,L=0,stride=0,nq=0;
     const int *outer=nullptr,*ids=nullptr;
-    std::vector<S> data;
+    // Packed channels use adjacent contiguous rows for primals and tangents.
+    // Each SIMD lane follows one channel's original reduction order.
+    enum { T=std::is_same<S,Dual>::value, D=1+T };
+    std::vector<double> data;
+    static void set(double* p,int, double v) { *p=v; }
+    static void set(double* p,int w,Dual v) { *p=v.value; p[w]=v.dot; }
+    static void get(double& v,const double* p,int) { v=*p; }
+    static void get(Dual& v,const double* p,int w) { v={*p,p[w]}; }
     CrossPack(bool cross,int channels,int levels,int end,int nodes,
               int count,const int* mapping,const int* offsets,int products,bool derive) {
         if (!cross || channels%2 || channels<2 || nodes<=end || (nodes-end)%channels ||
             count%channels || products%channels || products/channels<64) return;
         const char* opt=std::getenv("SUS2_SL_WBNCROSS_PACK");
-        if (!opt || std::strcmp(opt,"1")) return;
+        // Small graphs rarely amortize a gather/scatter. Keep those and
+        // two-lane kernels opt-in. The explicit zero always bypasses packing.
+        if (opt ? std::strcmp(opt,"1")!=0 : channels%4 || products/channels<4096) return;
         const int W=channels%4 ? 2 : 4;
         const int slots=end+(nodes-end)/channels;
-        if(size_t(slots)>(8u<<20)/(sizeof(S)*(1+derive)*size_t(channels)))return;
+        if(size_t(slots)>(8u<<20)/(sizeof(double)*D*(1+derive)*size_t(channels)))return;
         O=channels; lanes=W; L=levels; stride=slots; nq=count/O; ids=mapping; outer=offsets;
-        data.resize(size_t(stride)*O*(1+derive));
+        data.resize(size_t(stride)*O*D*(1+derive));
     }
     template<int W,bool Back>
     void run(const std::vector<SHProduct>& terms,int first,S* x) {
         const int last=first+(int(terms.size())-first)/O;
+        const int B=W*D;
         for(int g=0;g<O;g+=W) {
-            S* p=data.data()+stride*g;
-            S* d=Back ? p+stride*O : p;
-            std::fill(d,d+stride*W,S{});
-            // Basic scalar seeds are included in the readout, so the
-            // primitive pullback overwrites its native slot exactly once.
+            double* p=data.data()+size_t(stride)*g*D;
+            double* d=Back ? p+size_t(stride)*O*D : p;
+            std::fill_n(d,stride*B,0.);
             if(Back) {
                 for(int j=0;j<nq;++j)for(int k=0;k<W;++k)
-                    d[ids[j]*W+k]=x[ids[(g+k)*nq+j]];
+                    set(d+ids[j]*B+k,W,x[ids[(g+k)*nq+j]]);
                 for(int t=last;t-->first;) {
                     const auto& v=terms[t];
-                    // Update right before left, including equal operands.
-                    for(int k=0;k<W;++k)
-                        d[v.right*W+k]+=d[v.target*W+k]*(v.coeff*p[v.left*W+k]);
-                    for(int k=0;k<W;++k)
-                        d[v.left*W+k]+=d[v.target*W+k]*(v.coeff*p[v.right*W+k]);
+                    // Both updates belong to the same lane, in right-then-left
+                    // order even when the two operands coincide.
+                    const double *a=p+v.left*B,*b=p+v.right*B,*r=d+v.target*B;
+                    double *da=d+v.left*B,*db=d+v.right*B;
+#if defined(__INTEL_COMPILER) || defined(_OPENMP)
+#pragma omp simd
+#endif
+                    for(int k=0;k<W;++k) {
+                        const double ax=v.coeff*a[k],bx=v.coeff*b[k];
+                        db[k]+=r[k]*ax;
+                        if(T) db[k+W]+=r[k]*(v.coeff*a[k+W])+r[k+W]*ax;
+                        da[k]+=r[k]*bx;
+                        if(T) da[k+W]+=r[k]*(v.coeff*b[k+W])+r[k+W]*bx;
+                    }
                 }
             }
             for(int l=0;l<L;++l)for(int m=-(2*l+1);m<=2*l;++m)
                 for(int k=0;k<W;++k) {
-                    const int at=(outer[l*O]+m)*W+k,id=outer[l*O+g+k]+m;
-                    if(Back)x[id]=d[at]; else p[at]=x[id];
+                    const int at=(outer[l*O]+m)*B+k,id=outer[l*O+g+k]+m;
+                    if(Back)get(x[id],d+at,W); else set(p+at,W,x[id]);
                 }
             if(!Back) {
                 for(int t=first;t<last;++t) {
                     const auto& v=terms[t];
-                    for(int k=0;k<W;++k)
-                        p[v.target*W+k]+=v.coeff*p[v.left*W+k]*p[v.right*W+k];
+                    const double *a=p+v.left*B,*b=p+v.right*B;
+                    double* r=p+v.target*B;
+#if defined(__INTEL_COMPILER) || defined(_OPENMP)
+#pragma omp simd
+#endif
+                    for(int k=0;k<W;++k) {
+                        const double ax=v.coeff*a[k];
+                        r[k]+=ax*b[k];
+                        if(T) r[k+W]+=ax*b[k+W]+(v.coeff*a[k+W])*b[k];
+                    }
                 }
                 for(int j=0;j<nq;++j)for(int k=0;k<W;++k)
-                    x[ids[(g+k)*nq+j]]=p[ids[j]*W+k];
+                    get(x[ids[(g+k)*nq+j]],p+ids[j]*B+k,W);
             }
         }
     }
@@ -188,13 +213,14 @@ struct ReverseIndex {
     std::vector<size_t> start;
     std::vector<int> index;
     int count=0;
-    ReverseIndex(const Neighborhoods& nb,size_t bytes,size_t limit) {
-        if (!limit) return;
+    ReverseIndex(const Neighborhoods& nb,size_t bytes,size_t limit,bool partial=false) {
+        if (!bytes || limit<bytes) return;
+        const size_t capacity=limit/bytes;
         const int n=nb.size();
         size_t edges=0;
         for (int i=0;i<n;++i) edges+=nb[i].count;
-        if (edges/2>limit/bytes || !edges) return;
-        start.resize(n+1);
+        if ((!partial && edges/2>capacity) || !edges) return;
+        start.resize(size_t(n)+1);
         index.assign(edges,0);
         for (int i=0;i<n;++i) start[i+1]=start[i]+nb[i].count;
         for (int i=0;i<n;++i) for (int e=0;e<nb[i].count;++e) {
@@ -209,11 +235,13 @@ struct ReverseIndex {
                 if (v[0]!=-u[0] || v[1]!=-u[1] || v[2]!=-u[2]) continue;
                 index[start[i]+e]=++count;
                 reverse=-count;
+                if (size_t(count)==capacity) return;
                 break;
             }
         }
     }
     int key(int i,int e) const { return index.empty()?0:index[start[i]+e]; }
+    size_t bytes() const { return index.size()*sizeof(int)+start.size()*sizeof(size_t); }
 };
 
 inline size_t cache_bytes(const char* name,size_t mb) {
@@ -256,31 +284,39 @@ template<class T> struct AngularRows {
 struct ProjectionBatch {
     const int rows,cols,stride;
     const double* w;
-    int count=0;
+    int count=0,step=0;
     std::vector<double> x,y;
-    ProjectionBatch(size_t n,int outputs,int inputs,const double* weights,int leading=0)
-        : rows(outputs),cols(inputs),stride(leading ? leading : inputs),w(weights) {
-        const size_t max_values=16u*1024*1024/sizeof(double);
-        if (n<4 || size_t(rows)*cols<512 || n>max_values/(size_t(rows)+cols)) return;
+    static bool enabled(int outputs,int inputs) {
         const char* flag=std::getenv("SUS2_SL_CROSS_BATCH");
-        if (flag && !std::strcmp(flag,"0")) return;
-        count=int(n);
-        x.resize(n*cols); y.resize(n*rows);
+        return inputs>0 && outputs>0 && size_t(outputs)*inputs>=512 &&
+               (!flag || std::strcmp(flag,"0"));
     }
+    ProjectionBatch(size_t n,int outputs,int inputs,const double* weights,int leading=0,
+                    size_t bytes=16u*1024*1024,size_t tile=0)
+        : rows(outputs),cols(inputs),stride(leading ? leading : inputs),w(weights) {
+        const size_t values=bytes/sizeof(double),chunk=tile ? std::min(n,tile) : n;
+        if (n<4 || n>INT_MAX || !enabled(rows,cols) || n>values/cols ||
+            chunk>(values-n*cols)/rows) return;
+        count=int(n);
+        step=int(chunk);
+        x.resize(n*cols); y.resize(chunk*rows);
+    }
+    size_t bytes() const { return (x.size()+y.size())*sizeof(double); }
     double* input(int i)  { return x.data()+size_t(i)*cols; }
     double* output(int i) { return y.data()+size_t(i)*rows; }
-    void forward() {
-        cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasTrans,count,rows,cols,1.,
-                    x.data(),cols,w,stride,0.,y.data(),rows);
+    void forward(int first=0) {
+        cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasTrans,std::min(step,count-first),rows,cols,1.,
+                    input(first),cols,w,stride,0.,y.data(),rows);
     }
     // Output seeds replace the primal output. Recycle the input only
     // after its contribution to dW has been accumulated.
-    void reverse(double* dw=nullptr) {
+    void reverse(double* dw=nullptr,int first=0) {
+        const int n=std::min(step,count-first);
         if (dw)
-            cblas_dgemm(CblasRowMajor,CblasTrans,CblasNoTrans,rows,cols,count,1.,
-                        y.data(),rows,x.data(),cols,1.,dw,stride);
-        cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,count,cols,rows,1.,
-                    y.data(),rows,w,stride,0.,x.data(),cols);
+            cblas_dgemm(CblasRowMajor,CblasTrans,CblasNoTrans,rows,cols,n,1.,
+                        y.data(),rows,input(first),cols,1.,dw,stride);
+        cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,n,cols,rows,1.,
+                    y.data(),rows,w,stride,0.,input(first),cols);
     }
 };
 
@@ -601,6 +637,14 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             std::copy_n(gate_batch.output(i),P,state.data()+size_t(i)*width+signal_begin);
     }
 
+    if (gate_x && !J) for (int i=0;i<atoms;++i) {
+        const size_t copies=gate_x->multiplicity[i];
+        if (!copies) continue;
+        const int a=neighborhoods[i].my_type;
+        const double* h=state.data()+size_t(i)*width+signal_begin;
+        for (int r=0;r<P;++r) gate_x->Accumulate(a,additive[a*P+r],h[slot[r]],copies);
+    }
+
     // Only one center's edge derivatives are retained. The compact
     // Jacobian maps projected coefficients to the L*O radial sums.
     const size_t polar_width=DirectionalGateJoint() ? size_t(3)*J*G : 0;
@@ -796,7 +840,7 @@ void MLMTPR::PredictDirectionalGate(Configuration& cfg,const Neighborhoods& neig
             for (int row=0;row<P;++row) signal[row]+=src[signal_begin+slot[row]];
             // X is defined on directed edges, before the outer distance
             // mixer. Its loss is not part of the physical energy or force.
-            if (gate_x) for (int row=0;row<P;++row)
+            if (gate_x && J) for (int row=0;row<P;++row)
                 gate_x->Accumulate(b,additive[b*P+row],signal[row]);
             if (double* bank=cached_bank(i,e)) {
                 raw=bank;

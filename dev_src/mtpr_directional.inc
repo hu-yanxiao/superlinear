@@ -3,12 +3,14 @@
 // single neighborhood. Effect 1.24 may cache a bounded set of paired values
 // and adjoints across centers. No local derivative tape survives a center.
 #include "rd_m0_angular.h"
-
+#include <type_traits>
 
 namespace directional_gate {
 inline size_t cache_bytes(const char* name,size_t mb);
 } // namespace directional_gate
+#define SUS2_SL_NATIVE_WBN_BLAS
 #include "effect_attention_flow.inc"
+#undef SUS2_SL_NATIVE_WBN_BLAS
 #include "mtpr_directional_fast.inc"
 namespace directional_gate {
 struct State {
@@ -56,6 +58,21 @@ struct Program {
         const double* weights;
         const State* paired;
         int one,period;
+        // Only the legacy Adaptive outer map has nonconstant coefficients.
+        // signal points at the first bound node of this block. Latent
+        // components are contiguous. Adjacent n share the row for
+        // shared-n, otherwise the next n starts at the next node.
+        int amplitude,signal,latent,stride;
+        Dual weight(const State* states,int i,int n) const {
+            Dual w(weights[i]);
+            const double* a=weights+(amplitude-offset)+i*latent;
+            const State* s=states+signal+n*stride;
+            for (int t=0;t<latent;++t) {
+                w.value+=a[t]*s[t].x.value;
+                w.dot+=a[t]*s[t].x.dot;
+            }
+            return w;
+        }
     };
     std::vector<Projection> projections;
     std::vector<int> columns;
@@ -69,7 +86,7 @@ struct Program {
     void project(int first,int rows,const int* features,int count,const double* coeff,int offset,
                  const State* paired=nullptr,int one=0,const int* reverse_d=nullptr,int period=1) {
         if (record) {
-            projections.push_back({links.size(),columns.size(),count,first,rows,offset,coeff+offset,paired,one,period});
+            projections.push_back({links.size(),columns.size(),count,first,rows,offset,coeff+offset,paired,one,period,0,0,0,0});
             columns.insert(columns.end(),features,features+count*period);
             if (one) columns.insert(columns.end(),reverse_d,reverse_d+one);
         }
@@ -80,6 +97,29 @@ struct Program {
             if (paired) {
                 out.value+=paired[r].x.value;
                 out.dot+=paired[r].x.dot;
+            }
+        }
+    }
+
+    // A single (l,o) block. Each k has its own bank of N inputs.
+    // w_kn = w0_kn + sum_t a_knt s_nt. The projection shares s over k
+    // and, in shared-n, over n. Recompute w in reverse to avoid a tape
+    // node for every radial coefficient, latent factor and partial sum.
+    void adaptive_bank(int first,int K,const int* features,int N,const double* coeff,
+                       int offset,int amplitude,int signal,int latent,int stride) {
+        const Projection op{links.size(),columns.size(),N,first,K,offset,coeff+offset,
+                            nullptr,0,K,amplitude,signal,latent,stride};
+        if (record) {
+            projections.push_back(op);
+            columns.insert(columns.end(),features,features+K*N);
+        }
+        for (int k=0;k<K;++k) {
+            Dual& out=nodes[first+k].x;
+            for (int n=0;n<N;++n) {
+                const int i=k*N+n;
+                const Dual w=op.weight(nodes.data(),i,n), x=nodes[features[i]].x;
+                out.value+=x.value*w.value;
+                out.dot+=x.value*w.dot+x.dot*w.value;
             }
         }
     }
@@ -152,6 +192,28 @@ struct Program {
         };
         for (auto it=projections.rbegin();it!=projections.rend();++it) {
             replay(it->barrier);
+            if (it->latent) {
+                // Pull x*w back to x and w. For w = w0 + a*s, the
+                // coefficient gradients use the value slot of the adjoint,
+                // while s needs both slots for the force and virial terms.
+                for (int k=it->rows-1;k>=0;--k) {
+                    const Dual a=nodes[it->first+k].adj;
+                    for (int n=it->count-1;n>=0;--n) {
+                        const int i=k*it->count+n, raw=columns[it->begin+i];
+                        const Dual x=nodes[raw].x, w=it->weight(nodes.data(),i,n);
+                        seed(raw,{a.value*w.value+a.dot*w.dot,a.dot*w.value});
+                        const Dual b{a.value*x.value+a.dot*x.dot,a.dot*x.value};
+                        if (Parameters) grad[it->offset+i]+=b.value;
+                        for (int t=0;t<it->latent;++t) {
+                            const int h=it->signal+n*it->stride+t, j=it->amplitude+i*it->latent+t;
+                            const double v=it->weights[j-it->offset];
+                            seed(h,{b.value*v,b.dot*v});
+                            if (Parameters) grad[j]+=b.value*nodes[h].x.value+b.dot*nodes[h].x.dot;
+                        }
+                    }
+                }
+                continue;
+            }
             for (int r=0;r<it->rows;++r) {
                 const Dual a=nodes[it->first+r].adj;
                 auto propagate=[&](int u,int node,Dual z) {
@@ -440,8 +502,8 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         if (forces) { forces_cmpnts.resize(atoms,cols,3); forces_cmpnts.set(0); }
         if (stress) std::memset(stress_cmpnts,0,cols*sizeof(stress_cmpnts[0]));
         // A checkpoint with nonzero directions also needs the readout metric
-        // when resuming with efs-head. Use the same analytic coordinate
-        // adjoints as prediction. Retain the separate scalar-tape oracle.
+        // when resuming with efs-head. Select analytic tangents or prediction
+        // adjoints by shape. Retain the separate scalar-tape oracle.
         // Energy-only construction already visits all columns together.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
         // The bare directional checkpoint has the same independent readout
@@ -456,6 +518,41 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                 const int t=neighborhoods[i].my_type;
                 if (t<0 || t>=species_count) ERROR("Invalid readout atom type");
                 energy_cmpnts[t]+=1.;
+            }
+            // One tangent gives one physical row of the FULL component Jacobian.
+            // The original one-column reverse remains available for wide frames.
+            const size_t nforce=forces ? 3*size_t(atoms) : 0;
+            const size_t axes=nforce+(stress ? 9 : 0);
+            const char* jvp=std::getenv("SUS2_SL_HEAD_JVP");
+            // A normal solve squares the condition number and can amplify
+            // a last-bit change of Jacobian orientation on a short sample.
+            // Keep its legacy columns. The diagonal efs-head metric and
+            // standalone components can safely use the shorter orientation.
+            if (!request.normal_equations && axes && axes<=size_t(cols-species_count)
+                && (!jvp || std::strcmp(jvp,"0"))) {
+                Array1D row(cols);
+                std::vector<Vector3> fw(forces ? atoms : 0,Vector3(0.,0.,0.));
+                Matrix3 sw(0.,0.,0., 0.,0.,0., 0.,0.,0.);
+                DirectionalRequest tangent=request;
+                tangent.component_row=row.data();
+                for (size_t axis=0;axis<axes;++axis) {
+                    tangent.component_energy=axis==0 ? energy_cmpnts : nullptr;
+                    const bool force=axis<nforce;
+                    const size_t k=force ? axis : axis-nforce;
+                    if(force) fw[k/3][k%3]=1.;
+                    else sw[k/3][k%3]=-1.;
+                    tangent.force_weights=force?&fw:nullptr;
+                    tangent.stress_weights=force?nullptr:&sw;
+                    std::fill(row.begin(),row.end(),0.);
+                    AccumulateDirectionalCrossGrad(neighborhoods,tangent);
+                    for(int col=species_count;col<cols;++col) {
+                        if (force) forces_cmpnts(k/3,col,k%3)=row[col];
+                        else stress_cmpnts[col][k/3][k%3]=row[col];
+                    }
+                    if (force) fw[k/3][k%3]=0.;
+                    else sw[k/3][k%3]=0.;
+                }
+                return;
             }
             Configuration out=cfg;
             out.cal_se.resize(atoms);
@@ -498,7 +595,12 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     const bool cross_training=cross_channels && gradient;
     const char* option=cross_training ? std::getenv("SUS2_SL_CROSS_TRAIN") : nullptr;
     const bool both=cross_training && (!option || !*option || !std::strcmp(option,"both"));
-    const bool fused_dense=both || (option && !std::strcmp(option,"dense"));
+    // Pre-1.24 directional models have a single, contiguous signal map.
+    // Batch its matrix products without pairing or reordering the two endpoints.
+    const char* legacy_mode=gradient && !cross_channels ? std::getenv("SUS2_SL_DIRECTIONAL_DENSE") : nullptr;
+    const bool legacy_dense=J>0 && !cross_channels && gradient && !request.penalty &&
+        (!legacy_mode || std::strcmp(legacy_mode,"0"));
+    const bool fused_dense=legacy_dense || both || (option && !std::strcmp(option,"dense"));
     const bool paired=both || (option && !std::strcmp(option,"pair"));
     const int response_width=cross_channels ? DirectionalChannelWidth() : DirectionalGateAzimuth() ? sus2_azimuth::blocks(J,DirectionalGateCross(),DirectionalGateJoint())*G
         : axial_width*(DirectionalGateTransverse() ? 2 : 1);
@@ -550,7 +652,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
     // Each radial bank is a [output,k,n] tensor applied to [k,n].
     // Use one rectangular primitive per l and bank with k-periodic inputs.
     std::vector<int> bank(fused_dense?K*N:0);
-    auto mix_basis=[&](int l,int rows,int offset) {
+    auto mix_basis=[&](int l,int rows,int offset,int sender) {
         if (!fused_dense) return 0;
         for (int k=0;k<K;++k) {
             const int start=mu_to_radial_eval_block_[k*L+l]*N;
@@ -558,13 +660,26 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         }
         const int first=p.leaf(0.);
         for (int i=1;i<rows*K;++i) p.leaf(0.);
-        p.project(first,rows*K,bank.data(),N,regression_coeffs.data(),offset+l*rows*K*N,
-                  nullptr,0,nullptr,K);
+        if (sender>=0 && adaptive) {
+            const int T=AdaptiveRadialLatentCount(), amp=AdaptiveRadialAmplitudeOffset();
+            const int stride=AdaptiveRadialSharedN() ? 0 : 1;
+            for (int o=0;o<rows;++o) {
+                // The projected response is shared across k. Each
+                // amplitude still has its own k and radial index.
+                const int idx=(l*rows+o)*K*N;
+                p.adaptive_bank(first+o*K,K,bank.data(),N,regression_coeffs.data(),
+                    offset+idx,amp+AdaptiveRadialAmplitudeLocal(sender,idx),
+                    signal[AdaptiveRadialProjectionRow(idx)],T,stride);
+            }
+        } else {
+            p.project(first,rows*K,bank.data(),N,regression_coeffs.data(),offset+l*rows*K*N,
+                      nullptr,0,nullptr,K);
+        }
         return first;
     };
     auto inner_radial = [&](int first,int second,int begin,int end) {
         for (int l=begin;l<end;++l) {
-            const int first_row=mix_basis(l,G,EffectInnerMixCoeffOffset());
+            const int first_row=mix_basis(l,G,EffectInnerMixCoeffOffset(),-1);
             for (int g=0;g<G;++g) {
                 int s=0;
                 for (int k=0;k<K;++k) {
@@ -669,7 +784,11 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                 dense(start,K,Q,scalar_nodes.data(),hidden);
                 for (int k=0;k<K;++k) hidden[k]=p.activate(hidden[k]);
                 dense(start+K*Q,P,K,hidden.data(),signal);
-            } else dense(start,P,Q,scalar_nodes.data(),signal);
+            } else {
+                dense(start,P,Q,scalar_nodes.data(),signal);
+                if (adaptive && AdaptiveRadialTanh())
+                    for (int row=0;row<P;++row) signal[row]=p.activate(signal[row]);
+            }
         } else {
             for (int row=0;row<(bottleneck ? K : P);++row) {
                 int acc=0;
@@ -845,11 +964,11 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                 // matrix and every Adaptive projected layout are ell-major.
                 const int slot=adaptive ? row : (row%K)*L+row/K;
                 int response=p.bind(source[G*H+slot]);
-                if (!cross_channels) for (int u=0;u<response_width;++u)
+                if (!cross_channels && !legacy_dense) for (int u=0;u<response_width;++u)
                     accumulate(response,param(DirectionalGateWeightOffset()+row*response_width+u),direction[u],1);
                 signal[row]=response;
             }
-            if (cross_channels)
+            if (cross_channels || legacy_dense)
                 p.project(signal[0],P,direction.data(),response_width,regression_coeffs.data(),DirectionalGateWeightOffset(),
                           match<0?bonds.entry(match):nullptr,match<0?channel_tape.plan.one:0,recv.data());
         }
@@ -870,7 +989,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         const auto turn=layout.sides && !request.penalty ? transport_center(i,e,nb,y.data()) : std::vector<int>();
         basis(first,second,false,r,radius);
         for (int l=0;l<L;++l) {
-            const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset());
+            const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset(),second);
             for (int o=0;o<O;++o) {
                 int total=0;
                 for (int k=0;k<K;++k) {

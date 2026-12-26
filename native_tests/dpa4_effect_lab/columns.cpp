@@ -1,4 +1,4 @@
-// Check every column against the independent scalar program. Usage: columns potential cfg [fixed_center] [forces] [virial]
+// Check every column against the per-column adjoint and independent scalar program. Usage: columns potential cfg [fixed_center] [forces] [virial]
 #include "dev_src/mtpr.h"
 #include <iostream>
 #include <cmath>
@@ -26,10 +26,11 @@ int main(int argc,char**argv){
     std::vector<double> coeff(model.Coeff(),model.Coeff()+model.CoeffCount());
     Neighborhoods nb(c,model.CutOff());
     std::vector<double> e,f,w;
-    double max_abs[3]={},max_rel[3]={},scale[3]={},elapsed[2]={};
-    size_t count[3]={};
-    for(int phase=0;phase<=1;phase++){
-        setenv("SUS2_SL_DIRECTIONAL_REFERENCE",phase?"1":"0",1);
+    double max_abs[3]={},max_rel[3]={},scale[3]={},elapsed[3]={};
+    for(int phase=0;phase<=2;phase++){
+        size_t count[3]={};
+        setenv("SUS2_SL_HEAD_JVP",phase==1?"0":"1",1);
+        setenv("SUS2_SL_DIRECTIONAL_REFERENCE",phase==2?"1":"0",1);
         auto probe=c;
         auto start=Clock::now();
         model.CalcEFSComponents(probe,nb,forces,stress,fixed);
@@ -55,7 +56,7 @@ int main(int argc,char**argv){
     for(double x:max_rel)std::cout<<" "<<x;
     for(double x:max_abs)std::cout<<" "<<x;
     for(double x:scale)std::cout<<" "<<x;
-    std::cout<<" "<<elapsed[0]<<" "<<elapsed[1]<<std::endl;
+    std::cout<<" "<<elapsed[0]<<" "<<elapsed[2]<<" "<<elapsed[1]<<std::endl;
     return std::max({max_rel[0],max_rel[1],max_rel[2]})>1e-9 ||
         (forces&&scale[1]<1e-10) || (stress&&scale[2]<1e-10) ? 6 : 0;
 }

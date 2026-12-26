@@ -183,22 +183,49 @@ starting point from an older ordinary fit.
 The optimization applies to standard two-layer Effect and Adaptive
 mix-basis models with shared or species readout. The trainer checks the
 live weight block on each call. Any nonzero entry selects the original
-directional evaluation, as do extended readouts, tensor messages, residuals,
-multilayer gates and edge-L1 gates. The initial warmup log reports the
-path and column count. The parameter derivative with respect to `W_dir`
+directional evaluation for the active update. A Wigner product with a
+zero output map also vanishes for a fixed head, including its coordinate
+derivatives. Extended readouts, tensor messages, residuals, multilayer
+gates and edge-L1 gates retain their dedicated paths. The initial warmup
+log reports the path and column count. The parameter derivative with respect to `W_dir`
 still contains `D_dir` when `W_dir = 0`. Parameter gradients, penalties
 and optimizer steps always keep the directional model.
 
+#### Fixed linear heads
+
+In a fresh matrix-mixer solve, the outer product graph can propagate the
+tangents for all (k, l) on an edge in one traversal. This requires cached
+mixing kernels, at least eight gate channels and at most 8 MiB for the
+tangent matrix. Other layouts keep the individual tangent loop.
+Use `SUS2_SL_LINEAR_GATE_BATCH=0` to select that loop.
+
+For a nonzero cross-directional Effect or ordinary WBN update, the
+diagonal efs-head initializer and standalone force/virial components
+choose a Jacobian direction by shape. Each
+force coordinate contributes one row and the virial contributes nine.
+When these fit within the number of nonconstant columns, one tangent
+per row evaluates all columns, including the selected species and
+fixed-center factors. Larger frames keep the per-column adjoint.
+`SUS2_SL_HEAD_JVP=0` selects the per-column implementation. Both choices
+form the full head matrix. Actual dense normal-equation solves retain
+the previous per-column adjoint for nonzero updates. In poorly conditioned
+systems a switch in derivative orientation can amplify roundoff into a
+different solution. Energy-only calculations retain their single traversal.
+
 #### Regularized training and line searches
 
-For the same 1.24 Effect objectives, a positive `--gate-x-l2` uses
+For 1.24 Effect and streamed ordinary Effect objectives, including WBN
+on either layout, a positive `--gate-x-l2` uses
 `TryDirectionalGateFit`. For each directed edge from sender species z
 and each output row r, let s be the complete gate signal (ordinary plus
 directional), a the additive gate coefficient and x = a s. The contribution
 is w x², with w = coefficient / (number of active sender species × number
 of rows × number of directed edges from z). Counts are per configuration.
 Periodic images and the two directions of a paired bond count separately.
-An empty neighborhood contributes zero.
+An empty neighborhood contributes zero. For the ordinary neighbor gate
+the signal depends only on the sender. Its contribution and adjoint are
+therefore weighted by its actual multiplicity as a sender. This counts
+periodic images and works on incomplete neighbor lists.
 
 Line search trials accumulate this value while predicting. When computing
 the objective and gradient, including after a cached prediction, the
@@ -212,25 +239,56 @@ basis index and radial cutoff. The two matrices can share a radial basis
 evaluation when their coordinates are tied. Ordered species pairs, separate
 row normalization, midpoint grid, physical coefficient scaling and both
 mixed derivatives are preserved. Group indices live for one objective
-evaluation. No radial values survive a parameter update.
+evaluation. No radial values survive a parameter update. For at least
+four species, groups of at least twice the basis width can precontract
+the weighted row Gram matrix and the grid Gram matrix. This requires
+a basis width at most 32, a grid at least twice the width and no more
+than 1 MiB of matrix data. Each rank contributes its own quadrature
+tiles. The scalar row algorithm remains available for every group.
 
 The following optional controls help reproduce and diagnose performance.
 
-- `SUS2_SL_CROSS_BATCH=0` disables batched BLAS for the scalar gate and
-  bilateral projections. The compact matrix path uses at least four
-  input rows and 512 weights. Each input/output buffer pair is bounded
-  by 16 MiB. Training packs the value and tangent as separate rows.
-  The streamed path handles any larger workspace requirement.
+- `SUS2_SL_TRAIN_CACHE_MB` sets a shared ceiling per MPI rank for
+  one analytic mixed derivative. The default is 128 MiB. Valid integer
+  values are 0 through 512. Three buffers share the ceiling, comprising
+  the reverse-pair index and payload, the bilateral projection matrices
+  and the tied radial cache. Only certified reverse images share computation.
+  The uncached tail evaluates both ordered edges independently.
+- `SUS2_SL_TRAIN_CACHE_REPORT=1` writes one diagnostic record per call
+  to stderr. Use this only in short measurements. Total process memory
+  also includes the model, data, neighborhood tables, optimizer and
+  working arrays. Angular rows and the scalar gate projection each have
+  a separate 16 MiB limit. The mixer panel has a 4 MiB default.
+- `SUS2_SL_CROSS_BATCH=0` disables BLAS for the scalar gate and bilateral
+  projection. Eligible matrices have at least four input rows and 512
+  weights. The training matrix contains separate primal and tangent rows.
+  Bilateral output tiles target 4 MiB and recycle the same buffer during
+  the pullback. Prediction retains its 16 MiB projection limit.
 - `SUS2_SL_CROSS_PREDICT=off` disables matched bonds in prediction.
-  `SUS2_SL_CROSS_PAIR_CACHE_MB` can reduce the per-configuration 32 MiB
-  pair payload budget in prediction and training. Pair indices are extra.
-  Over-budget configurations use independent edges.
-- `SUS2_SL_STEP_RADIAL_CACHE_MB` can reduce the 64 MiB per-call radial
-  budget. `SUS2_SL_STEP_RADIAL_CACHE=0` disables radial caching. The
-  uncached tail recomputes its ordered values and derivatives.
+  `SUS2_SL_CROSS_PAIR_CACHE_MB` can further reduce pair payload storage.
+  Prediction retains the 32 MiB payload limit with separate pair indices.
+- `SUS2_SL_STEP_RADIAL_CACHE_MB` lowers the radial budget.
+  `SUS2_SL_STEP_RADIAL_CACHE=0` disables the cache. For the legacy cutoff
+  with symmetric or asymmetric sss Chebyshev bases, the warp and its
+  first two derivatives suffice to recover the basis pullback by recurrence.
+  If the full Chebyshev cache cannot fit, each cached radial block
+  retains only two pairs of doubles for the warp. The two linear
+  pullbacks then accumulate separately. Other bases retain their own
+  analytic derivative provider. Reusable radial scratch is limited to
+  64 MiB per rank within the shared ceiling.
+- Wide WBN-Cross readouts with at least 4096 outer products per channel,
+  O divisible by four and no joint readout may pack disjoint groups into
+  at most 8 MiB of call-local scratch. A lane represents one channel.
+  `SUS2_SL_WBNCROSS_PACK=0` bypasses this path. Set it to `1` to request
+  packing for smaller compatible graphs too.
+- `SUS2_SL_WBN_BATCH=0` selects the direct bilinear loop. The native
+  mixed derivative may otherwise batch dense WBN updates at output width
+  16 through 32, angular degree at most 4, and up to 2 MiB of product
+  and projection scratch. All allowed Clebsch-Gordan products are retained.
 - `SUS2_SL_GATE_X_FUSION=0` restores the separate penalty traversal.
-  `SUS2_SL_SMOOTH_REUSE=0` restores row-by-row radial quadrature.
-  Both switches leave the corresponding penalty enabled.
+  `SUS2_SL_SMOOTH_GRAM=0` uses the direct row sums within shared radial
+  groups. `SUS2_SL_SMOOTH_REUSE=0` selects the original quadrature.
+  The penalties and their normalizations are unchanged.
 
 Build `two_cutoff_seed_model.cpp`, `directional_pair_training.cpp` and
 `directional_regularized_fit.cpp`
@@ -244,6 +302,25 @@ python3 native_tests/directional_analytic_check.py bin/mlp-sus2 \
     bin/two_cutoff_seed_model bin/directional_pair_training --all-limits --wide \
     --regularized-probe bin/directional_regularized_fit
 ```
+
+### Training directional Effect and Adaptive models from 1.14 to 1.23
+
+The parameter-gradient calculation records a rectangular projection for
+each inner radial bank, scalar gate and directional response. Each output
+keeps its original ordering. The scalar activation precedes the directional
+correction. For Adaptive the outer bank records a block for each angular
+order and output channel. Its weights use the source species amplitude
+and the projected response. They are reconstructed from the same inputs
+in the reverse pass, so no individual tape entries are needed for
+intermediate latent products. Full, shared-o and shared-n keep their
+respective projection indices. The tape is cleared between centers.
+
+For comparisons, `SUS2_SL_DIRECTIONAL_DENSE=0` selects the scalar tape for
+these parameter gradients. It leaves prediction and 1.24 training alone.
+The optional `--pullbacks` argument of `native_tests/directional_gate_check.py`
+takes the executable built from `native_tests/directional_pair_training.cpp`
+to check both energy and mixed force/virial derivatives on periodic cells
+and incomplete neighborhoods.
 
 ### Existing level and subset selectors
 
@@ -553,8 +630,8 @@ Set `SUS2_SL_STEP_RADIAL_CACHE=0` to disable this cache or
 `SUS2_SL_STEP_RADIAL_CACHE_MB` to a smaller nonnegative integer budget.
 Set `SUS2_SL_DIRECTIONAL_REFERENCE=1` to compare native predictions to
 the training reference. The latter switch does not affect the embedded CPU
-solver. Descriptors, active directional columns and the standalone gate penalty
-use the reference. Joint evaluation of the 1.24 Effect loss and its
+solver. Descriptors and the standalone gate penalty use their separate
+paths. Active directional columns use the fixed-head dispatch above. Joint evaluation of the 1.24 Effect loss and its
 parameter derivatives follows the selection described above.
 
 Build `native_tests/directional_prediction.cpp` against the native objects

@@ -11889,8 +11889,28 @@ void MLMTPR::CalcEFSComponents(Configuration& cfg,
 	                           bool need_stress,
 	                           bool fixed_center_readout_columns)
 {
+	CalcEFSComponentsImpl(cfg, neighborhoods, need_forces, need_stress,
+	                      fixed_center_readout_columns, false);
+}
+
+void MLMTPR::CalcNormalEquationComponents(Configuration& cfg, const Neighborhoods* neighborhoods,
+                                         bool forces, bool stress, bool fixed)
+{
+	if (neighborhoods) {
+		CalcEFSComponentsImpl(cfg, *neighborhoods, forces, stress, fixed, true);
+	} else {
+		Neighborhoods local(cfg, p_RadialBasis->max_dist);
+		CalcEFSComponentsImpl(cfg, local, forces, stress, fixed, true);
+	}
+}
+
+void MLMTPR::CalcEFSComponentsImpl(Configuration& cfg, const Neighborhoods& neighborhoods,
+                                  bool need_forces, bool need_stress,
+                                  bool fixed_center_readout_columns, bool normal_equations)
+{
 	if (NeedsOuterUpdate() && NeedsDirectionalLinearComponents()) {
 		DirectionalRequest request;
+		request.normal_equations = normal_equations;
 		request.components = true;
 		request.fixed_center = fixed_center_readout_columns;
 		request.forces = need_forces;

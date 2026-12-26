@@ -46,6 +46,26 @@ int main(int argc, char** argv)
 	(void)argv;
 #endif
 
+	// Exercise the 32-bit boundary and uneven MPI partition without
+	// allocating the large matrix. The preflight covers the largest rank.
+	if (sizeof(std::size_t) >= 8) {
+		Require(BFGS::MaxDenseBytes(46341, 1) == 46341ULL*46341*8, "serial overflow");
+		Require(BFGS::MaxDenseBytes(171622, 24) == 7151ULL*171622*8, "MPI block overflow");
+		Require(BFGS::MaxDenseBytes(171622, 4) == 42906ULL*171622*8, "local overflow");
+	}
+	Require(BFGS::MaxDenseBytes(0, 2) == 0, "empty matrix");
+	Require(BFGS::MaxDenseBytes(1, 4) == sizeof(double), "zero-row ranks");
+	RestartProbe limited;
+	limited.Set_x(Array1D(1, 1.));
+	setenv("SUS2_SL_BFGS_MAX_MB","1",1);
+	bool denied = false;
+	try { limited.Set_x(Array1D(513, 0.)); }
+	catch (const MlipException& e) {
+		denied = e.message.find("SUS2_SL_BFGS_MAX_MB") != std::string::npos;
+	}
+	Require(denied && limited.x(0) == 1., "BFGS memory guard failed");
+	unsetenv("SUS2_SL_BFGS_MAX_MB");
+
 	Array1D base(1);
 	base[0] = 2.0;
 	Array1D gradient(1);
@@ -55,6 +75,8 @@ int main(int argc, char** argv)
 #ifdef MLIP_MPI
 	bfgs.UseDistributedDense(rank, process_count, MPI_COMM_WORLD);
 #endif
+	Require(bfgs.CheckDenseAllocation(7) == BFGS::MaxDenseBytes(7, process_count),
+	        "optimizer used the wrong layout for the memory limit");
 	bfgs.Set_x(base);
 	bfgs.PoisonTransientState();
 	bfgs.Restart();

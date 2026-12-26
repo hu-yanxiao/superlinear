@@ -1,5 +1,6 @@
 // Build against the same developer objects as directional_pair_training.cpp.
-// Compare the fused gate penalty with the standalone tape, then exercise
+// Pass a scalar Effect stream (including plain WBN) or a directional cross model.
+// Compare the fused gate penalty with the standalone oracle, then exercise
 // the line-search prediction cache and the full regularized objective.
 #include "../dev_src/mtpr_trainer.h"
 #include <algorithm>
@@ -53,11 +54,11 @@ int main(int argc, char** argv) {
     MLMTPR m(argv[1]);
     Configuration cfg;
     std::ifstream in(argv[2]);
-    if (!cfg.Load(in) || !m.DirectionalChannelsCross() || cfg.size()<2) return 2;
+    if (!cfg.Load(in) || (m.DirectionalGateLMax() && !m.DirectionalChannelsCross()) || cfg.size()<2) return 2;
     const int n=m.CoeffCount();
     Error gate,smooth,fit;
     std::vector<double> zero(cfg.size(),0.);
-    for (int variant=0;variant<4;++variant) {
+    for (int variant=0;variant<5;++variant) {
         Neighborhoods nb(cfg,m.CutOff());
         if (variant==1 && nb[0].count) --nb[0].count;
         if (variant==2) {
@@ -65,6 +66,12 @@ int main(int argc, char** argv) {
             setenv("SUS2_SL_CROSS_PAIR_CACHE_MB","0",1);
         }
         if (variant==3) for (int i=0;i<nb.size();++i) nb[i].count=0;
+        if (variant==4) {
+            // Unequal incoming/outgoing multiplicities with periodic images.
+            for (int i=1;i<nb.size();++i) nb[i].count/=2;
+            unsetenv("SUS2_SL_CROSS_BATCH");
+            unsetenv("SUS2_SL_CROSS_PAIR_CACHE_MB");
+        }
         Array1D reference(n,.017);
         double expected=.211;
         m.AddTwoLayerGateX2Penalty(cfg,nb,.37,expected,&reference);

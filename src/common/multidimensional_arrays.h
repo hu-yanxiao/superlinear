@@ -38,16 +38,17 @@ public:
 	};
 	void resize(int _size1, int _size2)
 	{
-#ifdef MLIP_DEBUG
-		if (_size1 < 0 || _size2 < 0)
+		if (_size1 < 0 || _size2 < 0 ||
+		    (_size2 && static_cast<std::size_t>(_size1) > holder.max_size() / _size2))
 			ERROR("Array2D::resize(): invalid size");
-#endif
+		holder.resize(static_cast<std::size_t>(_size1) * _size2);
 		size1 = _size1;
 		size2 = _size2;
-
-		holder.resize(size1*size2);
-
-		//set(0);
+	};
+	void release()
+	{
+		std::vector<F>().swap(holder);
+		size1 = size2 = 0;
 	};
 	templateArray2D<F>& operator=(templateArray2D<F>& another)
 	{
@@ -61,17 +62,17 @@ public:
 #ifdef MLIP_DEBUG
 		if (i < 0 || j < 0 || i >= size1 || j >= size2)
 			ERROR("Array2D::operator(): error index value(s)");
-		if (i*size2 + j > holder.size())
+		if (static_cast<std::size_t>(i)*size2 + j >= holder.size())
 			ERROR("Array2D::operator(): inconsistent state detected");
 #endif
-		return holder[i*size2 + j];
+		return holder[static_cast<std::size_t>(i)*size2 + j];
 	};
 	inline void set(F val)
 	{
 		if (val == 0)
 			FillWithZero(holder);
 		else
-			for (int i = 0; i < size1*size2; i++)
+			for (std::size_t i = 0; i < holder.size(); ++i)
 				holder[i] = val;
 	};
 
