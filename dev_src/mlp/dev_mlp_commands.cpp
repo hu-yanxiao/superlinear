@@ -2618,7 +2618,8 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 				"Options: --scaling-map=K|L|LK|pair (default=LK),\n"
 				"         --effect-gate-projection=linear|tanh-gate (coordination-effect only; default=linear),\n"
 				"         --directional-gate[=D|T|A|X|P] (Effect through X by default),\n"
-				"         --directional-channels=same|cross (default same, cross writes 1.24.0),\n"
+				"         --effect-lab=<mode> (wbn and wbncross: Effect mix-basis with or without cross direction. Other experiments require cross direction),\n"
+				"         --directional-channels=same|cross (default same, cross writes 1.24.0 unless --effect-lab is set),\n"
 				"         --directional-limits=s|J,H,lambda (Effect joint topology, repeat when fitting),\n"
 				"         --directional-terms=D,X (allocate topology for a subset, repeat when fitting),\n"
 				"         --directional-gate-cross (equal |m| across degrees),\n"
@@ -2674,7 +2675,9 @@ bool DevCommands(const std::string& command, std::vector<std::string>& args, std
 		}
 		if (mpi_rank == 0) {
 			WriteSphericalHarmonicModel(args[0], opts);
-			if (opts.count("directional-channels") && opts.at("directional-channels") == "cross")
+			if (opts.count("effect-lab"))
+				std::cout << "Experimental D4A1." << opts.at("effect-lab") << " requires this C++ branch." << std::endl;
+			else if (opts.count("directional-channels") && opts.at("directional-channels") == "cross")
 				std::cout << "init-sh stores cross-channel limits and independent coordinates in 1.24.0." << std::endl;
 			else if (opts.count("directional-limits"))
 				std::cout << "init-sh stores the full 1.22.0 layout. Repeat --directional-limits when training." << std::endl;

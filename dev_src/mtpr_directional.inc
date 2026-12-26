@@ -3,13 +3,18 @@
 // single neighborhood. Effect 1.24 may cache a bounded set of paired values
 // and adjoints across centers. No local derivative tape survives a center.
 #include "rd_m0_angular.h"
-#include "mtpr_directional_fast.inc"
+
 
 namespace directional_gate {
+inline size_t cache_bytes(const char* name,size_t mb);
 struct Dual {
     double value, dot;
     Dual(double v=0, double t=0): value(v), dot(t) {}
 };
+} // namespace directional_gate
+#include "effect_attention_flow.inc"
+#include "mtpr_directional_fast.inc"
+namespace directional_gate {
 struct State {
     Dual x, adj;
 };
@@ -352,7 +357,9 @@ bool MLMTPR::UseStreamedMix(bool training) const
         if (training || !flag || std::strcmp(flag,"1")) return false;
     } else if (!TwoLayerGateUsesFullScalarWeights() && !EffectGateTanhProjection()) return false;
     const char* mode=std::getenv("SUS2_SL_STREAM_MIX");
-    return !mode || std::strcmp(mode,"0");
+    // The older fallback predates the site update. With J=0 WBN still
+    // requires the outer site evaluator even if ordinary streaming is disabled.
+    return SiteOnlyWBN() || !mode || std::strcmp(mode,"0");
 }
 
 // For a fixed linear head problem h = h_scalar + B D. At B=0 its
@@ -360,7 +367,7 @@ bool MLMTPR::UseStreamedMix(bool training) const
 // d/dB, so only the linear component builders may use this shortcut.
 bool MLMTPR::NeedsDirectionalLinearComponents() const
 {
-    if (!DirectionalGateLMax()) return false;
+    if (!NeedsOuterUpdate()) return false;
     if (!is_sh_potential_ || !EffectUsesMixBasis() || !TwoLayerGateEnabled()
         || TwoLayerResidualEnabled() || TwoLayerGateEdgeL1Enabled()
         || MultiLayerGateEnabled() || TwoLayerGateReadoutEnabled()
@@ -370,10 +377,18 @@ bool MLMTPR::NeedsDirectionalLinearComponents() const
 
     // The optimizer can mutate regression_coeffs in place between calls.
     // Check the live block, including inactive rows, without a tolerance.
-    const int offset = DirectionalGateWeightOffset(), count = DirectionalGateWeightCount();
+    const int offset = DirectionalGateWeightOffset(), count = DirectionalStorageCount();
     if (offset < 0 || count <= 0 || size_t(offset) + size_t(count) > regression_coeffs.size())
         ERROR("Invalid directional gate parameter layout for linear components");
+    // In a Wigner product the hidden maps can be nonzero at initialization.
+    // Its contribution and coordinate derivatives vanish identically if C is
+    // exactly zero. A and B never feed any other branch. This shortcut only
+    // applies to the fixed readout solve, never to nonlinear gradients.
+    const auto lab=AttentionLayout();
+    const int skip=lab.hidden ? 2*(lab.wbn_size/3) : 0;
+    const int start=lab.hidden ? count-lab.wbn_size : count;
     for (int i = 0; i < count; ++i) {
+        if (i>=start && i<start+skip)continue;
         // Ignore only the sign bit of IEEE zero, even with denormals-are-zero.
         std::uint64_t bits;
         static_assert(sizeof(bits) == sizeof(double), "Expected binary64 coefficients");
@@ -428,6 +443,38 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         std::fill(energy_cmpnts,energy_cmpnts+cols,0.0);
         if (forces) { forces_cmpnts.resize(atoms,cols,3); forces_cmpnts.set(0); }
         if (stress) std::memset(stress_cmpnts,0,cols*sizeof(stress_cmpnts[0]));
+        // A checkpoint with nonzero directions also needs the readout metric
+        // when resuming with efs-head. Use the same analytic coordinate
+        // adjoints as prediction. Retain the separate scalar-tape oracle.
+        // Energy-only construction already visits all columns together.
+        const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
+        // The bare directional checkpoint has the same independent readout
+        // columns as the augmented model. A nonzero attention count is not
+        // required. The initial all-zero directional shortcut stays intact.
+        if (atoms>0 && derive && (SiteOnlyWBN() || (J>0 && DirectionalChannelsCross())) && !adaptive && !tensor_message_lmax_
+            && !TwoLayerGateReadoutEnabled() && !JointReadoutEnabled()
+            && !request.penalty && !site_features && !descriptors
+            && cols==species_count+(species ? species_count : 1)*alpha_scalar_moments
+            && (!reference || std::strcmp(reference,"1"))) {
+            for (int i=0;i<atoms;++i) {
+                const int t=neighborhoods[i].my_type;
+                if (t<0 || t>=species_count) ERROR("Invalid readout atom type");
+                energy_cmpnts[t]+=1.;
+            }
+            Configuration out=cfg;
+            out.cal_se.resize(atoms);
+            out.cal_se0.resize(atoms);
+            for (int col=species_count;col<cols;++col) {
+                ResetEFS(out);
+                PredictDirectionalGate<true>(out,neighborhoods,forces,stress,nullptr,col,fixed_center);
+                energy_cmpnts[col]=out.energy;
+                if (forces) for (int i=0;i<atoms;++i) for (int a=0;a<3;++a)
+                    forces_cmpnts(i,col,a)=out.force(i,a);
+                if (stress) for (int a=0;a<3;++a) for(int b=0;b<3;++b)
+                    stress_cmpnts[col][a][b]=out.stresses[a][b];
+            }
+            return;
+        }
     } else if (!site_features && !descriptors && !request.penalty) {
         ResetEFS(cfg);
         cfg.has_energy(true); cfg.has_forces(forces); cfg.has_stresses(stress);
@@ -436,7 +483,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
         cfg.type_mean.assign(cfg.unique_elems.size(),0.0);
         // Keep the tape available as a numerical oracle for prediction.
         const char* reference=std::getenv("SUS2_SL_DIRECTIONAL_REFERENCE");
-        if (!J || !reference || std::strcmp(reference,"1")!=0) {
+        if ((!J && !SiteOnlyWBN()) || !reference || std::strcmp(reference,"1")!=0) {
             PredictDirectionalGate(cfg,neighborhoods,forces,stress,request.fused_gate_x);
             return;
         }
@@ -652,6 +699,7 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             publish(G*H+P+q,moment[TwoLayerGateScalarMomentIndexUnchecked(q)]);
         if (replay) reverse(i,column);
     };
+#include "effect_attention_tape.inc"
     auto outer_edge = [&](int i,const Neighborhood& nb,int e) {
         State* source=state.data()+size_t(nb.inds[e])*width;
         const int first=nb.my_type, second=nb.types[e];
@@ -819,6 +867,11 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             }
             return;
         }
+        if (attend || layout.focus) {
+            ar[e]=radius;
+            std::copy_n(y.data(),H,angles_saved.data()+size_t(e)*H);
+        }
+        const auto turn=layout.sides && !request.penalty ? transport_center(i,e,nb,y.data()) : std::vector<int>();
         basis(first,second,false,r,radius);
         for (int l=0;l<L;++l) {
             const int first_row=mix_basis(l,O,TwoLayerGateRadialMixingCoeffOffset());
@@ -841,9 +894,10 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
                         accumulate(neighbor,param(TwoLayerGateAdditiveCoeffIndex(second,mu)),signal[l*K+k],1);
                     accumulate(total,row,p.product(param(OuterTypeCoeffIndex(first,mu)),neighbor),1);
                 }
+                if (attend || layout.focus) { values[(e*L+l)*O+o]=total;continue; }
                 for (int m=-l;m<=l;++m) {
                     const int h=l*l+l+m;
-                    int angular=y[h];
+                    int angular=turn.empty() ? y[h] : p.add(y[h],turn[o*H+h]);
                     if (l>0 && l<=tensor_message_lmax_) for (int g=0;g<G;++g)
                         accumulate(angular,param(TensorMessageCoeffIndex(l,o,g)),p.bind(source[g*H+h]),1);
                     accumulate(moment[OuterKRank1OuterBasicIndex(o,l,m)],total,angular,1);
@@ -938,7 +992,17 @@ void MLMTPR::EvaluateDirectionalGate(Configuration& cfg,const Neighborhoods& nei
             const auto& nb=neighborhoods[i];
             coords.resize(nb.count);
             std::fill(moment.begin(),moment.end(),0);
+            if (attend || layout.focus) {
+                ar.resize(nb.count); values.resize(size_t(nb.count)*L*O);
+                angles_saved.resize(size_t(nb.count)*H);
+            }
             for (int e=0;e<nb.count;++e) outer_edge(i,nb,e);
+            if (attend) attend_center(i,nb);
+            if (layout.focus && !request.penalty) focus_center(nb);
+            if (layout.coupling && !request.penalty) couple_center(i);
+            if (layout.wbn && !request.penalty) wigner_center();
+            if (layout.gram_heads && !request.penalty) gram_center();
+            if (layout.rms_size && !request.penalty) rms_center();
             if (!request.penalty) {
                 products(sh_products_,OuterKRank1ProductStart(),int(sh_products_.size()));
                 readout(i,col);

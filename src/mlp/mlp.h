@@ -22,8 +22,8 @@ inline void PrintSUS2Banner(std::ostream& os, bool mpi_enabled, int mpi_size)
 		<< " |____/ \\___/|____/|_____|\n"
 		<< '\n'
 		<< "SUS2.superlinear\n"
-		<< "Branch: main\n"
-		<< "Version: 2026-10-18\n"
+		<< "Branch: codex/sl-wbn-standalone-20261224\n"
+		<< "Version: 2026-12-25\n"
 		<< "Author: Hu Yanxiao | SUSTech\n";
 
 	if (mpi_enabled)

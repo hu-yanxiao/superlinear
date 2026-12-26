@@ -527,7 +527,7 @@ bool HasSphericalHarmonicInitOptions(const std::map<std::string, std::string>& o
 			"sh-factor-pruning",
 			"readout-mode",
 			"joint-readout",
-			"effect-gate-projection",
+			"effect-gate-projection", "effect-lab",
 			"directional-gate", "directional-terms", "directional-limits", "directional-channels",
 			"effect-radial-layout", "directional-gate-l-max", "directional-gate-transverse", "directional-gate-azimuth", "directional-gate-cross", "directional-gate-joint",
 			"adaptive-radial-projection",
@@ -1539,6 +1539,39 @@ DatasetStats AddConfigs(const string cfgfnm, NonLinearRegression& dtr, int proc_
 	return LoadConfigsViaRank0Shards(cfgfnm, proc_rank, proc_size, training_set, "train", cutoff);
 }
 
+// A first linear solve cannot identify any column containing B when
+// the bilinear weights are zero. If those coefficients are all zero too,
+// both Jacobians vanish and BFGS cannot leave this point. Seed only
+// degree-one-in-B readout terms, preserving E/F/W exactly at B=0.
+static int SeedInitialWBNCrossReadout(MLMTPR& model)
+{
+    if (!model.WBNCross()) return 0;
+    const double* bilinear=model.Coeff()+model.AttentionWeightOffset();
+    const int count=model.AttentionLayout().count();
+    for (int k=0;k<count;++k) if (bilinear[k]!=0.) return 0;
+    const int n=model.alpha_scalar_moments;
+    if (int(model.sh_scalar_info_.size())!=n)
+        ERROR("WBN-Cross initialization requires SH scalar metadata");
+    const int heads=model.UsesSpeciesReadout() ? model.species_count : 1;
+    double* w=model.Coeff()+model.LinearCoeffOffset()+model.species_count;
+    std::vector<int> candidates;
+    for (int q=0;q<n;++q) {
+        // Basic q indices descend from 2*O-1, so even indices encode B.
+        int degree=0;
+        for (int index:model.sh_scalar_info_[q].q)
+            if (index>=0 && !(index&1)) ++degree;
+        if (degree!=1) continue;
+        for (int t=0;t<heads;++t) if (w[t*n+q]!=0.) return 0;
+        candidates.push_back(q);
+    }
+    if (candidates.empty()) ERROR("Missing WBN-Cross single-B columns");
+    const double scale=1./std::sqrt(double(candidates.size()));
+    for (int q:candidates)
+        for (int t=0;t<heads;++t) w[t*n+q]=scale;
+    model.LinCoeff();
+    return int(candidates.size())*heads;
+}
+
 void Rescale(MTPR_trainer& trainer, MLMTPR& mtpr, const std::vector<Neighborhoods>* training_neighborhoods)
 {
 #ifdef MLIP_MPI
@@ -2307,11 +2340,12 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		mtpr.SetScalingShiftRange(s_range.first, s_range.second);
 	for (int i = 0; i < end; i++) {
 		try {
-			mtpr.Load(args[0]);
+			mtpr.LoadForTraining(args[0], opts.count("effect-lab") && opts.at("effect-lab")=="wbn");
 			end = 1;
 		}
 		catch (MlipException& exp) {
 			std::cout << exp.What() << std::endl;
+			if (i==9 || opts.count("effect-lab")) throw;
 			end = 10;
 		}
 	}
@@ -2372,6 +2406,9 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			                  zbl_options.typewise, zbl_options.typewise_factor, zbl_options.radius_table);
 		}
 	}
+	if (opts.count("effect-lab") && (opts.at("effect-lab").empty()
+	    || opts.at("effect-lab")!=mtpr.AttentionLayout().mode))
+		ERROR("Cannot replace the experiment saved in the model. Initialize a new model or convert a copy.");
 	const bool loaded_complete_parameters = mtpr.HasCompleteParameters();
 	if (mtpr.DirectionalChannelsCross()) {
 		if ((opts.count("directional-channels") && opts.at("directional-channels") != "cross")
@@ -3045,7 +3082,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	trainer.force_log_cosh_scale = force_log_cosh_scale;
 
 	if (prank == 0)
-		std::cout << "SUS2.superlinear (2026-10-18)"
+		std::cout << "SUS2.superlinear (2026-12-25)"
 		          << " | potential from " << args[0]
 		          << ", database: " << args[1] << std::endl;
 	if (prank == 0 && inline_sh_model)
@@ -3304,13 +3341,19 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 	}
 
 	bool zbl_training_residualized = false;
+	// Both training and guard caches use the model cutoff. A longer fixed
+	// ZBL range needs its own neighborhoods for subtraction and restoration.
+	const bool zbl_cache_covers_pairs = mtpr.HasZBL()
+		&& mtpr.CutOff() + 1.0e-12 >= mtpr.ZBL().MaxOuterCutoff();
+	const auto* zbl_training_neighborhoods = zbl_cache_covers_pairs
+		? linear_training_neighborhoods_ptr : nullptr;
 	if (maxits > 0 && mtpr.HasZBL() && mtpr.ZBLEvaluationEnabled()) {
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] Precomputing training-set ZBL residuals"
-			          << " mode=" << (linear_training_neighborhoods_ptr == nullptr ? "zbl-neighborhoods" : "cached-main-neighborhoods")
+			          << " mode=" << (zbl_training_neighborhoods == nullptr ? "zbl-neighborhoods" : "cached-main-neighborhoods")
 			          << std::endl;
 		ApplyZBLResidualToDataset(training_set, mtpr.ZBL(), true,
-		                          linear_training_neighborhoods_ptr);
+		                          zbl_training_neighborhoods);
 		mtpr.SetZBLEvaluationEnabled(false);
 		zbl_training_residualized = true;
 		if (prank == 0)
@@ -3325,7 +3368,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 		ApplyZBLResidualToGuardSamples(
 			guard_compression.samples,
 			mtpr.ZBL(),
-			guard_compression.neighborhoods.empty()
+			!zbl_cache_covers_pairs || guard_compression.neighborhoods.empty()
 				? nullptr
 				: &guard_compression.neighborhoods);
 	}
@@ -3665,7 +3708,12 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			                    training_set,
 			                    linear_training_neighborhoods_ptr,
 			                    "initial untrained model warmup");
-		trainer.BroadcastCoeffsWorld();
+		if (prank==0) {
+            const int seeded=SeedInitialWBNCrossReadout(mtpr);
+            if (seeded) std::cout << "WBN-Cross zero-weight warmup: seeded " << seeded
+                << " single-B readout coefficients at unit norm per head" << std::endl;
+        }
+        trainer.BroadcastCoeffsWorld();
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] "
 			          << "Initial untrained model warmup rescale+linear solve done"
@@ -3898,7 +3946,7 @@ void Train_MTPR(std::vector<std::string>& args, std::map<std::string, std::strin
 			std::cout << "[" << CurrentTimestamp() << "] Restoring training-set ZBL references"
 			          << std::endl;
 		ApplyZBLResidualToDataset(training_set, mtpr.ZBL(), false,
-		                          linear_training_neighborhoods_ptr);
+		                          zbl_training_neighborhoods);
 		mtpr.SetZBLEvaluationEnabled(true);
 		if (prank == 0)
 			std::cout << "[" << CurrentTimestamp() << "] Training references restored; "

@@ -8,7 +8,7 @@ if [[ $# != 1 ]]; then
 fi
 pkg_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 lammps_root=$(cd "$1" && pwd -P)
-files=("$pkg_root/ML-SUS2/sus2_sl_cuda.cu" "$pkg_root/ML-SUS2/sus2_sl_cuda_mix.cuh" "$pkg_root/ML-SUS2/sus2_sl_cuda_graph.cuh")
+files=("$pkg_root/ML-SUS2/sus2_sl_cuda_wbn.cuh" "$pkg_root/ML-SUS2/sus2_sl_cuda.cu" "$pkg_root/ML-SUS2/sus2_sl_cuda_mix.cuh" "$pkg_root/ML-SUS2/sus2_sl_cuda_graph.cuh")
 makefile="$pkg_root/MAKE/OPTIONS/Makefile.ml_sus2_embedded_cuda"
 for file in "${files[@]}" "$makefile"; do
   [[ -f "$file" ]] || { echo "Missing standalone CUDA source: $file" >&2; exit 2; }

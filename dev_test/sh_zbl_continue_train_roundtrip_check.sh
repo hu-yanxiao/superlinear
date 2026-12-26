@@ -43,6 +43,7 @@ awk '{print} /^END_CFG/{exit}' dev_test/NaCl_small.cfgs > "$train_cfg"
   --cutoff=3.0 \
   --zbl-inner=0.4 \
   --zbl-outer=0.8 \
+  --zbl-radius-table=legacy \
   --zbl-elements=H,O \
   --zbl-typewise-cutoff-factor=0.7
 
@@ -100,6 +101,7 @@ PY
   --stress-weight=0 \
   --zbl-inner=0.4 \
   --zbl-outer=0.8 \
+  --zbl-radius-table=legacy \
   --zbl-elements=H,O \
   --zbl-typewise-cutoff-factor=0.7 > "$train_log"
 

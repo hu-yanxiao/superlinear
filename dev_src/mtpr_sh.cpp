@@ -1550,10 +1550,12 @@ int MLMTPR::OuterKRank1OuterBasicIndex(int channel, int l, int m) const
 		ERROR("SUS2-SH outer K-rank (channel,l,m) index is out of range");
 	// SHGraphBuilder orders l high-to-low, then contracted K high-to-low,
 	// then m=-l..l.
+	const int lanes = WBNCross() ? 2 : 1;
+	const int width = outer_k_rank_ * lanes;
 	const int local =
-		outer_k_rank_ * (
+		width * (
 			(sh_l_max_ + 1) * (sh_l_max_ + 1) - (l + 1) * (l + 1))
-		+ (outer_k_rank_ - 1 - channel) * (2 * l + 1)
+		+ (width - 1 - lanes * channel) * (2 * l + 1)
 		+ (m + l);
 	if (local < 0 || local >= outer_k_rank1_basic_count_)
 		ERROR("SUS2-SH outer K-rank primitive layout is inconsistent");
@@ -2327,17 +2329,18 @@ void MLMTPR::TraceSHSiteDerivativeCacheOnce(int neighbor_count,
 // Map the one serialized template onto a group without duplicating its terms.
 int MLMTPR::GroupedOuterNode(int node,int group) const
 {
-    const int b=outer_channel_block_size_, groups=outer_k_rank_/b;
+    const int width_q=OuterGraphChannels();
+    const int b=WBNCross() ? 2 : outer_channel_block_size_, groups=width_q/b;
     const int begin=outer_k_rank1_basic_begin_, end=begin+outer_k_rank1_basic_count_;
     if(node<end) {
         int at=begin;
         for(int l=sh_l_max_;l>=0;--l) {
             const int width=2*l+1;
-            if(node<at+outer_k_rank_*width) {
+            if(node<at+width_q*width) {
                 const int lane=(node-at)/width, m=(node-at)%width;
                 return at+(lane-group*b)*width+m;
             }
-            at+=outer_k_rank_*width;
+            at+=width_q*width;
         }
         ERROR("Grouped primitive mapping is invalid");
     }

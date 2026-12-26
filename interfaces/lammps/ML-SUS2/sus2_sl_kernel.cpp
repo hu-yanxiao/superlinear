@@ -328,8 +328,11 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
      && (m.text("radial_basis_type")=="RBChebyshev_sss" ||
          m.text("radial_basis_type")=="RBChebyshev_sss_asym")
      && m.text("radial_cutoff_type","legacy")=="legacy";
+ if(m.wbn())site_.reset(new SiteBilinear(m));
  if(blocked_) {
    initialize_blocks(m);
+   // The packed fused readout has no insertion point for a local update.
+   if(site_)can_fused_outer_graph_=false;
    blocked_ = fast_basic_ready_ || mix_ != nullptr;
    if(blocked_ && mix_) blocked_mix_.reset(new BlockedMixRadial(model_));
  }
@@ -1807,8 +1810,10 @@ void Kernel::descriptors(double* dst,std::size_t length) {
 }
 void Kernel::descriptor_rows(int first,int end,double* dst) {
  const auto& m=model_;
+ if(site_)site_->reserve(1);
  for(int i=first;i<end;++i){
   auto* row=outer_moments_.data()+std::size_t(i)*m.moments;
+  if(site_)site_->forward(row+outer_begin_,site_->work[0]);
   graph(row,false);
   for(int q=0;q<m.scalar_count;++q)
    dst[std::size_t(i)*m.scalar_count+q]=row[m.scalar_mapping[q]];
@@ -1817,6 +1822,25 @@ void Kernel::descriptor_rows(int first,int end,double* dst) {
 void Kernel::outer_rows(int first,int end) {
  const auto& m=model_;
  const int M=m.moments;
+ if(site_){
+  const int threads=std::max(1,std::min(n_threads_,end-first));
+  site_->reserve(threads);
+  #pragma omp parallel for if(threads>1) num_threads(threads) schedule(static)
+  for(int i=first;i<end;++i){
+   auto& scratch=site_->work[sus2_omp_tid()];
+   double* row=outer_moments_.data()+std::size_t(i)*M;
+   double* seed=outer_adj_.data()+std::size_t(i)*M;
+   site_->forward(row+outer_begin_,scratch);
+   graph(row,false);
+   std::fill_n(seed,M,0.);
+   const double scale=species_readout_?1.:at(species_,types_[i]);
+   const auto offset=species_readout_?std::size_t(types_[i])*m.scalar_count:0;
+   for(int q=0;q<m.scalar_count;++q)seed[m.scalar_mapping[q]]+=scale*linear_[offset+q];
+   graph(seed,false,true,row);
+   site_->reverse(seed+outer_begin_,scratch);
+  }
+  return;
+ }
  for(int i=first;i<end;++i) {
   auto* row=outer_moments_.data()+i*M;
   auto* seed=outer_adj_.data()+i*M;
@@ -2115,7 +2139,7 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
 
 double Kernel::memory_usage() const {
  const std::vector<double>* arrays[]={&dir_forward_,&dir_forward_dr_,&dir_polar_,&dir_z_,&dir_z_adj_,&dir_weights_,&dir_self_,&dir_self_dr_,&dir_features_,&dir_signal_,&dir_seed_,&gate_moments_,&gate_,&gate_adj_,&outer_moments_,&outer_adj_,&local_gate_adj_,&extra_energy_,&weights_,&linear_,&mult_,&gate_type_,&gate_add_,&gate_radial_,&scal_,&gate_scal_,&gate_rank_weights_,&outer_rank_weights_,&species_,&bias_,&body_mix_,&mixer_,&y_scratch_,&dy_scratch_,&rb_scratch_,&dr_scratch_,&rv_scratch_,&rd_scratch_,&v_scratch_,&d_scratch_,&s_scratch_,&gate_moment_adj_,&adaptive_projected_,&adaptive_projected_adj_,&partial_.site_energy};
- std::size_t bytes=sizeof(*this)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes+radial_.basis_index_bytes();
+ std::size_t bytes=sizeof(*this)+(site_?site_->bytes():0)+sizeof(Edge)*edges_.capacity()+sizeof(int)*(types_.capacity()+gate_nodes_.capacity()+body_.capacity()+feature_nodes_.capacity()+basic_mu_.capacity()+basic_sh_.capacity()+basic_all_.capacity()+basic_l0_.capacity())+sizeof(Contraction)*(gate_contraction_.capacity()+outer_contraction_.capacity())+sizeof(std::array<double,3>)*partial_.force.capacity()+radial_stats().bytes+radial_.basis_index_bytes();
  // Report allocated capacities after the initial force evaluation. The
  // interpolation knots are already in radial_stats().bytes, including any
  // node-shared tables. Do not add the same storage a second time here.

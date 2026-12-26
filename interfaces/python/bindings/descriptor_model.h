@@ -19,7 +19,7 @@ public:
     int descriptor_width() const {
         // The CLI appends joint scalars for Adaptive/directional models and
         // optional inner scalars for the remaining two-layer layouts.
-        const int tail = DirectionalGateLMax() || OuterUsesAdaptiveRadialCoefficients()
+        const int tail = NeedsOuterUpdate() || OuterUsesAdaptiveRadialCoefficients()
             ? JointReadoutScalarCount()
             : (TwoLayerGateReadoutEnabled() ? TwoLayerGateScalarCount() : 0);
         if (alpha_scalar_moments < 0 || tail < 0 || alpha_scalar_moments > INT_MAX - tail)
@@ -33,7 +33,7 @@ public:
         if (neighbors.size() != cfg.size() || length != width * cfg.size())
             throw std::invalid_argument("inconsistent descriptor dimensions");
         if (!length) return;
-        if (DirectionalGateLMax()) {
+        if (NeedsOuterUpdate()) {
             std::vector<double> values;
             DirectionalRequest request;
             request.descriptors = &values;

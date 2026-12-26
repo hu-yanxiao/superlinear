@@ -37,6 +37,7 @@ fi
 # The native and standalone readers share the exact channel order and
 # warp functions. Copy only their dependency-free declarations.
 support=("$pkg_root"/ML-SUS2/sus2_sl_*.h "$pkg_root"/ML-SUS2/sus2_sl_*.inc
+         "$pkg_root/../../dev_src/sus2_sl_ordered_rows.inc"
          "$pkg_root/../../dev_src/sus2_sl_azimuth.h" "$pkg_root/../../dev_src/sus2_sl_cross.h"
          "$pkg_root/../../src/mlp/directional_options.h" "$pkg_root/../../src/sus2_sl_warp.h")
 for file in "${support[@]}"; do

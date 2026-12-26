@@ -2993,6 +2993,7 @@ __global__ void k_zbl(
 // =========================================================================
 
 #include "sus2_sl_cuda_graph.cuh"
+#include "sus2_sl_cuda_wbn.cuh"
 
 struct CudaContext {
 #ifdef SUS2_SL_KOKKOS_CUDA
@@ -3001,6 +3002,9 @@ struct CudaContext {
   static constexpr bool device_io = false;
 #endif
   ProductPlan gate_plan,outer_plan;
+  CudaWBN wbn;
+  double *d_wbn_work=nullptr;
+  std::size_t wbn_stride=0,wbn_shared=0;
   CudaPairColumn* d_columns=nullptr;
   CudaEndpointRow* d_endpoint_rows=nullptr;
   CudaEndpointTerm* d_endpoint_terms=nullptr;
@@ -3187,6 +3191,8 @@ void cuda_destroy(CudaContext* ctx) {
   dfree(ctx->d_ghost_src); dfree(ctx->d_f); dfree(ctx->d_site_energy); dfree(ctx->d_ev_scalar);
   dfree(ctx->d_gate); dfree(ctx->d_gate_adj); dfree(ctx->d_gate_adj_comm);
   dfree(ctx->d_source_signal); dfree(ctx->d_gate_moments); dfree(ctx->d_gate_moment_adj);
+  dfree(ctx->wbn.rows); dfree(ctx->wbn.terms); dfree(ctx->wbn.offset);
+  dfree(ctx->wbn.weights); dfree(ctx->d_wbn_work);
   dfree(ctx->d_outer_moments); dfree(ctx->d_outer_adj); dfree(ctx->d_mix_hidden);
 
   hfree(ctx->h_x); hfree(ctx->h_type); hfree(ctx->h_row_ptr); hfree(ctx->h_col_idx);
@@ -3383,7 +3389,7 @@ CudaContext* cuda_create(const CudaModelDesc& desc, int device_id,
     }
 
     const bool ouf = dm.mix_basis || dm.rank_fused_outer;
-    int oprim_end = ouf ? (dm.outer_begin + dm.outer_rank * dm.H) : dm.nb;
+    int oprim_end = ouf ? (dm.outer_begin + dm.outer_rank * dm.H * (desc.wbn.cross?2:1)) : dm.nb;
     bool above = ouf;
     int omin = ouf ? dm.outer_begin : 0;
     int omax = oprim_end - 1;
@@ -3422,6 +3428,18 @@ CudaContext* cuda_create(const CudaModelDesc& desc, int device_id,
   }
 
   bool ok = true;
+  if(desc.wbn.n){
+    CudaWBN& w=ctx->wbn;
+    w.n=desc.wbn.n;
+    w.cross=desc.wbn.cross;
+    ctx->wbn_stride=4ULL*w.n+dm.L;
+    const auto bytes=ctx->wbn_stride*sizeof(double);
+    ctx->wbn_shared=bytes<=32768 ? bytes : 0;
+    ok=ok && cuda_alloc_copy(&w.rows,desc.wbn.rows,w.n,ctx->model_bytes,"wbn rows",err_buf,err_cap);
+    ok=ok && cuda_alloc_copy(&w.terms,desc.wbn.terms,desc.wbn_terms,ctx->model_bytes,"wbn terms",err_buf,err_cap);
+    ok=ok && cuda_alloc_copy(&w.offset,desc.wbn.offset,dm.H+w.n+1,ctx->model_bytes,"wbn offsets",err_buf,err_cap);
+    ok=ok && cuda_alloc_copy(&w.weights,desc.wbn.weights,desc.wbn_weights,ctx->model_bytes,"wbn weights",err_buf,err_cap);
+  }
   ok = ok && cuda_alloc_copy(&ctx->d_columns,desc.mix.keys,desc.mix.columns,ctx->model_bytes,"columns",err_buf,err_cap);
   ok = ok && cuda_alloc_copy(&ctx->d_rot,desc.mix.rot,(desc.mix.j+1)*(desc.mix.j+1),ctx->model_bytes,"rotations",err_buf,err_cap);
   ok = ok && cuda_alloc_copy(&ctx->d_dir_w,desc.mix.w,std::size_t(2)*desc.mix.columns*desc.mix.outputs,ctx->model_bytes,"directional weights",err_buf,err_cap);
@@ -3528,6 +3546,7 @@ static bool ensure_nlocal_cap(CudaContext* ctx, std::size_t nlocal, char* err_bu
   ok = ok && realloc_dev(&ctx->d_row_ptr, cap + 1, "d_row_ptr");
   ok = ok && realloc_dev(&ctx->d_act_end, cap, "d_act_end");
   ok = ok && realloc_dev(&ctx->d_site_energy, cap, "d_site_energy");
+  if(ctx->wbn.n)ok = ok && realloc_dev(&ctx->d_wbn_work,cap*ctx->wbn_stride,"d_wbn_work");
   ok = ok && realloc_dev(&ctx->d_outer_moments, cap * M, "d_outer_moments");
   ok = ok && realloc_dev(&ctx->d_outer_adj, cap * M, "d_outer_adj");
   if (ctx->dm.gated) {
@@ -3650,7 +3669,7 @@ bool cuda_prepare_step(CudaContext* ctx, int nlocal, int nall,
 
   const std::size_t ksi_mult = (ctx->ksi_mode == 1) ? 2 : (ctx->ksi_mode == 2 ? static_cast<std::size_t>(ctx->dm.K) : 0);
   ctx->work_bytes =
-      (ctx->cap_nlocal * 2 * static_cast<std::size_t>(ctx->dm.M) * (ctx->dm.gated ? 2 : 1) +
+      (ctx->cap_nlocal * ctx->wbn_stride + ctx->cap_nlocal * 2 * static_cast<std::size_t>(ctx->dm.M) * (ctx->dm.gated ? 2 : 1) +
        ctx->cap_nall * (6 + (ctx->dm.gated ? 3 * static_cast<std::size_t>(ctx->dm.mix.comm) : 0)) +
        ctx->mix_cached * ctx->mix_stride + ctx->cap_edges * (4 + ksi_mult)) * sizeof(double) +
       (ctx->cap_edges * 3 + ctx->cap_nlocal * 2 + ctx->cap_nall) * sizeof(int);
@@ -4073,6 +4092,9 @@ bool cuda_outer(CudaContext* ctx, bool use_gpu_ghost_sync, bool /*eflag_atom*/,
     if (!ouf && dm.outer_contr_count > 0) {
       k_contract<false><<<blk_atom, 128, 0, st>>>(nlocal, ctx->N_stride, dm.outer_contr, dm.outer_contr_count, ctx->d_outer_moments);
     }
+    if(ctx->wbn.n)
+      k_site_bilinear<false><<<nlocal,128,ctx->wbn_shared,st>>>(ctx->wbn,ctx->N_stride,
+          ctx->d_outer_moments,ctx->d_wbn_work,ctx->wbn_shared!=0);
     const int zmin = ctx->outer_prod_above_prim ? ctx->outer_zero_min : 0;
     const int zmax = ctx->outer_prod_above_prim ? ctx->outer_zero_max : -1;
     const int chunk = ctx->dag_chunk;
@@ -4100,6 +4122,9 @@ bool cuda_outer(CudaContext* ctx, bool use_gpu_ghost_sync, bool /*eflag_atom*/,
     if (!ouf && dm.outer_contr_count > 0) {
       k_contract<true><<<blk_atom, 128, 0, st>>>(nlocal, ctx->N_stride, dm.outer_contr, dm.outer_contr_count, ctx->d_outer_adj);
     }
+    if(ctx->wbn.n)
+      k_site_bilinear<true><<<nlocal,128,ctx->wbn_shared,st>>>(ctx->wbn,ctx->N_stride,
+          ctx->d_outer_adj,ctx->d_wbn_work,ctx->wbn_shared!=0);
     REC_EV(6);
     launch_edge_reverse<false>(ctx, ctx->d_outer_adj);
     REC_EV(7);

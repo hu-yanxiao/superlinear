@@ -1,6 +1,7 @@
 #ifndef LMP_SUS2_SL_KERNEL_H
 #define LMP_SUS2_SL_KERNEL_H
 #include "sus2_sl_model.h"
+#include "sus2_sl_wbn.h"
 #include "sus2_sl_atomic_virial.h"
 #include "sus2_sl_radial.h"
 #include "sus2_sl_mix_radial.h"
@@ -135,6 +136,7 @@ class Kernel {
   void plan_mix_cache();
   double* inner_record(std::size_t);
   void prepare_mix_tile(std::size_t,std::size_t);
+  std::unique_ptr<SiteBilinear> site_;
   void outer_rows(int,int);
   void descriptor_rows(int first,int end,double* dst);
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;

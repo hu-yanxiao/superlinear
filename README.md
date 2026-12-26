@@ -1,5 +1,7 @@
 # SUS2.superlinear
 
+[Official training branch · 2026-12-25](TRAINERS.md) covers optional WBN, WBNZ, WBNZX and SO(2) updates. Existing model defaults are preserved.
+
 **Machine-learning interatomic potentials based on MPF (Material Property Field).**
 
 ## Installation

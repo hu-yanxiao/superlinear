@@ -791,9 +791,16 @@ void MLMTPR::CalcAdaptiveRadialEFS(Configuration& cfg,const Neighborhoods& neigh
         }
     }
     if (need_derivatives) FinishAdaptiveRadialGateForces(cfg,neighborhoods);
+    // This is the single ZBL contribution for both Adaptive entry points.
     if (HasZBL() && ZBLEvaluationEnabled()) {
-        if (need_derivatives) ZBL().AddTo(cfg);
-        else cfg.energy+=ZBL().ComputeEnergy(cfg);
+        const bool covered = neighborhoods.cutoff + 1.0e-12 >= ZBL().MaxOuterCutoff();
+        if (need_derivatives) {
+            if (covered) ZBL().AddTo(cfg, neighborhoods);
+            else ZBL().AddTo(cfg);
+        } else {
+            cfg.energy += covered ? ZBL().ComputeEnergy(cfg, neighborhoods)
+                                  : ZBL().ComputeEnergy(cfg);
+        }
     }
     if (cache_for_gradient) {
         ex.cached_scaling=scaling;

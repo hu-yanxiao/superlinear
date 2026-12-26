@@ -770,7 +770,8 @@ void Kernel::outer_blocked(double* descriptors){const Model&m=model_;int M=m.mom
   else descriptor_rows(0,owned_,descriptors);
   return;
  }
- if(outer_energy_fused_){
+ if(site_)outer_rows(0,owned_);
+ else if(outer_energy_fused_){
   graph_batch8_outer_fwd_rev(primitive_width(m,outer_rank_), owned_);
  } else {
   if(!fast_products_.empty() && outer_nprod>=150 && owned_>=2 && M<=4096) graph_batch8_fwd(outer_moments_.data(), M, owned_, false);

@@ -22,6 +22,7 @@ install -d "$LAMMPS_SRC/MAKE/OPTIONS"
 # The embedded and historical readers share one ZBL metadata parser. Copy
 # the dependencies used by the embedded translation units along with them.
 support=("$PKG_ROOT"/ML-SUS2/*.{cpp,h,inc}
+         "$PKG_ROOT/../../dev_src/sus2_sl_ordered_rows.inc"
          "$PKG_ROOT/../../dev_src/sus2_sl_azimuth.h"
          "$PKG_ROOT/../../dev_src/sus2_sl_cross.h"
          "$PKG_ROOT/../../src/mlp/directional_options.h"

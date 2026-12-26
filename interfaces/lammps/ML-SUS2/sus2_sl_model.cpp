@@ -136,6 +136,48 @@ void list_values(const char *&p,std::vector<double> &out,const std::string &key)
     if(*p=='}') require(false,"trailing list separator in "+key);
   }
 }
+// Same local numbering as PT grouped_plan. Preserve the file's term order
+// within each group, even if products from different groups are interleaved.
+// The caller has checked bounds, ownership and availability of both inputs.
+void validate_wbn_cross(const Model& model, const std::vector<int>& group,
+                        int begin, int end, int first, int groups) {
+  std::vector<int> local(model.moments-begin,-1), next(groups);
+  // Primitives already occur in descending degree, virtual channel, then
+  // ascending m. Subsequent nodes are numbered by increasing target index.
+  for(int node=begin;node<model.moments;++node) {
+    const int g=group[node];
+    require(g>=0,"WBN-Cross outer graph contains unowned nodes");
+    local[node-begin]=next[g]++;
+  }
+  std::vector<unsigned char> consumed(model.moments-end);
+  std::vector<int> reference;
+  for(int i=first;i<static_cast<int>(model.products.size());++i) {
+    const auto& p=model.products[i];
+    require(!consumed[p.out-end],"WBN-Cross outer graph reads an unfinished dependency");
+    if(p.a>=end) consumed[p.a-end]=1;
+    if(p.b>=end) consumed[p.b-end]=1;
+    if(group[p.out]==0) reference.push_back(i);
+  }
+  std::fill(next.begin(),next.end(),0);
+  for(std::size_t i=first;i<model.products.size();++i) {
+    const auto& p=model.products[i];
+    const int pos=next[group[p.out]]++;
+    require(pos<static_cast<int>(reference.size()),"WBN-Cross extra product in group");
+    const auto& r=model.products[reference[pos]];
+    require(local[p.a-begin]==local[r.a-begin] && local[p.b-begin]==local[r.b-begin] &&
+            local[p.out-begin]==local[r.out-begin] && p.c==r.c,
+            "WBN-Cross groups must share one exact product template");
+  }
+  for(int n:next) require(n==static_cast<int>(reference.size()),"WBN-Cross missing product in group");
+  require(model.scalar_count%groups==0,"WBN-Cross unequal scalar counts");
+  const int per_group=model.scalar_count/groups;
+  for(int i=0;i<model.scalar_count;++i) {
+    const int node=model.scalar_mapping[i];
+    require(group[node]==i/per_group,"WBN-Cross readout must be group-major");
+    require(local[node-begin]==local[model.scalar_mapping[i%per_group]-begin],
+            "WBN-Cross groups must share one exact scalar template");
+  }
+}
 }
 bool Model::has(const std::string &key) const { return fields.count(key)!=0; }
 sus2_zbl_md::Metadata Model::zbl() const {
@@ -248,6 +290,11 @@ void Model::load_native_checked(const std::string &path,const std::shared_ptr<Na
         require(previous==(directional_channels_cross() ? "directional_gate_limits" : "directional_gate_l_max"),"misplaced "+key);
       if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
     }
+    if(key.compare(0,13,"sl_attention_")==0) {
+      require(wbn() && key=="sl_attention_weights" && depth==0 &&
+              previous==(directional_channels_cross()?"directional_gate_weights":"two_layer_gate_radial_mixing_coeffs"),
+              "unexpected or misplaced "+key);
+    }
     zbl_order.key(key);
     previous=key;
     while(depth>0 && std::getline(in,line)) {
@@ -328,7 +375,8 @@ sus2::directional::Limits Model::directional_limits() const {
 
 void Model::validate() const {
   validate_index_capacity(*this);
-  const auto ver=text("version");
+  const auto ver=base_version();
+  require(wbn()==has("sl_attention_weights"),"inconsistent WBN header and weights");
   const bool transverse=directional_transverse();
   const bool directional=transverse || ver=="1.14.0" || ver=="1.15.0";
   std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
@@ -476,12 +524,25 @@ void Model::validate() const {
   if(boolean("outer_k_rank1_enabled")) {
     const int ro=integer("outer_k_rank",1), begin=integer("outer_k_rank1_basic_begin"), n=integer("outer_k_rank1_basic_count"), p=integer("outer_k_rank1_product_begin");
     require(ro>0 && (outer!="legacy-plus-mixer" || ro<=kmax),"invalid outer rank");
-    require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
+    require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1)*(wbn_cross()?2:1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
+    if(wbn()) {
+      require(lmax>=1 && lmax<=4 && !boolean("joint_readout_enabled"),"unsupported WBN angular order or joint readout");
+      if(wbn_cross())require(channel=="same-channel" && !has("outer_channel_block_size"),
+                             "WBN-Cross requires independent physical channels");
+      const auto count_w=numbers("sl_attention_weights").size();
+      std::size_t remaining=count_w;
+      for(int j=0;j<=lmax;++j)for(int h=0;h<=j;++h)for(int d=j-h;d<=lmax && d<=j+h;d+=2){
+        const size_t pairs=j==h?size_t(ro)*(ro+1)/2:size_t(ro)*ro;
+        require(pairs<=remaining/ro,"missing WBN weights");
+        remaining-=pairs*ro;
+      }
+      require(remaining==0,"extra WBN weights");
+    }
     const size_t nw=numbers("outer_k_rank1_weights").size();
     require(nw==0 || nw==static_cast<size_t>(lmax+1)*ro*kmax,"invalid outer contraction weights");
   } else require(outer=="legacy-plus-mixer","outer radial mode requires ranked graph");
-  if(channel=="grouped-cross") {
-    const int rank=integer("outer_k_rank",1), width=integer("outer_channel_block_size"), H=(lmax+1)*(lmax+1);
+  if(channel=="grouped-cross" || wbn_cross()) {
+    const int rank=integer("outer_k_rank",1)*(wbn_cross()?2:1), width=wbn_cross()?2:integer("outer_channel_block_size"), H=(lmax+1)*(lmax+1);
     const int begin=integer("outer_k_rank1_basic_begin"), first=integer("outer_k_rank1_product_begin"), end=begin+rank*H;
     std::vector<int> group(moments,-1);
     for(int l=0;l<=lmax;++l) for(int o=0;o<rank;++o) for(int m=-l;m<=l;++m)
@@ -493,6 +554,7 @@ void Model::validate() const {
       group[p.out]=group[p.a];
     }
     for(int node:scalar_mapping) require(group[node]>=0,"grouped outer scalar is outside the outer graph");
+    if(wbn_cross()) validate_wbn_cross(*this,group,begin,end,first,rank/2);
   }
   if(integer("two_layer_gate_k_rank")>0) {
     const int rg=integer("two_layer_gate_k_rank"), begin=integer("two_layer_gate_k_rank_basic_begin"), n=integer("two_layer_gate_k_rank_basic_count"), p=integer("two_layer_gate_k_rank_product_begin"), end=integer("two_layer_gate_k_rank_product_end");
