@@ -106,7 +106,7 @@ def check_models(directory, cli, reference):
             text = put_numbers(text, key, rng.normal(size=numbers(text, key).shape))
         (directory / "active.sus2").write_text(text)
         args = ["active.sus2", "frame.cfg"]
-        run(cli, "calc-efs", *args, "ref.cfg")
+        run(cli, "calc-efs", *args, "ref.cfg", "--no-loss")
         energies = predictions(directory / "ref.cfg", frames)
         run(cli, "calc-eij", *args, "pairs", "--extended")
         values = extended(directory / "pairs", frames, energies)
