@@ -30,6 +30,10 @@ public:
             for(int m=0;m<=2*j;++m)x[out[a]+m]=f*z[b+m];
         }
     }
+    void project_pairs(T* dx) const {
+        for(int j=0;j<L;++j)for(int o=0;o<O;++o)for(int m=0;m<=2*j;++m)
+            dx[out[j*O+o]+m]*=inv[j*O+o];
+    }
     void reverse(T* dx,double* grad) {
         for(int j=0;j<L;++j)for(int o=0;o<O;++o) {
             const int a=j*O+o, b=j*j*O+(2*j+1)*o;

@@ -131,11 +131,17 @@ Replace `MODEL` with the printed path to `final.sus2`:
 ./bin/mlp-sus2 calc-errors MODEL example/valid.cfg
 ./bin/mlp-sus2 calc-efs MODEL example/valid.cfg valid.pred.cfg
 ./bin/mlp-sus2 calc-descriptors MODEL example/valid.cfg descriptors.txt
+./bin/mlp-sus2 calc-eij MODEL example/valid.cfg pairs.eij --extended
 ```
 
 Keep predictions separate from the original labels. Descriptors are raw outer
 scalars, one row per atom with its CFG type; shared and per-element readout are
 supported. Readout weights are not applied.
+
+[Effective pairs](docs/effective-pairs.md) resolve the energy by periodic
+image, including both directed contributions and a separate ZBL column.
+Add the one-body sum to the sum of `pair_energy` to recover the total.
+Omit `--extended` to retain the four-column learned-pair format.
 
 To continue training, remove the YAML `model` group and set `data.model` to the
 checkpoint. Keep the matching `training.profile`. Model parameters are restored

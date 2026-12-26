@@ -7,6 +7,7 @@
 #include "../src/basic_mlip.h"
 #include "../src/common/multidimensional_arrays.h"
 #include <map>
+#include <array>
 #include <random>
 #include <cstdint>
 #include <limits>
@@ -49,7 +50,23 @@ struct SHScalarInfo {
 	int intermediate_l = 0;
 };
 
+// One physical bond. The image convention is d = r[j] + shift * cell - r[i].
+// from_i/from_j are contributions of the two site energies. For a self-image
+// the two incidences refer to the same atom, with opposite translations.
+struct EffectivePair {
+    int i, j;
+    std::array<int, 3> shift;
+    Vector3 displacement;
+    double distance, from_i, from_j, zbl;
+    double learned() const { return from_i + from_j; }
+    double total() const { return learned() + zbl; }
+};
 
+struct EffectivePairs {
+    std::vector<EffectivePair> pairs;
+    std::vector<double> one_body, site_energies; // site energies include half ZBL
+    double energy = 0., zbl_energy = 0.;
+};
 
 class MLMTPR : public AnyLocalMLIP
 {
@@ -96,10 +113,13 @@ protected:
 	                                    int rank = 0, int ranks = 1);
 	void AccumulateDirectionalCrossGrad(const Neighborhoods& neighbors,
 	                                    const DirectionalRequest& request);
-	template<bool Component = false>
-	void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
+    struct PairProjection;
+    EffectivePairs EffectivePairsImpl(Configuration& cfg, const Neighborhoods& neighbors,
+                                     bool include_zbl, std::ostream* legacy);
+    template<bool Component = false, bool Pairs = false>
+    void PredictDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
 	                            bool forces, bool stress, DirectionalGateX* gate_x,
-	                            int column = -1, bool fixed_center = false);
+	                            int column = -1, bool fixed_center = false, PairProjection* ep = nullptr);
 	void EvaluateDirectionalGate(Configuration& cfg, const Neighborhoods& neighbors,
 	                             const DirectionalRequest& request);
 	void MemAlloc();
@@ -391,6 +411,13 @@ protected:
 	void CalcSHBasisFuncs(const Neighborhood& nbh, double* bf_vals);
 	void CalcSHMomentValuesOnly(const Neighborhood& nbh);
 	void CalcSHMomentValuesOnlyLegacy(const Neighborhood& nbh);
+    template<bool Pairs> void LegacyMomentRows(const Neighborhood&, double*);
+    template<bool Pairs> void MixedMomentRows(const Neighborhood&, double*, double*);
+    template<bool Pairs> void CartesianMomentRows(const Neighborhood&, double*, double*);
+    void SHMomentRows(const Neighborhood&, double* raw, double* mixed);
+    void ProjectInnerPairs(const Neighborhood&, int, PairProjection&, double);
+    void ProjectAdaptivePairs(const Neighborhoods&, PairProjection&);
+    void ProjectLocalPairs(Configuration&, const Neighborhoods&, PairProjection&);
 	void CalcSHMomentValuesOnlyRadialMixing(const Neighborhood& nbh);
 	void CalcSHMomentValuesWithSiteDerivativeCache(const Neighborhood& nbh);
 	void CalcSHMomentValuesWithGradientCache(const Neighborhood& nbh);
@@ -630,31 +657,10 @@ protected:
 	void AccumulateSHProductRowsForward(const std::vector<double>& input_values,
 										std::vector<double>& output_values) const;
 	void BackpropSHProductRows(std::vector<double>& adjoints) const;
-	void CalcSHEdgeBasicValues(const Neighborhood& nbh,
-	                           int neighbor_index,
-	                           std::vector<double>& edge_basic_values);
 	void CalcTwoLayerGateEdgeBasicValues(
 		const Neighborhood& nbh,
 		int neighbor_index,
 		int cache_atom_index,
-		std::vector<double>& edge_basic_values);
-	double CalcSHScalarFirstFactorProjection(
-		const SHScalarInfo& scalar_info,
-		const std::vector<double>& edge_basic_values) const;
-	bool UseFastCalcEijProjection() const;
-	void CalcSHDirectedEffectivePairWeights(
-		const Neighborhood& nbh,
-		std::vector<double>& edge_basic_weights,
-		const std::vector<int>* scalar_indices = nullptr,
-		const std::vector<double>* scalar_coeffs = nullptr) const;
-	double CalcSHDirectedEffectivePairEnergyFromWeights(
-		const Neighborhood& nbh,
-		int neighbor_index,
-		std::vector<double>& edge_basic_values,
-		const std::vector<double>& edge_basic_weights);
-	double CalcSHDirectedEffectivePairEnergy(
-		const Neighborhood& nbh,
-		int neighbor_index,
 		std::vector<double>& edge_basic_values);
 
 	std::vector<int> radial_eval_to_basis_k_;
@@ -1089,7 +1095,13 @@ public:
 	~MLMTPR();
         void CalcDescriptors(Configuration& cfg, std::ofstream &ofs);
         void CalcpartialE(Configuration& cfg, std::ofstream &ofs);
-        void CalcEij(Configuration& cfg, std::ofstream &ofs);
+    // The scalar model and the neighbor geometry are evaluated analytically.
+    // The overload with a supplied list expects native full-list ordering.
+    EffectivePairs CalcEffectivePairs(Configuration& cfg);
+    EffectivePairs CalcEffectivePairs(Configuration& cfg, const Neighborhoods& neighbors,
+                                      bool include_zbl);
+    void CalcEij(Configuration& cfg, std::ofstream& out);
+    void CalcEij(Configuration& cfg, std::ostream& out, bool extended, size_t frame = 0);
 	void ReadMTPBasis(std::ifstream& ifs);		// Read MTP basis from file	
 	void WriteMTPBasis(std::ofstream& ofs);		// Write MTP basis for file
 

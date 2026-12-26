@@ -76,6 +76,25 @@ public:
             }
         }
     }
+    // Condition on the normalized left tensor, and project the linear
+    // right leg only. Accumulate separately so no new seed feeds the map.
+    void project_pairs(T* dx) {
+        std::fill(db.begin(),db.end(),T(0.));
+        int off=0;
+        for(const auto& row:table->blocks) {
+            const int j=row.J,h=row.H,d=row.D;
+            for(int o=0;o<O;++o) {
+                T* dr=db.data()+h*h*O+o*(2*h+1);
+                const T* dy=dx+right[d*O+o];
+                for(int g=0;g<G;++g,++off) {
+                    const T* lhs=a.data()+j*j*G+g*(2*j+1);
+                    for(const auto& t:row.terms) dr[t.h]+=(scale*w[off]*t.c)*dy[t.d]*lhs[t.j];
+                }
+            }
+        }
+        for(int h=0;h<L;++h)for(int o=0;o<O;++o)for(int m=0;m<=2*h;++m)
+            dx[right[h*O+o]+m]+=db[h*h*O+o*(2*h+1)+m];
+    }
     void reverse(T* dz,T* dx,double* grad) {
         std::fill(da.begin(),da.end(),T(0.));
         std::fill(db.begin(),db.end(),T(0.));
