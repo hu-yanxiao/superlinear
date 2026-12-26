@@ -3,6 +3,9 @@
 #ifndef LMP_SUS2_SL_WBN_H
 #define LMP_SUS2_SL_WBN_H
 #include "sus2_sl_model.h"
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+#include "sus2_sl_dense.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <climits>
@@ -151,12 +154,25 @@ class SiteBilinear {
  public:
   struct Scratch {
     std::vector<double> u,du,b;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    std::vector<double> z,dz,db;
+#endif
     double inv[5];
     void resize(int n) {u.resize(n);du.resize(n);b.resize(n);}
   };
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ private:
+#include "site_third.inc"
+ public:
+#endif
   std::vector<Scratch> work;
   void reserve(int count) {
-    while(int(work.size())<count){work.emplace_back();work.back().resize(N);}
+    while(int(work.size())<count){
+      work.emplace_back();auto& s=work.back();s.resize(N);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+      if(!third_.empty()){s.z.resize(N);s.dz.resize(N);s.db.resize(N);}
+#endif
+    }
   }
   explicit SiteBilinear(const Model& model)
     : O(model.integer("outer_k_rank",1)), L(model.lmax+1), N(L*L*O),
@@ -184,15 +200,30 @@ class SiteBilinear {
         blocks.push_back(std::move(block));
       }
     }
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    const auto layout=model.effect_layout();
+    // The optional two-end transport precedes the site weights.
+    if(layout.turn_size){
+      if(layout.turn_size>int(weights.size()))throw std::runtime_error("short SO(2) array");
+      weights.erase(weights.begin(),weights.begin()+layout.turn_size);
+    }
+    if(layout.trilinear)initialize_third(offset,layout.trilinear_cross);
+#endif
     if(offset!=weights.size())throw std::runtime_error("WBN coefficient count mismatch");
     for(const auto& block:blocks){
       const double scale=1./std::sqrt(paths[block.d]);
       for(const auto& p:block.pairs)for(int o=0;o<O;++o)weights[p.weight+o]*=scale;
     }
     reserve(1);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    configure_batch();
+#endif
   }
 
-  void forward(double* x,Scratch& s) const {
+  void snapshot(double* x,Scratch& s) const {
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if(!third_.empty())std::copy_n(x,N,s.z.data());
+#endif
     // Snapshot all physical channels before expanding the graph in place.
     for(int l=0;l<L;++l){
       double sum=.25;
@@ -207,6 +238,21 @@ class SiteBilinear {
     if(cross)for(int l=0;l<L;++l)for(int o=0;o<O;++o)
       std::copy_n(s.u.data()+id(l,o),2*l+1,x+graph[l*O+o]);
     for(int l=0;l<L;++l)for(int k=l*l*O;k<(l+1)*(l+1)*O;++k)s.u[k]*=s.inv[l];
+  }
+  void add_residual(double* x,Scratch& s) const {
+    for(int l=0;l<L;++l)for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m){
+      const int q=graph[l*O+o]+m;
+      const double b=s.b[(l*l+m)*O+o];
+      if(cross)x[q-(2*l+1)]=b;
+      else x[q]+=b;
+    }
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if(!third_.empty())apply_third<false>(x,s);
+#endif
+  }
+
+  void forward(double* x,Scratch& s) const {
+    snapshot(x,s);
     // Component-major scratch keeps channels contiguous for vector FMA.
     std::fill(s.b.begin(),s.b.end(),0.);
     for(const auto& block:blocks)for(const auto& p:block.pairs){
@@ -218,17 +264,35 @@ class SiteBilinear {
         for(int o=0;o<O;++o)out[o]+=w[o]*z[m];
       }
     }
-    for(int l=0;l<L;++l)for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m){
-      const int q=graph[l*O+o]+m;
-      const double b=s.b[(l*l+m)*O+o];
-      if(cross)x[q-(2*l+1)]=b;
-      else x[q]+=b;
+    add_residual(x,s);
+  }
+  void gather_seed(double* dx,Scratch& s) const {
+    auto* db0=s.b.data();
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if(!third_.empty())db0=s.db.data();
+#endif
+    for(int l=0;l<L;++l)for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m)
+      db0[(l*l+m)*O+o]=dx[graph[l*O+o]+m-(cross?2*l+1:0)];
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if(!third_.empty())apply_third<true>(dx,s);
+#endif
+  }
+  void scatter_seed(double* dx,Scratch& s) const {
+    // Save every direct Z seed before overwriting the compact physical span.
+    for(int l=0;l<L;++l)for(int o=0;o<O;++o)
+      std::copy_n(dx+graph[l*O+o],2*l+1,s.b.data()+id(l,o));
+    for(int l=0;l<L;++l){
+      double dot=0.;
+      for(int k=l*l*O;k<(l+1)*(l+1)*O;++k)dot+=s.u[k]*s.du[k];
+      dot/=O*(2*l+1);
+      for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m){
+        const int k=id(l,o)+m;
+        dx[physical[l*O+o]+m]=s.b[k]+s.inv[l]*(s.du[k]-dot*s.u[k]);
+      }
     }
   }
-
   void reverse(double* dx,Scratch& s) const {
-    for(int l=0;l<L;++l)for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m)
-      s.b[(l*l+m)*O+o]=dx[graph[l*O+o]+m-(cross?2*l+1:0)];
+    gather_seed(dx,s);
     std::fill(s.du.begin(),s.du.end(),0.);
     for(const auto& block:blocks)for(const auto& p:block.pairs){
       double dz[9]={};
@@ -243,19 +307,11 @@ class SiteBilinear {
         s.du[p.b+t.b]+=v*s.u[p.a+t.a];
       }
     }
-    // Save every direct Z seed before overwriting the compact physical span.
-    for(int l=0;l<L;++l)for(int o=0;o<O;++o)
-      std::copy_n(dx+graph[l*O+o],2*l+1,s.b.data()+id(l,o));
-    for(int l=0;l<L;++l){
-      double dot=0.;
-      for(int k=l*l*O;k<(l+1)*(l+1)*O;++k)dot+=s.u[k]*s.du[k];
-      dot/=O*(2*l+1);
-      for(int o=0;o<O;++o)for(int m=0;m<=2*l;++m){
-        const int k=id(l,o)+m;
-        dx[physical[l*O+o]+m]=s.b[k]+s.inv[l]*(s.du[k]-dot*s.u[k]);
-      }
-    }
+    scatter_seed(dx,s);
   }
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+#include "site_batch.inc"
+#endif
   // Device CSR rows are indexed by m then channel. A forward term shares
   // its input pair across O coefficient columns. Two transposed terms route
   // the two legs back to their own inputs, including a == b.
@@ -291,6 +347,12 @@ class SiteBilinear {
       (physical.capacity()+graph.capacity())*sizeof(int)+blocks.capacity()*sizeof(Block);
     for(const auto& b:blocks)n+=b.terms.capacity()*sizeof(Term)+b.pairs.capacity()*sizeof(Pair);
     for(const auto& s:work)n+=sizeof(s)+(s.u.capacity()+s.du.capacity()+s.b.capacity())*sizeof(double);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    n+=batch_bytes();
+    n+=third_.capacity()*sizeof(ThirdPath);
+    for(const auto& p:third_)n+=p.terms.capacity()*sizeof(Term);
+    for(const auto& s:work)n+=(s.z.capacity()+s.dz.capacity()+s.db.capacity())*sizeof(double);
+#endif
     return n;
   }
 };

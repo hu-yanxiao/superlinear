@@ -8,6 +8,9 @@
 #include "../../../dev_src/sus2_sl_cross.h"
 #endif
 #include "sus2_sl_zbl_metadata.h"
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+#include "effect_attention.h"
+#endif
 #include <array>
 #include <cstddef>
 #include <map>
@@ -47,11 +50,29 @@ struct Model {
   }
   bool wbn() const {
     const auto v=text("version");
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if(v=="D4A1.wbnz" || v=="D4A1.wbnzx" || v=="D4A1.sowbn")return true;
+#endif
     return wbn_cross() || v=="D4A1.wbn" || v=="D4A1.wbn_plain";
   }
+  bool has_effect_update() const {
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    const auto v=text("version");
+    if(v=="D4A1.twoway" || v=="D4A1.sopair")return true;
+#endif
+    return wbn();
+  }
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  effect_attention::Layout effect_layout() const {
+    const auto v=text("version");
+    const auto tag=v=="D4A1.wbn_plain" ? "wbn" :
+                   v=="D4A1.wbncross_plain" ? "wbncross" : v.substr(5);
+    return effect_attention::Layout(tag,lmax+1,integer("two_layer_gate_k_rank"),integer("outer_k_rank"));
+  }
+#endif
   std::string base_version() const {
     const auto v=text("version");
-    if(!wbn())return v;
+    if(!has_effect_update())return v;
     return v=="D4A1.wbn_plain" || v=="D4A1.wbncross_plain" ? "1.12.0" : "1.24.0";
   }
   bool directional_channels_cross() const { return base_version()=="1.24.0"; }

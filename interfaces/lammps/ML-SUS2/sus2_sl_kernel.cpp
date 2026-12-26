@@ -329,6 +329,21 @@ Kernel::Kernel(const Model& m):model_(m),radial_(m.text("radial_basis_type"),m.m
          m.text("radial_basis_type")=="RBChebyshev_sss_asym")
      && m.text("radial_cutoff_type","legacy")=="legacy";
  if(m.wbn())site_.reset(new SiteBilinear(m));
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(m.has_effect_update()){
+   const auto layout=m.effect_layout();
+   if(site_){
+     auto graph=std::make_unique<SiteGraph>();
+     if(graph->build(m,outer_begin_,outer_product_,outer_rank_))site_graph_=std::move(graph);
+   }
+   if(layout.sides){
+     if(!mix_ || !dir_lmax_ || adaptive_mode_ || !gate_rank_ || !outer_rank_)
+       throw std::runtime_error("SO(2) transport requires directional Effect mix-basis");
+     transport_.reset(new FrameTransport(layout,m.lmax+1,gate_rank_,outer_rank_,
+                                        m.numbers("sl_attention_weights").data()));
+   }
+ }
+#endif
  if(blocked_) {
    initialize_blocks(m);
    // The packed fused readout has no insertion point for a local update.
@@ -353,6 +368,10 @@ void Kernel::configure_radial(RadialTableMode m,double s,std::size_t n){
  step_radial_cache_enabled_=!step_cache || std::string(step_cache)=="1";
  step_radial_cache_auto_=!step_cache;
  step_radial_budget_=128*1024*1024;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(radial_override_)step_radial_budget_=radial_bytes_;
+ else
+#endif
  if(const char* budget=std::getenv("SUS2_SL_STEP_RADIAL_CACHE_MB")){
   char* end=nullptr;
   const unsigned long long mb=std::strtoull(budget,&end,10);
@@ -588,6 +607,24 @@ void Kernel::pair_local_images(const Edge* edges,std::size_t count){
  }catch(const std::bad_alloc&){std::vector<int>().swap(dir_partner_);}
 }
 
+// A matching inverse image in a different outer tile still owns an
+// immutable inner curve from the gate pass. Reuse its values and slopes
+// only. Each tile keeps its own ordered projection and adjoint.
+inline const double* Kernel::opposite_inner(const Edge* e,const double* local) {
+ const auto L=std::size_t(model_.lmax+1);
+ if(local)return local+4*L*L+2*gate_rank_;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(!global_partner_.empty()){
+   const auto other=std::abs(global_partner_[e-edges_.data()]);
+   if(other){
+     const auto* row=inner_record(std::size_t(other-1));
+     if(row)return row+(mix_inner_stride_>2*L*gate_rank_?4*L*L:0)+2*gate_rank_;
+   }
+ }
+#endif
+ return nullptr;
+}
+
 // Project the source moment onto the ray j -> i. Parity converts the
 // available i -> j harmonics (and their derivatives) to the opposite ray.
 // The self term uses the ordered reverse pair, even for periodic self images.
@@ -803,6 +840,9 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
   batch_cross_signals<false>(list,cached,tile);
  }
  const auto first_edge=!AdaptiveMix && mix_->cross_packed()?cached:0;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(!Gate && !Reverse && transport_)transport_->begin(count);
+#endif
  if(first_edge)batch_cross_outer<Reverse>(list,first_edge,tile!=0);
  std::size_t filled=0;
  const auto lane_end=Gate && !Reverse && (mix_lanes_ || mix_misses_) && compact
@@ -884,7 +924,7 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
    }else{
     directional_forward(e,r,y,Reverse || saved,
         cache && active>1 ? cache+4*H+2*gate_rank_:nullptr,
-        other?other+4*H+2*gate_rank_:nullptr,other?other+tail:nullptr);
+        opposite_inner(&e,other),other?other+tail:nullptr);
     if(saved){
      std::copy_n(dir_signal_.data(),ns,saved);
      std::copy_n(dir_self_dr_.data(),nf,saved+ns);
@@ -920,6 +960,40 @@ void Kernel::mix_edges(std::size_t offset,std::size_t count){
     mix_->evaluate(r,types_[e.i],types_[e.j],Gate,shell,Reverse || curves,values,slopes);
    if(curves)curves+=2*width;
    const int first=shell?1:0,last=shell?active:1;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+   // Scalar l=0 still uses the unmodified radial path. All other orders
+   // share one bond frame and a single pullback to the projected gate.
+   if(!Gate && !AdaptiveMix && shell && transport_){
+    double* amp=transport_->amplitude.data();
+    std::fill_n(amp+rank,(L-1)*rank,0.);
+    for(int l=1;l<L;++l)for(int k=0;k<stride;++k){
+     const auto& c=edge_coeff_scratch_[k*L+l];
+     const double signal=c[0]*c[3];
+     const auto* v=values+((l-1)*stride+k)*rank;
+     for(int o=0;o<rank;++o)amp[l*rank+o]+=signal*v[o];
+    }
+    if(!Reverse)transport_->forward(e.i,e.j,ei,y,amp,row);
+    else{
+     const auto* da=transport_->reverse(e.i,e.j,ei,y,dy,amp,row,gradient);
+     double dr=0.;
+     for(int l=1;l<L;++l)for(int k=0;k<stride;++k){
+      const int mu=k*L+l,base=((l-1)*stride+k)*rank;
+      const auto& c=edge_coeff_scratch_[mu];
+      double value=0.,slope=0.;
+      for(int o=0;o<rank;++o){
+       const double u=da[l*rank+o];
+       value+=u*values[base+o];slope+=u*slopes[base+o];
+      }
+      const double adj=c[0]*c[2]*value;
+      source_adj[mu]+=adj;
+      dir_seed_[l*stride+k]+=adj;
+      dr+=c[0]*c[3]*slope;
+     }
+     for(int q=0;q<3;++q)gradient[q]+=dr*e.d[q]/r;
+    }
+    continue;
+   }
+#endif
    // Each harmonic and its spatial derivative are shared by all
    // output channels of this l. Pull their adjoints back once per l.
    auto pull=[&](int l,double dr,const double* angular_adj) {
@@ -1598,6 +1672,16 @@ void Kernel::prepare_mix_tile(std::size_t first,std::size_t count) {
  }
  // Pair only exact reverse images inside this tile. Cross-tile edges
  // remain separate, including their adjoints and virials.
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(!global_partner_.empty()){
+   dir_partner_.assign(count,0);
+   for(std::size_t k=0;k<count;++k){
+     const int z=global_partner_[first+k];
+     const auto pos=std::size_t(std::abs(z));
+     if(pos>first && pos<=first+count)dir_partner_[k]=z>0?z-int(first):z+int(first);
+   }
+ }else
+#endif
  if(channel_response_)pair_local_images(edges_.data()+first,count);
 }
 
@@ -1760,6 +1844,14 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
   dir_z_adj_.assign(dir_z_.size(),0.);
  }
  if(mix_tanh_)mix_hidden_.resize(static_cast<std::size_t>(n)*m.kmax);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ global_partner_.clear();
+ if(channel_response_ && mix_tile_rows_ && fuse_mix_ && edges_.size()<=(8u<<20)/sizeof(int) &&
+    inner_record(0)){
+   pair_local_images(edges_.data(),edges_.size());
+   global_partner_.swap(dir_partner_);
+ }
+#endif
  if(channel_response_ && !mix_tile_rows_)
    pair_local_images(edges_.data(),mix_cache_stride_?mix_edge_cache_.size()/mix_cache_stride_:0);
  if(mix_)mix_edges<true,false>();
@@ -1773,6 +1865,9 @@ void Kernel::begin_impl(int n,int all,const std::vector<int>& t,const std::vecto
  }
  if(!adaptive_mode_ && !mix_tanh_ && !batch_gate(false))
   for(int i=0;i<n;++i)project_gate(gate_moments_.data()+i*M,gate_.data()+i*F,false);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(transport_)transport_->endpoints(n,gate_moments_.data()+gate_begin_,M);
+#endif
  if(adaptive_projected_comm_)
   adaptive_->project_cloud(n,nullptr,types_.data(),gate_.data(),adaptive_projected_.data(),
                            nullptr,nullptr,projection_batch_);
@@ -1808,7 +1903,69 @@ void Kernel::descriptors(double* dst,std::size_t length) {
  if(blocked_)outer_blocked<false>(dst);
  else outer_impl<false>(dst);
 }
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+void Kernel::outer_with_descriptors(double* dst,std::size_t length) {
+ if(!supports_descriptors() || owned_!=all_ || frozen_enabled_ || !dst ||
+    length!=std::size_t(owned_)*model_.scalar_count)
+  throw std::invalid_argument("invalid combined analytic descriptor request");
+ // The compact graph consumes its scalar rows in tiles. The other routes
+ // retain unweighted rows until the next begin(). Never keep a NumPy
+ // pointer beyond the lifetime of this call, including on failure.
+ if(blocked_ && outer_energy_fused_){
+  descriptor_sink_=dst;
+  try{outer();}catch(...){descriptor_sink_=nullptr;throw;}
+  descriptor_sink_=nullptr;
+ }else{
+  outer();
+  for(int i=0;i<owned_;++i){
+   const double* row=outer_moments_.data()+std::size_t(i)*model_.moments;
+   for(int q=0;q<model_.scalar_count;++q)
+    dst[std::size_t(i)*model_.scalar_count+q]=row[model_.scalar_mapping[q]];
+  }
+ }
+}
+#endif
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+void Kernel::site_rows(int first,int end,double* descriptors) {
+ const auto& m=model_;
+ const int M=m.moments;
+ const int batch=site_->batched()?site_->group_width():1;
+ for(int start=first;start<end;){
+  const int n=end-start>=batch?batch:1;
+  double* x=outer_moments_.data()+std::size_t(start)*M+outer_begin_;
+  if(n>1)site_->forward_group(x,M);
+  else site_->forward(x,site_->work[0]);
+  for(int i=start;i<start+n;++i){
+   auto* row=outer_moments_.data()+std::size_t(i)*M;
+   auto* seed=descriptors?nullptr:outer_adj_.data()+std::size_t(i)*M;
+   auto* dst=descriptors?descriptors+std::size_t(i)*m.scalar_count:nullptr;
+   const auto scale=species_readout_?1.:at(species_,types_[i]);
+   const auto offset=species_readout_?std::size_t(types_[i])*m.scalar_count:0;
+   if(site_graph_)site_graph_->apply(row,seed,m.scalar_mapping.data(),scale,linear_.data()+offset,dst);
+   else{
+    graph(row,false);
+    if(dst){
+     for(int q=0;q<m.scalar_count;++q)dst[q]=row[m.scalar_mapping[q]];
+    }else{
+     std::fill_n(seed,M,0.);
+     for(int q=0;q<m.scalar_count;++q)seed[m.scalar_mapping[q]]+=scale*linear_[offset+q];
+     graph(seed,false,true,row);
+    }
+   }
+  }
+  if(!descriptors){
+   auto* dx=outer_adj_.data()+std::size_t(start)*M+outer_begin_;
+   if(n>1)site_->reverse_group(dx,M);
+   else site_->reverse(dx,site_->work[0]);
+  }
+  start+=n;
+ }
+}
+#endif
 void Kernel::descriptor_rows(int first,int end,double* dst) {
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ if(site_){site_rows(first,end,dst);return;}
+#endif
  const auto& m=model_;
  if(site_)site_->reserve(1);
  for(int i=first;i<end;++i){
@@ -1823,6 +1980,9 @@ void Kernel::outer_rows(int first,int end) {
  const auto& m=model_;
  const int M=m.moments;
  if(site_){
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  if(n_threads_==1){site_rows(first,end,nullptr);return;}
+#endif
   const int threads=std::max(1,std::min(n_threads_,end-first));
   site_->reserve(threads);
   #pragma omp parallel for if(threads>1) num_threads(threads) schedule(static)
@@ -1831,10 +1991,10 @@ void Kernel::outer_rows(int first,int end) {
    double* row=outer_moments_.data()+std::size_t(i)*M;
    double* seed=outer_adj_.data()+std::size_t(i)*M;
    site_->forward(row+outer_begin_,scratch);
-   graph(row,false);
-   std::fill_n(seed,M,0.);
    const double scale=species_readout_?1.:at(species_,types_[i]);
    const auto offset=species_readout_?std::size_t(types_[i])*m.scalar_count:0;
+   graph(row,false);
+   std::fill_n(seed,M,0.);
    for(int q=0;q<m.scalar_count;++q)seed[m.scalar_mapping[q]]+=scale*linear_[offset+q];
    graph(seed,false,true,row);
    site_->reverse(seed+outer_begin_,scratch);
@@ -2129,6 +2289,9 @@ const Result& Kernel::finish_impl(){const Model&m=model_;int M=m.moments,F=m.rad
   }
   if(dir_lmax_)for(int i=0;i<owned_;++i)
    for(int q=0;q<dir_width_;++q)adj[i*M+dir_begin_+q]+=dir_z_adj_[std::size_t(i)*dir_width_+q];
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  if(transport_)transport_->pull_endpoints(owned_,adj.data()+gate_begin_,M);
+#endif
   if(Moment && virial_store_->columns)return out;
   if(mix_)mix_edges<true,true>();else if(reverse_stream_&&!pure_&&!adaptive_mode_)coordinate_reverse<Frozen,true,true>(adj,out);else coordinate_reverse<Frozen,false,true>(adj,out);}
  if(!Moment && zbl_)add_zbl(out);
@@ -2164,6 +2327,9 @@ double Kernel::memory_usage() const {
  if(mix_)bytes+=mix_->fusion_bytes();
  bytes+=sizeof(double)*(projection_row_.capacity()+projection_batch_.capacity()+dir_opposite_.capacity());
  bytes+=sizeof(int)*dir_partner_.capacity();
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+ bytes+=sizeof(int)*global_partner_.capacity();
+#endif
  bytes+=sizeof(double)*(mix_values_.capacity()+mix_derivatives_.capacity()+mix_hidden_.capacity()+mix_edge_cache_.capacity());
 #ifdef SUS2_SL_ENABLE_BATCH_BLAS
  bytes+=sizeof(double)*(batch_weights_[0].capacity()+batch_weights_[1].capacity()+batch_raw_.capacity()+

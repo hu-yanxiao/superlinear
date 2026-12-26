@@ -591,6 +591,29 @@ class BlockedMixRadial {
         }
         for(int c=0;c<channels;++c) {
           const double* __restrict w = weights.data() + ((l*channels+c)*K_+k)*B;
+#ifdef PYSUPERLINEAR_TARGET_AVX2
+          // Split the eight neighbors into two independent vectors. Keep
+          // arbitrary-length basis sums in registers, in the same order
+          // as the scalar recurrence. No horizontal reductions or FMA.
+          const int row=Gate?l*G_+c:(l*K_+k)*O_+c;
+          __m256d v0=_mm256_setzero_pd(),v1=v0,d0=v0,d1=v0;
+          for(int n=0;n<B;++n) {
+            const auto wn=_mm256_set1_pd(w[n]);
+            v0=_mm256_add_pd(v0,_mm256_mul_pd(wn,_mm256_loadu_pd(rb[n])));
+            v1=_mm256_add_pd(v1,_mm256_mul_pd(wn,_mm256_loadu_pd(rb[n]+4)));
+            if(Deriv){
+              d0=_mm256_add_pd(d0,_mm256_mul_pd(wn,_mm256_loadu_pd(dr[n])));
+              d1=_mm256_add_pd(d1,_mm256_mul_pd(wn,_mm256_loadu_pd(dr[n]+4)));
+            }
+          }
+          const auto write=[&](double* z,__m256d v,int p){
+            auto* dst=z+8*row+p;
+            if(Gate)v=_mm256_add_pd(_mm256_loadu_pd(dst),_mm256_mul_pd(_mm256_loadu_pd(fac+p),v));
+            _mm256_storeu_pd(dst,v);
+          };
+          write(v_out,v0,0);write(v_out,v1,4);
+          if(Deriv){write(d_out,d0,0);write(d_out,d1,4);}
+#else
           double acc_v[8] = {0,0,0,0,0,0,0,0};
           double acc_d[8] = {0,0,0,0,0,0,0,0};
           for(int n=0;n<B;++n) {
@@ -620,6 +643,7 @@ class BlockedMixRadial {
               if(Deriv) do_[p] = acc_d[p];
             }
           }
+#endif
         }
       }
     }

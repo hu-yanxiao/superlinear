@@ -41,10 +41,8 @@ def source():
 using namespace std;
 using Array1D=std::vector<double>;
 """ + section('mtpr.cpp', 'double GateUpgradeFact(', 'std::string GateUpgradeTensorKey') + """
-namespace directional_gate {
-""" + section(tape, 'struct Dual {', '} // namespace directional_gate') + """
-}
-""" + section('effect_attention_flow.inc', 'namespace directional_gate {', '#include "effect_attention_axis.inc"') + """
+#include "effect_attention_scalars.h"
+namespace effect_attention {
 #include "effect_attention_cg.inc"
 #include "effect_attention_wbn.inc"
 }

@@ -52,6 +52,44 @@ frame. `batch_blas_active` reports the separate non-directional Effect mixer.
 `blocked_kernel` and `mix_lanes` identify other CPU execution choices.
 These choices preserve both ordered radial terms and periodic images.
 
+### Effect mix-basis updates (PySuperlinear 0.3)
+
+Load a C++ or PyTorch **exported potential** using the normal constructor.
+The header and serialized weights select the update. Keep the species order
+from training. No extra mode flags or model conversion are needed.
+
+| Saved version | Update |
+| --- | --- |
+| `D4A1.wbn_plain` | WBN site update with no directional gate |
+| `D4A1.wbn` | Directional gate and WBN |
+| `D4A1.twoway` | SO(2) transport from both endpoints at absolute order 1 |
+| `D4A1.sopair` | Two-end transport at all positive absolute orders |
+| `D4A1.sowbn` | Full transport followed by WBN |
+| `D4A1.wbnz` | WBN and a third factor from the same output channel |
+| `D4A1.wbnzx` | WBN and a third factor from any channel |
+| `D4A1.wbncross_plain`, `D4A1.wbncross` | Optional grouped WBN-Cross, plain or directional |
+
+The directional exports use the cross-channel directional gate. WBN uses
+a normalized bilinear increment B on the original outer moments Z. The
+third-factor modes couple B to the original Z. Grouped WBN-Cross keeps Z
+and B on separate lanes in each group and requires a matching exporter.
+Changing the version string of a WBN file cannot produce that graph.
+See [the trainer formats](../../TRAINERS.md).
+
+`calc.metadata["model_version"]` gives the full header. `site_mode` gives
+the update name (or `"none"`), `site_only_wbn` identifies a plain update,
+and `wbn_cross` identifies paired graph lanes. `outer_rank` is the physical
+channel count O. `outer_graph_channels` is 2O for WBN-Cross. The three
+segment lengths `transport_weight_count`, `wbn_weight_count` and
+`trilinear_weight_count` sum to `attention_weight_count`. The largest
+transport order `so2_m_max` is independent of `directional_gate_limits`.
+
+The analytic kernel shares the SO(2) frame and its pullback across the
+outer channels. WBN can contract eight independent centers at once. It
+packs a repeated outer graph only after checking the dependencies,
+coefficients and readout of each group. `batched_wbn` and `packed_site_graph`
+indicate eligibility. Small groups and tails still use scalar operations.
+
 ### Atomic descriptors
 
 ```python
@@ -77,6 +115,25 @@ It leaves ASE's E/F/stress results untouched. `descriptor_backend` reports
 the direct graph traversal or native fallback. Even a table calculator
 evaluates these descriptors analytically.
 
+For forces and descriptors on the same frame, call
+
+```python
+result = calc.calculate_with_descriptors(atoms)
+energy, forces = result["energy"], result["forces"]
+D = result["descriptors"]
+virial, stress = result["virial"], result["stress"]
+```
+
+This returns independent arrays, the cell `volume`, a 3×3 total virial,
+ASE stress (or `None` for a zero-volume cell) and raw forces before ASE
+constraints. It leaves `calc.results` and the ASE cache unchanged.
+`calc.model.calculate_with_descriptors(numbers, positions, cell, pbc)`
+accepts NumPy inputs. With `single_pass_descriptors=True` in the metadata
+the calculator collects the rows in the same analytic pass as the energy
+and forces. The native and table backends perform a separate analytic
+descriptor evaluation. For descriptors alone, `get_descriptors` skips
+the force pullback on the analytic embedded backend.
+
 ### Tables and timings
 
 For long trajectories, `backend="embedded-table"` explicitly selects cubic
@@ -86,11 +143,25 @@ and blocks over budget use analytic evaluation. Measure startup and steady
 state separately, since table construction can outweigh the savings.
 `calc.metadata["radial_table_stats"]` reports storage, hits and fallbacks.
 
+The embedded calculator has a per-step radial cache. Its default budget
+is 128 MiB per instance. Set `radial_cache_mb=0` to disable this cache
+or `radial_cache_mb=256` to try a larger working set. An explicit budget
+overrides `SUS2_SL_STEP_RADIAL_CACHE_MB` for that instance. The global
+switch `SUS2_SL_STEP_RADIAL_CACHE=0` still disables it. Read the effective
+budget from `calc.metadata["radial_cache_mb"]`. This budget excludes
+neighbor lists, graph workspaces, optional interpolation tables and
+output arrays. Measure the time per frame on a representative cell with
+the intended number of worker processes. A larger budget helps only when
+it avoids repeating enough radial work.
+
 Call `calc.model.set_profiling(True)`, evaluate the trajectory and read
 `calc.model.profile`. Times are cumulative seconds for E/F/stress calls.
 The embedded neighbor timer includes edge preparation and atom types.
 The native kernel timer includes its internal neighbor search. Calling
-`set_profiling` resets all counters.
+`set_profiling` resets all counters. The embedded breakdown uses
+`inner_seconds`, `projection_seconds`, `readout_seconds`,
+`pullback_seconds` and `finish_seconds`. These stages are included in
+`kernel_seconds`. Descriptor-only calls do not increment the E/F counters.
 
 ## Install
 
@@ -249,4 +320,9 @@ For regression checks in a compute allocation, point
 compare E/F/virial, descriptors and geometry derivatives. The [embedded tests](tests/test_embedded_mix.py)
 exercise periodic images, directional limits, scalar output ownership and cache
 invalidation. Additional model and phonon checks require the fixtures named
-in their test modules.
+in their test modules. [Effect update tests](tests/test_effect_updates.py)
+include nonzero and zero coefficients, stress and force finite differences,
+SO(2) rotations and reflections, periodic inverse images, grouped readouts
+and a separate ZBL increment. CLI-generated WBN-Cross cases require a
+WBN-Cross-capable exporter. When using the six-mode production CLI, run
+`pytest interfaces/python/tests -k "not wbncross and not cross_rejects"`.

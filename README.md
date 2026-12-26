@@ -226,6 +226,13 @@ For ASE only, install `./interfaces/python` without `[phonon]`.
 Static, coordination-effect and Adaptive models support energy, forces and
 stress, including per-element readout.
 
+[PySuperlinear 0.3](interfaces/python/README.md#effect-mix-basis-updates-pysuperlinear-03)
+also reads plain and directional WBN, two-end SO(2) transport, SOWBN,
+WBNZ, WBNZX and optional grouped WBN-Cross exports. Use
+`calc.calculate_with_descriptors(atoms)` to collect per-atom scalar rows
+with the energy, forces and total virial in one analytic embedded pass.
+The constructor accepts a per-calculator `radial_cache_mb` budget.
+
 This example uses a **carbon-diamond** model and a previously relaxed,
 fully periodic primitive cell saved as `relaxed.json`. Supply the model's
 **full ordered species list**, not just the elements present in the structure.

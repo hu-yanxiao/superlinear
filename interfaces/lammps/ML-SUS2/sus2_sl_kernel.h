@@ -2,6 +2,10 @@
 #define LMP_SUS2_SL_KERNEL_H
 #include "sus2_sl_model.h"
 #include "sus2_sl_wbn.h"
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+#include "frame_transport.h"
+#include "site_graph.h"
+#endif
 #include "sus2_sl_atomic_virial.h"
 #include "sus2_sl_radial.h"
 #include "sus2_sl_mix_radial.h"
@@ -76,6 +80,16 @@ class Kernel {
     return radial_mode_ == RadialTableMode::Direct && !joint_ && !gate_readout_enabled_;
   }
   void descriptors(double* dst,std::size_t length);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  void outer_with_descriptors(double* dst,std::size_t length);
+  // Set before configure_radial. Never edit process-wide environment
+  // variables to give two independent calculators different budgets.
+  void set_radial_cache_bytes(std::size_t n) { radial_override_=true; radial_bytes_=n; }
+  std::size_t radial_cache_bytes() const { return step_radial_cache_enabled_ || mix_cache_enabled_ ? step_radial_budget_ : 0; }
+  bool has_site_graph() const { return bool(site_graph_); }
+  bool has_site_batch() const { return site_ && site_->batched(); }
+  void set_forward_only(bool value) {forward_only_=value;}
+#endif
   void pack_reverse(int atom,double*) const;
   void add_reverse(int atom,const double*);
   // The result remains valid until the next begin() or finish().
@@ -111,6 +125,10 @@ class Kernel {
   // Positive partner indices mark the first visit. Only exact reverse
   // images on this rank share the symmetric part of the response.
   std::vector<int> dir_partner_;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  std::vector<int> global_partner_;
+#endif
+  const double* opposite_inner(const Edge*,const double*);
   std::vector<double> dir_opposite_;
   bool pair_cross_=false;
   void pair_local_images(const Edge*,std::size_t);
@@ -137,6 +155,13 @@ class Kernel {
   double* inner_record(std::size_t);
   void prepare_mix_tile(std::size_t,std::size_t);
   std::unique_ptr<SiteBilinear> site_;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  std::unique_ptr<FrameTransport> transport_;
+  std::unique_ptr<SiteGraph> site_graph_;
+  double* descriptor_sink_=nullptr;
+  bool forward_only_=false;
+  void site_rows(int first,int end,double* descriptor);
+#endif
   void outer_rows(int,int);
   void descriptor_rows(int first,int end,double* dst);
   std::vector<double> mix_hidden_,mix_values_,mix_derivatives_;
@@ -196,6 +221,10 @@ class Kernel {
   // These values belong to one force evaluation. begin() invalidates all slots.
   bool step_radial_cache_enabled_=false,step_radial_cache_auto_=true;
   std::size_t step_radial_budget_=0;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  bool radial_override_=false;
+  std::size_t radial_bytes_=0;
+#endif
   std::vector<double> step_fixed_radial_,step_adaptive_radial_;
   std::vector<unsigned char> step_fixed_ready_;
   std::size_t step_adaptive_width_=0;

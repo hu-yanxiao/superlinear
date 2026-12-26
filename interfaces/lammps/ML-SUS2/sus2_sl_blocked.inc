@@ -553,9 +553,16 @@ void Kernel::begin_impl_soa_loaded(int n, int all){
   // blocks, recycle outer records in batches of eight complete centers.
   // Leave table lookup and thread-private accumulation on the usual path.
   std::size_t gc=cblks, oc=cblks, gc_limit=blocks, oc_limit=blocks;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  // WBN needs the site update between radial projection and the graph.
+  // It can still recycle the much larger radial records by center tile.
+  const bool local_update=site_ && !forward_only_;
+#else
+  constexpr bool local_update=false;
+#endif
   if(mix_tiles_allowed_ && blocked_mix_->can_fast_direct_merged() &&
-     can_fused_outer_graph_ && n_threads_==1 && n>=16 &&
-     total_edge_blks_>blocks && total_edge_blks_-blocks>blocks/2){
+     (can_fused_outer_graph_ || local_update) && n_threads_==1 && n>=16 &&
+     total_edge_blks_>blocks && (local_update || total_edge_blks_-blocks>blocks/2)){
    std::size_t max_blocks=0;
    for(int i=0;i<n;i+=8){
     std::size_t need=0;
@@ -1193,11 +1200,15 @@ void Kernel::graph_batch8_outer_fwd_rev_range(int bi_beg, int bi_end, int M, int
 
     // Keep the compact primitive stride even for descriptor-only evaluation.
     // Copy live lanes before the next group of centers overwrites the tile.
-    if (descriptors) {
+    auto* output=descriptors;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+    if (!output) output=descriptor_sink_;
+#endif
+    if (output) {
       for (int p = 0; p < cnt; ++p)
         for (int q = 0; q < sc; ++q)
-          descriptors[std::size_t(i+p)*sc+q] = vbuf[smap_rel[q]][p];
-      continue;
+          output[std::size_t(i+p)*sc+q] = vbuf[smap_rel[q]][p];
+      if (descriptors) continue;
     }
     std::memset(abuf, 0, static_cast<std::size_t>(m_span) * 8 * sizeof(double));
     if (!sp) {
@@ -3429,7 +3440,7 @@ void Kernel::mix_outer_windowed(int stride,double* descriptors) {
  // Each window covers its entire group. No table fallback or
  // uncached radial evaluation needs temporary rows on this route.
  if(outer_site_dot_.size()<std::size_t(owned_))outer_site_dot_.resize(owned_);
- const int span=outer_graph_max_m_-outer_graph_min_m_+1;
+ const int span=site_?0:outer_graph_max_m_-outer_graph_min_m_+1;
  std::vector<double> heap(span>2048 ? std::size_t(span)*16+8 : 0);
  double* work=heap.empty() ? nullptr : aligned64_base(heap);
  using Clock=std::chrono::steady_clock;
@@ -3450,6 +3461,12 @@ void Kernel::mix_outer_windowed(int stride,double* descriptors) {
                                nullptr,nullptr,nullptr,&hits);
   if(hits)blocked_mix_->add_shared_hits(hits);
   stage(1);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+  if(site_){
+    if(descriptors)descriptor_rows(i,stop,descriptors);
+    else outer_rows(i,stop);
+  }else
+#endif
   graph_batch8_outer_fwd_rev_range(i/8,i/8+1,stride,owned_,work,descriptors);
   if(descriptors)continue;
   stage(2);

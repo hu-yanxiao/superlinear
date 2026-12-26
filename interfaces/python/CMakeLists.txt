@@ -55,11 +55,11 @@ endif()
 
 function(pysl_core target accelerated destination)
   pybind11_add_module(${target} MODULE NO_EXTRAS ${PYSUPERLINEAR_SOURCES})
-  target_include_directories(${target} PRIVATE "${S}" "${S}/src" "${S}/src/common" "${S}/dev_src" "${S}/cblas" "${EMBEDDED}")
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/bindings" "${S}" "${S}/src" "${S}/src/common" "${S}/dev_src" "${S}/cblas" "${EMBEDDED}")
   # The original Effect mixer and the gate / symmetric endpoint projections
   # have separate guards. Both use the same LP64 CBLAS implementation.
   target_compile_definitions(${target} PRIVATE SUS2_SL_ENABLE_BATCH_BLAS SUS2_SL_CBLAS
-    MLIP_DEV _MLP_NOLOG SUPERLINEAR_SOURCE_REVISION="${SUPERLINEAR_SOURCE_REVISION}")
+    PYSUPERLINEAR_EFFECT_EXTENSIONS MLIP_DEV _MLP_NOLOG SUPERLINEAR_SOURCE_REVISION="${SUPERLINEAR_SOURCE_REVISION}")
   target_link_libraries(${target} PRIVATE ${BLAS_LIBRARIES})
   if(accelerated)
     target_compile_options(${target} PRIVATE -mavx2 -mfma -ffp-contract=off -fno-math-errno)

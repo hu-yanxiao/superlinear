@@ -291,7 +291,7 @@ void Model::load_native_checked(const std::string &path,const std::shared_ptr<Na
       if(key=="directional_gate_weights") require(previous=="directional_gate_weight_count","misplaced "+key);
     }
     if(key.compare(0,13,"sl_attention_")==0) {
-      require(wbn() && key=="sl_attention_weights" && depth==0 &&
+      require(has_effect_update() && key=="sl_attention_weights" && depth==0 &&
               previous==(directional_channels_cross()?"directional_gate_weights":"two_layer_gate_radial_mixing_coeffs"),
               "unexpected or misplaced "+key);
     }
@@ -376,7 +376,7 @@ sus2::directional::Limits Model::directional_limits() const {
 void Model::validate() const {
   validate_index_capacity(*this);
   const auto ver=base_version();
-  require(wbn()==has("sl_attention_weights"),"inconsistent WBN header and weights");
+  require(has_effect_update()==has("sl_attention_weights"),"inconsistent Effect update header and weights");
   const bool transverse=directional_transverse();
   const bool directional=transverse || ver=="1.14.0" || ver=="1.15.0";
   std::set<std::string> direction_keys={"directional_gate_l_max","directional_gate_weight_count","directional_gate_weights"};
@@ -525,11 +525,16 @@ void Model::validate() const {
     const int ro=integer("outer_k_rank",1), begin=integer("outer_k_rank1_basic_begin"), n=integer("outer_k_rank1_basic_count"), p=integer("outer_k_rank1_product_begin");
     require(ro>0 && (outer!="legacy-plus-mixer" || ro<=kmax),"invalid outer rank");
     require(n==static_cast<long long>(ro)*(lmax+1)*(lmax+1)*(wbn_cross()?2:1) && begin>=static_cast<int>(basic.size()) && static_cast<long long>(begin)+n<=moments && p>=0 && p<=static_cast<int>(products.size()),"invalid outer rank graph segment");
-    if(wbn()) {
+    if(has_effect_update()) {
       require(lmax>=1 && lmax<=4 && !boolean("joint_readout_enabled"),"unsupported WBN angular order or joint readout");
       if(wbn_cross())require(channel=="same-channel" && !has("outer_channel_block_size"),
                              "WBN-Cross requires independent physical channels");
       const auto count_w=numbers("sl_attention_weights").size();
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+      require(outer=="effect-mix-basis" && !boolean("two_layer_gate_readout_enabled") && !integer("tensor_message_lmax"),
+              "Effect updates require a mix-basis model without auxiliary readout or tensor messages");
+      require(count_w==static_cast<size_t>(effect_layout().count()),"wrong sl_attention_weights count");
+#else
       std::size_t remaining=count_w;
       for(int j=0;j<=lmax;++j)for(int h=0;h<=j;++h)for(int d=j-h;d<=lmax && d<=j+h;d+=2){
         const size_t pairs=j==h?size_t(ro)*(ro+1)/2:size_t(ro)*ro;
@@ -537,6 +542,7 @@ void Model::validate() const {
         remaining-=pairs*ro;
       }
       require(remaining==0,"extra WBN weights");
+#endif
     }
     const size_t nw=numbers("outer_k_rank1_weights").size();
     require(nw==0 || nw==static_cast<size_t>(lmax+1)*ro*kmax,"invalid outer contraction weights");

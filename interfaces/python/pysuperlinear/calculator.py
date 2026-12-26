@@ -21,7 +21,7 @@ class SuperlinearCalculator(Calculator):
 
     implemented_properties = ["energy", "free_energy", "forces", "stress"]
 
-    def __init__(self, model, species, *, backend="auto", **kwargs):
+    def __init__(self, model, species, *, backend="auto", radial_cache_mb=None, **kwargs):
         super().__init__(**kwargs)
         self.model_path = str(Path(model).expanduser().resolve(strict=True))
         if isinstance(species, str):
@@ -35,7 +35,13 @@ class SuperlinearCalculator(Calculator):
             numbers = [atomic_numbers[s] for s in self.species]
         except KeyError as exc:
             raise ValueError(f"unknown chemical symbol: {exc.args[0]}") from exc
-        self.model = SuperlinearModel(self.model_path, numbers, backend)
+        if radial_cache_mb is not None:
+            if (isinstance(radial_cache_mb, (bool, np.bool_))
+                    or not isinstance(radial_cache_mb, (int, np.integer))
+                    or not 0 <= int(radial_cache_mb) <= int(np.iinfo(np.uintp).max) >> 20):
+                raise ValueError("radial_cache_mb must be a nonnegative integer MiB budget")
+            radial_cache_mb = int(radial_cache_mb)
+        self.model = SuperlinearModel(self.model_path, numbers, backend, radial_cache_mb=radial_cache_mb)
         self.calls = 0
         self._checked_lattice = None
 
@@ -91,6 +97,16 @@ class SuperlinearCalculator(Calculator):
         forces. This method does not change the ASE energy/force cache.
         """
         return self.model.descriptors(*self._geometry(self.atoms if atoms is None else atoms))
+
+    def calculate_with_descriptors(self, atoms=None):
+        """Return E/F/virial/stress and raw descriptors without changing ASE's cache.
+
+        The analytic embedded kernel shares its forward pass. Other backends
+        preserve the separate analytic descriptor path. Forces are raw model
+        predictions, before ASE applies any constraints.
+        """
+        geometry = self._geometry(self.atoms if atoms is None else atoms)
+        return self.model.calculate_with_descriptors(*geometry)
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)

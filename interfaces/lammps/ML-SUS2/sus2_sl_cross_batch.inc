@@ -348,8 +348,8 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
             const double* a=cache+4*H+2*G;
             std::copy_n(a,nf,polar+nf);
             std::copy_n(a+shell,nf,slope+3*nf);
-            if(other || types_[e.i]==types_[e.j]) {
-              const double* b=other?other+4*H+2*G:a;
+            const auto* b=!other && types_[e.i]==types_[e.j] ? a : opposite_inner(&e,other);
+            if(b) {
               std::copy_n(b,nf,polar);
               std::copy_n(b+shell,nf,slope);
             } else if(opposite) {
@@ -465,7 +465,7 @@ void Kernel::batch_cross_signals(const Edge* edges,std::size_t end,int tile) {
       if(!Reverse) {
         directional_forward(e,r,cache,true,
             r<model_.angular_max_dist?cache+4*H+2*gate_rank_:nullptr,
-            other?other+4*H+2*gate_rank_:nullptr,mirrored,true);
+            opposite_inner(&e,other),mirrored,true);
         std::copy_n(dir_self_dr_.data(),nf,saved+ns);
         std::copy(dir_polar_.begin(),dir_polar_.end(),saved+ns+nf);
         if(mirrored)std::fill_n(dir_features_.data(),one,0.);
@@ -537,7 +537,7 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
         double* other=partner?record(partner-1):nullptr;
         directional_forward(e,r,cache,true,
             orders[t]>1 ? cache+4*H+2*gate_rank_:nullptr,
-            other?other+4*H+2*gate_rank_:nullptr,other?other+tail:nullptr);
+            opposite_inner(&e,other),other?other+tail:nullptr);
         std::copy_n(dir_signal_.data(),F,signal);
         std::copy_n(dir_self_dr_.data(),nf,signal+F);
         std::copy(dir_polar_.begin(),dir_polar_.end(),signal+F+nf);
@@ -552,6 +552,15 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
       // All active orders are overwritten below. Only the inactive tail
       // of a scalar-only edge needs explicit zero adjoints.
       if(Reverse && orders[t]<L)std::fill(signal+orders[t]*K,signal+F,0.);
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+      // All l>0 amplitudes are resident from the forward projection. Once
+      // the bond pullback is done, their slots can hold dE/d(amplitude).
+      if(Reverse && transport_ && orders[t]>1){
+        const auto* seed=moments.data()+std::size_t(e.i)*model_.moments+outer_begin_;
+        const auto* da=transport_->reverse(e.i,e.j,index,cache,cache+H,cache+projected,seed,gradients[t]);
+        std::copy_n(da+O,(L-1)*O,cache+projected+O);
+      }
+#endif
     }
     for(int l=0;l<L;++l) {
       const int nm=2*l+1;
@@ -571,6 +580,9 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
           // derivatives. Accumulate dY over the channels here, before the
           // matrix product, instead of fetching the moment rows again.
           const auto* saved=cache+projected+l*O;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+          if(l && transport_){std::copy_n(saved,O,out+t*O);continue;}
+#endif
           const auto pull=[&](auto width) {
             constexpr int M=decltype(width)::value;
             double dy[9]={};
@@ -618,6 +630,14 @@ void Kernel::batch_cross_outer(const Edge* edges,std::size_t end,bool projected_
         auto* cache=record(start+t);
         if(!Reverse) {
           auto* saved=cache+projected+l*O;
+#ifdef PYSUPERLINEAR_EFFECT_EXTENSIONS
+          if(l && transport_){
+            std::copy_n(out+t*O,O,saved);
+            if(l==L-1)transport_->forward(e.i,e.j,start+t,cache,cache+projected,
+                moments.data()+std::size_t(e.i)*model_.moments+outer_begin_);
+            continue;
+          }
+#endif
           for(int o=0;o<O;++o){
             auto* moment=row+(O-o-1)*nm;
             saved[o]=out[t*O+o];

@@ -261,11 +261,9 @@ def test_directional_mix(directional_pair, asymmetric, transverse, azimuth, cros
     check_derivatives(calc)
 
 
-@pytest.mark.parametrize("limits", [(2, 2, 2), (1, 2, 1), (0, 2, 2), (2, 2, 0)])
-def test_cross_channel_limits(tmp_path, limits):
+def paired_model(path, tmp_path, limits):
     # Version 1.24 sums independent radial channels at the two ends. Only a
     # same-degree pair reduces the radial pair to its upper triangle.
-    path = Path(__file__).resolve().parents[2] / "lammps/tests/fixtures/effect-mix/linear-lk.sus2"
     lines = path.read_text().splitlines()
     f = dict(s.strip().split(" = ", 1) for s in lines if " = " in s)
     g = int(f["two_layer_gate_k_rank"])
@@ -288,6 +286,14 @@ def test_cross_channel_limits(tmp_path, limits):
     ]
     model = tmp_path / "paired.sus2"
     model.write_text("\n".join(lines) + "\n")
+    return model, width, count
+
+
+@pytest.mark.parametrize("limits", [(2, 2, 2), (1, 2, 1), (0, 2, 2), (2, 2, 0)])
+def test_cross_channel_limits(tmp_path, limits):
+    path = Path(__file__).resolve().parents[2] / "lammps/tests/fixtures/effect-mix/linear-lk.sus2"
+    model, width, count = paired_model(path, tmp_path, limits)
+    spec = ",".join(map(str, limits))
     calc, native = calculator(model, "auto"), calculator(model, "native")
     assert calc.metadata["model_version"] == "1.24.0"
     assert calc.metadata["directional_channels_cross"]

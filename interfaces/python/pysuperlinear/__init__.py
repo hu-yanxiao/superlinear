@@ -20,4 +20,4 @@ from ._core import SuperlinearModel
 from .calculator import SuperlinearCalculator
 
 __all__ = ["SuperlinearModel", "SuperlinearCalculator"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
