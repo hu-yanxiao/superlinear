@@ -4,8 +4,8 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pysuperlinear"
-version = "0.3.1"
-description = "Superlinear ASE inference, atomic descriptors, phonons and lattice thermal conductivity"
+version = "0.3.2"
+description = "Superlinear ASE inference, atomic descriptors, effective pairs, phonons and lattice thermal conductivity"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

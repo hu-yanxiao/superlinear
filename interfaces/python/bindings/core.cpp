@@ -277,6 +277,75 @@ private:
     }
 
 public:
+    py::dict effective_pairs(Array<int> numbers, Array<double> positions,
+                             Array<double> cell, Array<bool> pbc) {
+        Configuration cfg;
+        geometry(numbers, positions, cell, pbc, cfg, true);
+        // Reuse the ASE skin and its full image list. No files, EFS call,
+        // force derivatives or interpolated radial tables on this path.
+        Neighborhoods list;
+        const double cutoff=model_->CutOff();
+        const double radius=kernel_ ? std::max(cutoff,kernel_->cutoff()) : cutoff;
+        list.cutoff=cutoff;
+        list.resize(cfg.size());
+        for (int i=0;i<cfg.size();++i) {
+            auto& site=list[i];
+            site.my_type=cfg.type(i);
+            site.count=0;
+        }
+        neighbor_cache_.for_each(cfg,radius,[&](int i,int j,const Vector3& d,double r) {
+            if (r>=cutoff) return;
+            auto& site=list[i];
+            site.inds.push_back(j);
+            site.types.push_back(cfg.type(j));
+            site.vecs.push_back(d);
+            site.dists.push_back(r);
+            ++site.count;
+        });
+        // Ordinary EFS owns ZBL in this binding, so the native evaluation
+        // flag is off. Include that same repulsion exactly once here.
+        const auto result=model_->CalcEffectivePairs(cfg,list,true);
+        const py::ssize_t m=static_cast<py::ssize_t>(result.pairs.size());
+        py::array_t<int> i(m),j(m),a(m),b(m),shift({m,py::ssize_t(3)});
+        py::array_t<double> dr({m,py::ssize_t(3)}),distance(m),from_i(m),from_j(m),
+                            learned(m),repulsion(m),pair(m),reference(cfg.size()),sites(cfg.size());
+        // Get writable buffers once. pybind11 checks the writable flag on
+        // every mutable_data() call, including zero-copy array views.
+        int *ip=i.mutable_data(), *jp=j.mutable_data(), *ta=a.mutable_data(),
+            *tb=b.mutable_data(), *images=shift.mutable_data();
+        double *vectors=dr.mutable_data(), *r=distance.mutable_data(),
+               *u=from_i.mutable_data(), *v=from_j.mutable_data(),
+               *ep=learned.mutable_data(), *z=repulsion.mutable_data(),
+               *total=pair.mutable_data();
+        for (py::ssize_t k=0;k<m;++k) {
+            const auto& p=result.pairs[k];
+            ip[k]=p.i;
+            jp[k]=p.j;
+            ta[k]=cfg.type(p.i);
+            tb[k]=cfg.type(p.j);
+            for (int axis=0;axis<3;++axis) {
+                images[3*k+axis]=p.shift[axis];
+                vectors[3*k+axis]=p.displacement[axis];
+            }
+            r[k]=p.distance;
+            u[k]=p.from_i;
+            v[k]=p.from_j;
+            ep[k]=p.learned();
+            z[k]=p.zbl;
+            total[k]=p.total();
+        }
+        std::copy(result.one_body.begin(),result.one_body.end(),reference.mutable_data());
+        std::copy(result.site_energies.begin(),result.site_energies.end(),sites.mutable_data());
+        py::dict out;
+        out["i"]=i; out["j"]=j; out["type_i"]=a; out["type_j"]=b;
+        out["shift"]=shift; out["displacement"]=dr; out["distance"]=distance;
+        out["from_i"]=from_i; out["from_j"]=from_j;
+        out["ep_energy"]=learned; out["zbl_energy"]=repulsion; out["pair_energy"]=pair;
+        out["one_body"]=reference; out["site_energies"]=sites;
+        out["energy"]=result.energy;
+        return out;
+    }
+
     py::array_t<double> descriptors(Array<int> numbers, Array<double> positions,
                                     Array<double> cell, Array<bool> pbc) {
         Configuration cfg;
@@ -392,6 +461,7 @@ public:
         py::dict d;
         d["model_path"]=path_; d["atomic_numbers"]=species_;
         d["model_version"]=version_;
+        d["effective_pair_backend"]="native-analytic";
         d["descriptor_count"]=model_->descriptor_width();
         d["descriptor_backend"]=kernel_ && kernel_->supports_descriptors() ? "embedded" : "native";
         d["single_pass_descriptors"]=kernel_ && kernel_->supports_descriptors();
@@ -497,6 +567,9 @@ PYBIND11_MODULE(_core, m) {
         .def("calculate_with_descriptors",&SuperlinearModel::calculate_with_descriptors,
              py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"),
              "Energy, forces, virial, stress and raw per-atom descriptors for the same frame.")
+        .def("effective_pairs",&SuperlinearModel::effective_pairs,
+             py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"),
+             "Return both site contributions, translation and ZBL for each physical image pair.")
         .def("descriptors",&SuperlinearModel::descriptors,py::arg("numbers"),py::arg("positions"),py::arg("cell"),py::arg("pbc"),
              "Per-atom raw descriptor rows, in native calc-descriptors column order.")
         .def("set_profiling",&SuperlinearModel::set_profiling, py::arg("enabled"))

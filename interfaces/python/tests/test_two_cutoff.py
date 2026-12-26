@@ -34,6 +34,9 @@ def test_two_cutoff_efs_and_metadata(mode,index):
     calculator = SuperlinearCalculator(root/(mode+'.mtp'),species=['H','O'])
     atoms.calc = calculator
     np.testing.assert_allclose(atoms.get_potential_energy(),expected['energy'],rtol=2e-11,atol=1e-12)
+    ep = calculator.get_effective_pairs(atoms)
+    np.testing.assert_allclose(ep["one_body"].sum()+ep["pair_energy"].sum(), expected["energy"],
+                               rtol=2e-11, atol=1e-12)
     np.testing.assert_allclose(atoms.get_forces(),expected['forces'],rtol=2e-10,atol=1e-12)
     np.testing.assert_allclose(calculator.results['superlinear_virial'],expected['plus_stress'],rtol=2e-10,atol=1e-12)
     np.testing.assert_allclose(atoms.get_stress(voigt=False),-np.asarray(expected['plus_stress'])/atoms.get_volume(),rtol=2e-10,atol=1e-14)

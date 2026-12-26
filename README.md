@@ -228,7 +228,7 @@ python -m pip install ./interfaces/python
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ```
 
-PySuperlinear 0.3.1 includes private Phonopy, Phono3py, spglib and symfc
+PySuperlinear 0.3.2 includes private Phonopy, Phono3py, spglib and symfc
 engines. `pysuperlinear.phonons.backend_versions()` reports their versions.
 The [Python guide](interfaces/python/README.md#built-in-phonons-in-031)
 covers offline builds and direct Python access to the bundled engines.
@@ -236,7 +236,7 @@ On Qiming, source `/work/phy-weigw/app/superlinear/ase/env.sh` in a CPU job.
 Static, coordination-effect and Adaptive models support energy, forces and
 stress, including per-element readout.
 
-[PySuperlinear 0.3.1](interfaces/python/README.md#effect-mix-basis-updates-pysuperlinear-03)
+[PySuperlinear 0.3.2](interfaces/python/README.md#effect-mix-basis-updates-pysuperlinear-03)
 also reads plain and directional WBN, two-end SO(2) transport, SOWBN,
 WBNZ, WBNZX and optional grouped WBN-Cross exports. Use
 `calc.calculate_with_descriptors(atoms)` to collect per-atom scalar rows

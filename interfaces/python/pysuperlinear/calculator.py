@@ -98,6 +98,23 @@ class SuperlinearCalculator(Calculator):
         """
         return self.model.descriptors(*self._geometry(self.atoms if atoms is None else atoms))
 
+    def get_effective_pairs(self, atoms=None):
+        """Partition the analytic energy into one-body and image-pair energies.
+
+        Each row represents (i, j, shift), with displacement r[j] + shift @
+        cell - r[i]. Zero-based indices refer to the supplied geometry.
+        from_i and from_j are learned contributions at the two centers.
+        ep_energy is their sum. pair_energy includes zbl_energy exactly once.
+        Sum one_body and pair_energy to reconstruct energy. site_energies
+        includes half the repulsion at each end, also for self-images.
+
+        Results are independent arrays. The ASE results cache is unchanged.
+        Omit atoms to use the last geometry evaluated for energy or forces.
+        For embedded-table calculators the partition uses analytic radial
+        values, as with descriptors.
+        """
+        return self.model.effective_pairs(*self._geometry(self.atoms if atoms is None else atoms))
+
     def calculate_with_descriptors(self, atoms=None):
         """Return E/F/virial/stress and raw descriptors without changing ASE's cache.
 

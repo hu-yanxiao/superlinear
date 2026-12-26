@@ -134,6 +134,29 @@ and forces. The native and table backends perform a separate analytic
 descriptor evaluation. For descriptors alone, `get_descriptors` skips
 the force pullback on the analytic embedded backend.
 
+### Effective pair energies in 0.3.2
+
+```python
+import numpy as np
+
+ep = calc.get_effective_pairs(atoms)
+energy = ep["one_body"].sum() + ep["pair_energy"].sum()
+np.testing.assert_allclose(energy, ep["energy"], rtol=1e-10, atol=1e-9)
+```
+
+Each `(i, j, shift)` row represents one periodic image pair. `from_i` and
+`from_j` are the learned contributions to the two sites. Their sum is
+`ep_energy`. `pair_energy` already includes `zbl_energy` once. Use
+`np.add.at` to accumulate repeated atom indices, including self-images.
+`calc.model.effective_pairs(numbers, positions, cell, pbc)` accepts NumPy
+inputs. Calling `calc.get_effective_pairs()` without atoms uses the last
+ASE geometry evaluated by the calculator.
+
+The method returns independent arrays and preserves ASE's results cache.
+`effective_pair_backend` reports `native-analytic` even for a calculator
+with tabulated MD forces. The table can introduce interpolation differences.
+See [energy accounting, units, shapes and the CLI](../../docs/effective-pairs.md).
+
 ### Tables and timings
 
 For long trajectories, `backend="embedded-table"` explicitly selects cubic
