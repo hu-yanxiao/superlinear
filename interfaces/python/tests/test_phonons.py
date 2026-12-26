@@ -1,32 +1,26 @@
-"""Light API/IO tests; artificial test forces/kappa are NOT model qualification.
+"""Phonon workflow tests against the installed private backends.
 
-The module is loaded by filename so these tests do not need a compiled native
-extension. Numerical native qualification is opt-in and uses an explicit model,
-full species order and structure on the intended compute allocation.
+Artificial forces exercise the I/O and error paths. Real native qualification
+uses an explicitly supplied model, species order and structure.
 """
-import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
+import h5py
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import bulk
 from ase.calculators.calculator import Calculator, all_changes
 
-pytest.importorskip("phonopy")
-pytest.importorskip("phono3py")
-h5py = pytest.importorskip("h5py")
-pytest.importorskip("matplotlib")
+from pysuperlinear import phonons as workflow
 
-SPEC = importlib.util.spec_from_file_location("_phonons_test_module", Path(__file__).parents[1] / "pysuperlinear" / "phonons.py")
-workflow = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(workflow)
 PATH = {"paths": [[[0, 0, 0], [.5, 0, 0]]], "labels": [["G", "Q"]]}
 
 
@@ -167,10 +161,9 @@ class ToyPhono3py:
 
 @pytest.fixture
 def toy(monkeypatch, tmp_path):
-    import phonopy
-    import phonopy.file_IO
-    import phono3py
-    import phono3py.file_IO
+    from pysuperlinear.phonons import phonopy, phono3py
+    from pysuperlinear._phonon_vendor.phonopy import file_IO as phonopy_io
+    from pysuperlinear._phonon_vendor.phono3py import file_IO as phono3py_io
     calculators = []
 
     def calculator(model, species):
@@ -197,9 +190,9 @@ def toy(monkeypatch, tmp_path):
     monkeypatch.setattr(workflow, "_calculator", calculator)
     monkeypatch.setattr(phonopy, "Phonopy", ToyPhonopy)
     monkeypatch.setattr(phono3py, "Phono3py", ToyPhono3py)
-    monkeypatch.setattr(phonopy.file_IO, "write_force_constants_to_hdf5", fc2)
-    monkeypatch.setattr(phono3py.file_IO, "write_fc2_to_hdf5", fc2)
-    monkeypatch.setattr(phono3py.file_IO, "write_fc3_to_hdf5", fc3)
+    monkeypatch.setattr(phonopy_io, "write_force_constants_to_hdf5", fc2)
+    monkeypatch.setattr(phono3py_io, "write_fc2_to_hdf5", fc2)
+    monkeypatch.setattr(phono3py_io, "write_fc3_to_hdf5", fc3)
     model = tmp_path / "model.sus2"
     model.write_text("TEST-ONLY model identity\n")
     return SimpleNamespace(model=model, atoms=bulk("C", "diamond", a=3.56054), calculators=calculators, out=tmp_path / "run")
@@ -216,8 +209,7 @@ def kappa(toy, **kwargs):
 
 
 def test_verified_dependency_api_signatures():
-    from phonopy import Phonopy
-    from phono3py import Phono3py
+    from pysuperlinear.phonons import Phonopy, Phono3py
     assert "calculate_full_force_constants" in inspect.signature(Phonopy.produce_force_constants).parameters
     assert "cutoff_pair_distance" in inspect.signature(Phono3py.generate_displacements).parameters
     assert "is_compact_fc" in inspect.signature(Phono3py.produce_fc3).parameters
@@ -320,7 +312,7 @@ def test_kappa_included_mask_symmetry_and_units(toy):
 @pytest.mark.parametrize("isotope", [False, True])
 @pytest.mark.filterwarnings("ignore:.*undisplaced")
 def test_isotope_rta_lbte_and_mass_invariance(toy, lbte, isotope):
-    from phono3py.other.isotope import get_mass_variances
+    from pysuperlinear._phonon_vendor.phono3py.other.isotope import get_mass_variances
     masses = toy.atoms.get_masses().copy()
     expected_g = get_mass_variances(symbols=["C", "C"])
     result = kappa(toy, isotope=isotope, lbte=lbte)
@@ -383,8 +375,8 @@ def test_isotope_dry_run_fingerprint_and_resume_rejection(toy):
 @pytest.mark.filterwarnings("ignore:.*undisplaced")
 def test_zero_natural_mass_variance_is_allowed(toy, monkeypatch):
     # Emulate a monoisotopic element's valid zero g; no positive-g assumption.
-    import phono3py.other.isotope
-    monkeypatch.setattr(phono3py.other.isotope, "get_mass_variances", lambda primitive: np.zeros(len(primitive)))
+    from pysuperlinear._phonon_vendor.phono3py.other import isotope
+    monkeypatch.setattr(isotope, "get_mass_variances", lambda primitive: np.zeros(len(primitive)))
     result = kappa(toy, isotope=True)
     assert result["isotope_scattering"]["positive_count"] == 0
     np.testing.assert_array_equal(result["isotope_parameters"]["mass_variances"], [0., 0.])
@@ -423,3 +415,64 @@ def test_real_native_band_smoke(tmp_path):
         os.environ["PYSUPERLINEAR_PHONON_SMOKE_MODEL"], os.environ["PYSUPERLINEAR_PHONON_SMOKE_SPECIES"].split(),
         tmp_path / "native-smoke", supercell=(1, 1, 1), band_path=PATH, npoints=3, stability_mesh=(2, 2, 2))
     assert report["status"] == "complete" and report["result"] == "band_computed"
+
+
+def test_engines_are_private_and_lazy_in_a_fresh_process(tmp_path):
+    # Even an environment containing standalone distributions must not supply
+    # the phonon workflow with a different version or receive top-level aliases.
+    code = """
+import importlib.abc
+import sys
+
+class RejectPublic(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in ('phonopy', 'phono3py', 'spglib', 'symfc'):
+            raise AssertionError(fullname)
+
+sys.meta_path.insert(0, RejectPublic())
+before = list(sys.path)
+old = dict(sys.modules)
+import pysuperlinear
+from pysuperlinear import phonons
+assert not any(s.startswith('pysuperlinear._phonon_vendor.') for s in sys.modules)
+assert 'Phono3py' in dir(phonons)
+from pysuperlinear.phonons import Phonopy, Phono3py, PhonopyAtoms, phonopy, phono3py
+from pysuperlinear._phonon_vendor import spglib, symfc
+assert Phonopy is phonopy.Phonopy and Phono3py is phono3py.Phono3py
+assert PhonopyAtoms.__module__.startswith('pysuperlinear._phonon_vendor.')
+assert phonopy.__version__ == '2.45.1' and phono3py.__version__ == '3.21.0'
+assert spglib.spg_get_version() == spglib.__version__ == '2.7.0'
+assert issubclass(spglib._spglib.SpglibCppError, spglib.error.SpglibError)
+assert sys.path == before
+for name, expected in phonons.backend_versions().items():
+    assert phonons._versions()[name] == expected
+    assert sys.modules.get(name) is old.get(name)
+"""
+    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, check=True)
+
+
+def test_displacement_cache_honors_sub_tolerance_motion():
+    calculator = ToyCalculator()
+    original = workflow._payload(Cell(bulk("C", "diamond", a=3.56)))
+    shifted = json.loads(json.dumps(original))
+    shifted["positions"][0][0] += 8.881784197001252e-16
+    workflow._evaluate(original, calculator)
+    _, first = workflow._evaluate(shifted, calculator)
+    assert calculator.calls == 2
+    _, fresh = workflow._evaluate(shifted, ToyCalculator())
+    np.testing.assert_array_equal(first, fresh)
+    workflow._evaluate(shifted, calculator)
+    assert calculator.calls == 2
+
+
+@pytest.mark.filterwarnings("ignore:.*undisplaced")
+def test_partial_restart_uses_undisplaced_reference(toy):
+    result = band(toy)
+    path = toy.out / "fc2-force-cache" / "0000001.npz"
+    path.unlink()
+    resumed = band(toy, resume=True)
+    assert resumed["fingerprint"] == result["fingerprint"]
+    fc2 = resumed["force_evaluations"]["fc2"]
+    assert (fc2["reused"], fc2["evaluated"]) == (2, 1)
+    assert fc2["neighbor_reference"] == "undisplaced"
+    assert toy.calculators[-1].calls == 2

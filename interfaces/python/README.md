@@ -165,20 +165,57 @@ The native kernel timer includes its internal neighbor search. Calling
 
 ## Install
 
-**Python ≥3.9**. Build with a C++17 compiler, LP64 BLAS with CBLAS and
+**Python ≥3.9**. Source builds require CMake 3.25+, C and C++17 compilers, LP64 BLAS with CBLAS and
 Python development headers. Run these commands from the repository root.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install './interfaces/python[phonon]'
+python -m pip install ./interfaces/python
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ```
 
-Use `./interfaces/python` without `[phonon]` for ASE only.
-The phonon extra requires phonopy 2.x (≥2.45) and phono3py 3.x (≥3.21);
-the workflow was checked with phonopy 2.45.1 and phono3py 3.21.0.
+### Built-in phonons in 0.3.1
+
+One wheel includes Phonopy 2.45.1, Phono3py 3.21.0, spglib 2.7.0 and
+symfc 1.5.4. The `[phonon]` extra remains valid for older installation
+scripts. Ordinary ASE inference loads none of the four engines. The scientific
+stack (ASE, NumPy, SciPy, PyYAML, h5py and Matplotlib) stays in the environment.
+
+```python
+from pysuperlinear import phonons
+
+print(phonons.backend_versions())
+from pysuperlinear.phonons import Phonopy, Phono3py, PhonopyAtoms
+from pysuperlinear.phonons import run_band_structure, run_thermal_conductivity
+```
+
+Use `from pysuperlinear.phonons import phonopy, phono3py` for the included
+module objects. Their Python modules, compiled extensions and data live inside
+`pysuperlinear`. Existing installations of the upstream libraries keep their
+own import names. The wheel installs no standalone phonon commands or public
+aliases. Use one engine family consistently when exchanging Python objects.
+For the installed Qiming build, source `/work/phy-weigw/app/superlinear/ase/env.sh`
+in a Bash CPU job.
+
+A source build obtains pinned archives from PyPI and checks each SHA-256
+against [phonons.lock.json](build_support/phonons.lock.json). To build
+offline, set `PYSUPERLINEAR_PHONON_ARCHIVES` to a directory containing those
+inputs. With this variable set, missing or mismatched archives stop the build.
+Supply the matching Linux x86-64 Phonopy and Phono3py wheels on CPython 3.10–3.13
+when compatible, the symfc wheel, and the spglib source tarball. Other targets
+use the pinned Phonopy and Phono3py source tarballs in place of those two
+wheels. Use `-Ccmake.define.PYSUPERLINEAR_PHONONS_FROM_SOURCE=ON` to select the
+source path explicitly. Install the build requirements in advance for
+`pip wheel --no-build-isolation --no-deps` on an offline host. Installing
+the finished wheel needs neither the archives nor a native build toolchain.
+
+The build scopes absolute imports inside the package, compiles spglib with
+private C++ types and preserves upstream notices in `_phonon_vendor/LICENSES`.
+`_phonon_vendor/BUILD.json` identifies each input and its digest.
+
+### CPU targets
 
 The default build is portable. On x86-64 with a GNU-compatible compiler,
 add `-Ccmake.define.PYSUPERLINEAR_CPU_DISPATCH=ON` to package the portable
@@ -302,6 +339,14 @@ force constants; it does not load arbitrary cached FC files. Concurrent writers
 are rejected. After a crash, confirm no process owns the run before removing
 a stale `run.lock`.
 
+Use a fresh output directory when switching from 0.3.0 or a preview wheel.
+Each displacement worker primes its neighbor cache on the undisplaced
+supercell. This also applies to a partial restart. A fully cached set needs no
+new evaluations. For displacement calculations the ASE result cache requires
+exact position and cell equality, including near-cancelling displacements.
+The reported evaluated count covers pending force records and excludes internal
+worker warm-up calls.
+
 Increase `workers` / `--workers` within the CPU allocation for independent
 force-evaluation processes. Keep the Python `__main__` guard and numerical
 thread limits. Do not share a calculator across concurrent threads or modify
@@ -310,7 +355,7 @@ its loaded model file; use scheduler wall-time limits for untrusted inputs.
 ## Tests
 
 ```bash
-python -m pip install './interfaces/python[test,phonon]'
+python -m pip install './interfaces/python[test]'
 python -m pytest interfaces/python/tests/test_phonons.py
 ```
 

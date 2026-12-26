@@ -1,0 +1,55 @@
+# Assemble the private engines inside the wheel, never in the user's site-packages.
+set(PYSUPERLINEAR_PHONON_ARCHIVES "$ENV{PYSUPERLINEAR_PHONON_ARCHIVES}" CACHE PATH
+    "Offline input directory containing the pinned upstream archives")
+option(PYSUPERLINEAR_PHONONS_FROM_SOURCE "Compile even when a tested Phonopy wheel exists" OFF)
+set(stage "${CMAKE_CURRENT_BINARY_DIR}/phonon-stage")
+set(dest "pysuperlinear/_phonon_vendor")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" "${CMAKE_CURRENT_SOURCE_DIR}/phonons.lock.json")
+set(args)
+if(PYSUPERLINEAR_PHONON_ARCHIVES)
+  list(APPEND args --archives "${PYSUPERLINEAR_PHONON_ARCHIVES}")
+endif()
+if(PYSUPERLINEAR_PHONONS_FROM_SOURCE)
+  list(APPEND args --from-source)
+endif()
+execute_process(COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py"
+                "${stage}" ${args} COMMAND_ERROR_IS_FATAL ANY)
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(SPGLIB_WITH_TESTS OFF)
+set(SPGLIB_SHARED_LIBS OFF)
+set(SPGLIB_WITH_Fortran OFF)
+set(SPGLIB_WITH_Python OFF)
+set(SPGLIB_INSTALL OFF)
+set(SPGLIB_USE_OMP OFF)
+set(spg "${stage}/sources/spglib")
+add_subdirectory("${spg}" spglib-build EXCLUDE_FROM_ALL)
+pybind11_add_module(_spglib MODULE NO_EXTRAS
+    "${spg}/python/_spglib.cpp" "${spg}/python/py_bindings.cpp")
+# Distinct C++ type names prevent collisions with independent spglib installs.
+target_compile_definitions(_spglib PRIVATE spglib=pysl_private_spglib_270)
+target_link_libraries(_spglib PRIVATE Spglib::symspg)
+set_target_properties(_spglib PROPERTIES VISIBILITY_INLINES_HIDDEN ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(_spglib PRIVATE "-Wl,--exclude-libs,ALL")
+endif()
+install(TARGETS _spglib LIBRARY DESTINATION "${dest}/spglib" RUNTIME DESTINATION "${dest}/spglib")
+
+# Upstream's nanobind builds are used on other platforms. Exclude upstream
+# installation rules so separate top-level Python distributions cannot leak.
+function(private_engine name)
+  if(IS_DIRECTORY "${stage}/sources/${name}")
+    set(SKBUILD_PROJECT_NAME "${name}")
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_WITHOUT_LAPACKE ON)
+    add_subdirectory("${stage}/sources/${name}" "${name}-build" EXCLUDE_FROM_ALL)
+    add_dependencies(_spglib ${ARGN})
+    foreach(module IN LISTS ARGN)
+      install(TARGETS "${module}" LIBRARY DESTINATION "${dest}/${name}" RUNTIME DESTINATION "${dest}/${name}")
+    endforeach()
+  endif()
+endfunction()
+private_engine(phonopy _phonopy)
+private_engine(phono3py _phono3py _phononcalc _recgrid)
+install(DIRECTORY "${stage}/vendor/" DESTINATION "${dest}")

@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.18)
-project(PySuperlinear LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.25)
+project(PySuperlinear LANGUAGES C CXX)
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 find_package(BLAS REQUIRED)
@@ -81,3 +81,6 @@ if(PYSUPERLINEAR_CPU_DISPATCH)
   install(TARGETS _cpu LIBRARY DESTINATION pysuperlinear)
   pysl_core(_core_avx2 ON pysuperlinear/_avx2)
 endif()
+
+# Package phonon engines under our own namespace in every wheel.
+add_subdirectory(build_support)

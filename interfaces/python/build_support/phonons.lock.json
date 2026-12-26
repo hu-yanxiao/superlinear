@@ -1,0 +1,70 @@
+{
+  "phono3py": {
+    "artifacts": {
+      "phono3py-3.21.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/b2/56/1ae208bd8fed16623655c11999bc915afcbcce7638fc0ca2f891f20eb7d9/phono3py-3.21.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "36baed7cb556f12a63d8ae7328a560edeaea5caaf4474f715fda018d885fd959"
+      ],
+      "phono3py-3.21.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/e5/83/06996a638f9a96bf84d01bc0d03c2005f0d84e58489046dff6f9af7c02c9/phono3py-3.21.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "61ed98fcdfd0f1e222b6b39e94d84ce3c1a383ed3dc232c146ae586161c3c6ab"
+      ],
+      "phono3py-3.21.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/ef/4f/1b24c2d62600187e8314228cc95c2024ed9474af35d796943a4594f25d9d/phono3py-3.21.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "6fb549953c48a91bc5a862e3661cf57335c6dce748627809c69bfe9cf93bb76e"
+      ],
+      "phono3py-3.21.0-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/56/80/6939628de30b29236fe7ee42913c9ed124bfc72728090b1389d4051a4a4c/phono3py-3.21.0-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "14bb056c529548c3299f211f5c334349c147f36dd1422324038e6231d6ccbfbe"
+      ],
+      "phono3py-3.21.0.tar.gz": [
+        "https://files.pythonhosted.org/packages/8c/6b/4b00dce1368ae38712563603613a2bad6298a23f025bf66bd185a4d97b26/phono3py-3.21.0.tar.gz",
+        "bc8bddf7d1365ddd58969cd2008ab9a747f73bf5bba4b312e72462ebc827497b"
+      ]
+    },
+    "version": "3.21.0"
+  },
+  "phonopy": {
+    "artifacts": {
+      "phonopy-2.45.1-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/18/de/e612cb9ba57c8d895dd3981bf265e8103d087f5c1aa75ad90876b0f234e0/phonopy-2.45.1-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "7b45e29dad12eca8aac21e2c839561e157578183d297cf2ad930753242927a19"
+      ],
+      "phonopy-2.45.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/9a/ea/e9659dc2c85412c9bdacce1304cfdfedc87b670c9ce2bf3c7164a8f9812c/phonopy-2.45.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "9c59465c60ecf9869ddc44fd39436f1ea82c75dda58a6743e3ba5186aff081e2"
+      ],
+      "phonopy-2.45.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/9f/a7/b2e228c7466392aa1985c977aa292862f8127a2ea68cdb155132804fc67c/phonopy-2.45.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "3620e154e4237ecee5ea3fd6abb38c4b7689c7822d22c142100b030501342384"
+      ],
+      "phonopy-2.45.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+        "https://files.pythonhosted.org/packages/bd/1f/ff510b345e09845b4ba01c89450a51d34694861a52689a2415f0113dc1f2/phonopy-2.45.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "350f393f3b1949b0d64f83f7f6aee1950cfea7c47c266724ec96901cd20b75d1"
+      ],
+      "phonopy-2.45.1.tar.gz": [
+        "https://files.pythonhosted.org/packages/3b/ed/427440e956c27f91c8dd47fe2c00531e9e1cebdee486272df6759fcffb5e/phonopy-2.45.1.tar.gz",
+        "7ca978d3935137da9e333e18e2f0ee27047e3523afe88c508813c95a5ac1c971"
+      ]
+    },
+    "version": "2.45.1"
+  },
+  "spglib": {
+    "artifacts": {
+      "spglib-2.7.0.tar.gz": [
+        "https://files.pythonhosted.org/packages/a9/06/7964acb4c444191376bd87f91579475fbe7623ca943cce40cee8fb7f2c36/spglib-2.7.0.tar.gz",
+        "c40907a42c9dc45572f46740bf95412f84fb0eda30267e31665d104a4bde6627"
+      ]
+    },
+    "version": "2.7.0"
+  },
+  "symfc": {
+    "artifacts": {
+      "symfc-1.5.4-py3-none-any.whl": [
+        "https://files.pythonhosted.org/packages/f9/9c/29e80dbfbcee2b980f3bf23693b8ee0a67f587d114eb398f7f58ceebea8b/symfc-1.5.4-py3-none-any.whl",
+        "9369d670b8c4db690661d8fd2832c4b647e75da5d904dc5227279055a6abfda6"
+      ]
+    },
+    "version": "1.5.4"
+  }
+}

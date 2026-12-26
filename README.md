@@ -211,22 +211,26 @@ the measured FeCN6 configuration uses `0`.
 
 ## Python: ASE, phonons and thermal conductivity
 
-**Python ≥3.9; Python 3.12 recommended.** Requires a C++17 compiler, BLAS and
+**Python ≥3.9.** Source builds use CMake 3.25+, C and C++17 compilers, BLAS and
 Python development headers. From the repository root:
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install './interfaces/python[phonon]'
+python -m pip install ./interfaces/python
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ```
 
-For ASE only, install `./interfaces/python` without `[phonon]`.
+PySuperlinear 0.3.1 includes private Phonopy, Phono3py, spglib and symfc
+engines. `pysuperlinear.phonons.backend_versions()` reports their versions.
+The [Python guide](interfaces/python/README.md#built-in-phonons-in-031)
+covers offline builds and direct Python access to the bundled engines.
+On Qiming, source `/work/phy-weigw/app/superlinear/ase/env.sh` in a CPU job.
 Static, coordination-effect and Adaptive models support energy, forces and
 stress, including per-element readout.
 
-[PySuperlinear 0.3](interfaces/python/README.md#effect-mix-basis-updates-pysuperlinear-03)
+[PySuperlinear 0.3.1](interfaces/python/README.md#effect-mix-basis-updates-pysuperlinear-03)
 also reads plain and directional WBN, two-end SO(2) transport, SOWBN,
 WBNZ, WBNZX and optional grouped WBN-Cross exports. Use
 `calc.calculate_with_descriptors(atoms)` to collect per-atom scalar rows

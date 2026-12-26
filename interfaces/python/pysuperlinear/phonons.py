@@ -1,6 +1,6 @@
 """Finite-displacement phonopy/phono3py workflows using native Superlinear forces.
 
-Optional dependencies: ``pip install pysuperlinear[phonon]``. Public entry
+PySuperlinear includes private Phonopy and Phono3py backends. Public entry
 points accept an explicit fully periodic ASE unit cell and the FULL model type
 order. No relaxation, unit-cell conversion, model fitting or legacy engine is
 performed implicitly. Frequencies are THz; thermal conductivity is W/(m K).
@@ -112,7 +112,7 @@ def _structure(atoms):
 
 def ase_to_phonopy(atoms):
     """Preserve ASE Angstrom geometry, order and explicit masses (atomic mass units)."""
-    from phonopy.structure.atoms import PhonopyAtoms
+    from ._phonon_vendor.phonopy.structure.atoms import PhonopyAtoms
     _structure(atoms)
     return PhonopyAtoms(symbols=atoms.get_chemical_symbols(), cell=atoms.cell.array,
                         positions=atoms.positions, masses=atoms.get_masses())
@@ -133,13 +133,24 @@ def _calculator(model, species):
     return SuperlinearCalculator(model, species=species)
 
 
-def _init_worker(model, species):
+def _init_worker(model, species, reference):
     global _WORKER_CALCULATOR
     _WORKER_CALCULATOR = _calculator(model, species)
+    # A worker's first displacement otherwise determines its neighbor reference.
+    # For finite differences, roundoff in those vectors can matter at degeneracy.
+    _evaluate(reference, _WORKER_CALCULATOR)
 
 
 def _evaluate(payload, calculator):
     atoms = _atoms(payload)
+    # Opposite displacements can leave a nonzero <1e-15 Angstrom residual.
+    # ASE's usual tolerance could reuse the preceding force only when this
+    # configuration happens to follow the zero displacement on a worker.
+    # Drop only the ASE result cache, preserving the native neighbor cache.
+    previous = calculator.atoms
+    if previous is not None and (not np.array_equal(previous.positions, atoms.positions)
+                                 or not np.array_equal(previous.cell.array, atoms.cell.array)):
+        calculator.reset()
     atoms.calc = calculator
     forces = _finite(atoms.get_forces(), (len(atoms), 3)).copy()
     energy = float(atoms.get_potential_energy())
@@ -153,8 +164,9 @@ def _worker(payload):
 
 
 def _versions():
-    result = {"python": platform.python_version()}
-    for package in ("pysuperlinear", "ase", "numpy", "phonopy", "phono3py", "h5py", "matplotlib"):
+    from . import __version__
+    result = {"python": platform.python_version(), "pysuperlinear": __version__, **backend_versions()}
+    for package in ("ase", "numpy", "h5py", "matplotlib", "scipy", "PyYAML"):
         try:
             result[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -261,21 +273,28 @@ def _raw_forces(cells, state, label):
             pending.append(index)
     if _sha(state["model"]) != state["metadata"]["identity"]["model_sha256"]:
         raise RuntimeError("model file changed before force evaluation")
-    if state["workers"] == 1:
+    # cells[0] is the undisplaced supercell for this FC2 or FC3 set.
+    # Start all workers from this same cell, including on partial resume.
+    # A finished cache must not cause any new evaluation.
+    worker_count = min(state["workers"], len(pending))
+    if worker_count == 1:
+        if pending[0] != 0:
+            _evaluate(_payload(cells[0]), state["calculator"])
         for index in pending:
             store(index, *_evaluate(_payload(cells[index]), state["calculator"]))
     elif pending:
         # spawn avoids inheriting initialized BLAS/native state; bounded queue
         # avoids retaining thousands of force structures in submitted futures.
-        with ProcessPoolExecutor(max_workers=state["workers"], mp_context=multiprocessing.get_context("spawn"),
-                                 initializer=_init_worker, initargs=(str(state["model"]), state["species"])) as pool:
+        with ProcessPoolExecutor(max_workers=worker_count, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_init_worker,
+                                 initargs=(str(state["model"]), state["species"], _payload(cells[0]))) as pool:
             iterator = iter(pending)
             active = {}
             def submit():
                 index = next(iterator, None)
                 if index is not None:
                     active[pool.submit(_worker, _payload(cells[index]))] = index
-            for _ in range(2 * state["workers"]):
+            for _ in range(2 * worker_count):
                 submit()
             while active:
                 done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -284,7 +303,8 @@ def _raw_forces(cells, state, label):
                     store(index, *future.result())
                     submit()
     state["metadata"].setdefault("force_evaluations", {})[label] = dict(
-        requested=len(cells), evaluated=len(pending), reused=reused, excluded_pair_placeholders=int((~included).sum()))
+        requested=len(cells), evaluated=len(pending), reused=reused,
+        worker_limit=worker_count, neighbor_reference="undisplaced", excluded_pair_placeholders=int((~included).sum()))
     _atomic_json(state["out"] / "metadata.json", state["metadata"])
     return raw, energies, included
 
@@ -414,8 +434,8 @@ def run_band_structure(atoms, model, species, output, *, supercell=(3, 3, 3), di
     custom vertices use fractional coordinates in that reciprocal basis.
     ``dry_run`` counts displacements without any force evaluation.
     """
-    from phonopy import Phonopy
-    from phonopy.file_IO import write_force_constants_to_hdf5
+    from ._phonon_vendor.phonopy import Phonopy
+    from ._phonon_vendor.phonopy.file_IO import write_force_constants_to_hdf5
     import h5py
     supercell, stability_mesh = _triple(supercell, "supercell"), _triple(stability_mesh, "stability_mesh")
     protocol = dict(task="band", supercell=supercell, displacement=_positive(displacement, "displacement"),
@@ -482,8 +502,8 @@ def run_thermal_conductivity(atoms, model, species, output, *, supercell=(3, 3, 
     supplied. Substantial imaginary modes
     save diagnostics and raise before transport; no fake conductivity is saved.
     """
-    from phono3py import Phono3py
-    from phono3py.file_IO import write_fc2_to_hdf5, write_fc3_to_hdf5
+    from ._phonon_vendor.phono3py import Phono3py
+    from ._phonon_vendor.phono3py.file_IO import write_fc2_to_hdf5, write_fc3_to_hdf5
     import h5py
     supercell, mesh = _triple(supercell, "supercell"), _triple(mesh, "mesh")
     fc2_supercell = _triple(fc2_supercell, "fc2_supercell") if fc2_supercell is not None else None
@@ -503,7 +523,7 @@ def run_thermal_conductivity(atoms, model, species, output, *, supercell=(3, 3, 
     primitive_symbols = list(ph3.primitive.symbols)
     mass_variances = None
     if isotope:
-        from phono3py.other.isotope import get_mass_variances
+        from ._phonon_vendor.phono3py.other.isotope import get_mass_variances
         mass_variances = _finite(get_mass_variances(primitive=ph3.primitive), (len(ph3.primitive),))
         if np.any(mass_variances < 0):
             raise ValueError("natural isotope mass variances must be nonnegative")
@@ -628,3 +648,34 @@ def run_thermal_conductivity(atoms, model, species, output, *, supercell=(3, 3, 
         state["metadata"].update(result="transport_computed", kappa_status="computed_unconverged",
                                   temperature_K=temperatures, kappa_W_mK=kappa.tolist())
     return state["metadata"]
+
+
+_BACKENDS = {
+    "phonopy": ("phonopy", None),
+    "phono3py": ("phono3py", None),
+    "Phonopy": ("phonopy", "Phonopy"),
+    "Phono3py": ("phono3py", "Phono3py"),
+    "PhonopyAtoms": ("phonopy.structure.atoms", "PhonopyAtoms"),
+}
+
+
+def backend_versions():
+    """Return a fresh mapping of bundled versions without loading the engines."""
+    from ._phonon_vendor import VERSIONS
+    return dict(VERSIONS)
+
+
+def __dir__():
+    return sorted(set(globals()) | _BACKENDS.keys())
+
+
+def __getattr__(name):
+    """Lazily expose the included backend modules and their main constructors."""
+    from importlib import import_module
+    if name not in _BACKENDS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module, attr = _BACKENDS[name]
+    backend = import_module("._phonon_vendor." + module, package=__package__)
+    value = backend if attr is None else getattr(backend, attr)
+    globals()[name] = value
+    return value
